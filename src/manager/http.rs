@@ -457,6 +457,7 @@ impl Manager {
                         tracing::warn!(
                             operation = "http_finish", task = %crate::logging::task_tag(&key.task_id),
                             cause = error.log_kind(), resumable = error.checkpoint().is_some(),
+                            checkpoint_bytes = error.checkpoint().map_or(0, |c| c.bytes()),
                             "HTTP 作业失败，将按最后确认的断点更新任务"
                         );
                         task.update_http_segments(error.checkpoint());

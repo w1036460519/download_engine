@@ -530,6 +530,10 @@ impl HttpEngine {
             checkpoint::PERIOD,
         );
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 复用断点采样，连续无进度只提醒一次，避免正常下载时每个分片都打日志。
+        let mut observed_bytes = saved_bytes;
+        let mut last_progress = Instant::now();
+        let mut stalled = false;
         let mut failure = None;
         let mut fallback = false;
         // 即使某片失败也要等所有写入结束，才能交接文件或退回顺序下载。
@@ -543,6 +547,24 @@ impl HttpEngine {
                     // 先取快照再同步文件，避免把同步期间刚写入的数据计入本轮断点。
                     let current = snapshot();
                     let bytes = current.bytes();
+                    if bytes > observed_bytes {
+                        if stalled {
+                            tracing::info!(
+                                operation = "http_progress_resumed", task = %crate::logging::task_tag(job.url.as_str()),
+                                bytes, size, "分片下载恢复写入"
+                            );
+                        }
+                        observed_bytes = bytes;
+                        last_progress = Instant::now();
+                        stalled = false;
+                    } else if !stalled && last_progress.elapsed() >= Duration::from_secs(30) {
+                        tracing::warn!(
+                            operation = "http_stalled", task = %crate::logging::task_tag(job.url.as_str()),
+                            bytes, size, pending_parts = workers.len(), idle_secs = last_progress.elapsed().as_secs(),
+                            "分片下载连续 30 秒未观察到新增写入"
+                        );
+                        stalled = true;
+                    }
                     if bytes == saved_bytes { continue; }
                     if let Err(error) = sync_file(file.clone()).await {
                         log_sync_error(job, "checkpoint", &error);
@@ -652,7 +674,22 @@ impl HttpEngine {
                         limit = self.retries, cause = error.log_kind(), "从首个未写入的字节重试分片"
                     );
                 }
-                result => return result.map(|()| PartResult::Written),
+                result => {
+                    // 分片失败不代表任务失败。只记录重试的最终结果，普通分片不刷屏。
+                    match &result {
+                        Ok(()) if attempt > 0 => tracing::info!(
+                            operation = "http_retry_recovered", task = %crate::logging::task_tag(url.as_str()),
+                            end, retries = attempt, "重试后分片已完成"
+                        ),
+                        Err(error) if error.retryable() => tracing::warn!(
+                            operation = "http_retry_exhausted", task = %crate::logging::task_tag(url.as_str()),
+                            start = cursor.position(), end, retries = attempt,
+                            cause = error.log_kind(), "分片已用完自动重试次数"
+                        ),
+                        _ => {}
+                    }
+                    return result.map(|()| PartResult::Written);
+                }
             }
         }
         unreachable!("循环必须返回结果")
