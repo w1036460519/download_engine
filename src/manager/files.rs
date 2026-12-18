@@ -74,14 +74,21 @@ impl Manager {
                     size: kind.is_dir().then_some(0),
                     downloaded: None,
                     selected: None,
+                    created_at: None,
                     is_directory: kind.is_dir(),
                     task_id: None,
                     segments: None,
                 },
             };
             result.full_path = Some(entry.path());
-            if result.size.is_none() {
-                result.size = entry.metadata().ok().map(|metadata| metadata.len());
+            // 大小与创建时间共用一次查询。目录项在枚举期间消失时不影响其他文件。
+            if let Ok(metadata) = entry.metadata() {
+                result.size.get_or_insert(metadata.len());
+                result.created_at = metadata
+                    .created()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|d| u64::try_from(d.as_millis()).ok());
             }
             files.push(result);
         }

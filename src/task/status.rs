@@ -66,6 +66,8 @@ impl Task {
     pub fn transition(&mut self, status: Status) {
         self.status = status;
         self.message.clear();
+        self.failure_kind = None;
+        self.http_status = None;
         if status == Status::Completed {
             self.completed_at = now();
             // 先归档最后一段历史，清空实时速率后将无法识别 BT 上传曲线。
@@ -83,6 +85,13 @@ impl Task {
     pub fn mark_failed(&mut self, message: String) {
         self.transition(Status::Error);
         self.message = message;
+        self.failure_kind = Some(
+            match self.protocol {
+                super::Protocol::Torrent => "torrent",
+                super::Protocol::Http => "unknown",
+            }
+            .into(),
+        );
     }
 
     /// 同一毫秒内的多次变更也要有序，避免客户端将较新的摘要当成旧数据。

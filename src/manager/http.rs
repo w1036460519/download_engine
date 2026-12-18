@@ -53,7 +53,7 @@ fn http_rate(previous: f64, bytes: u64, elapsed: Duration) -> f64 {
 /// 探测拿到文件名后，管理器先解决重名并保存任务，再把实际路径交还下载作业。
 struct HttpPathRequest {
     metadata: Metadata,
-    reply: oneshot::Sender<TaskResult<PathBuf>>,
+    reply: oneshot::Sender<Result<PathBuf, DownloadError>>,
 }
 
 /// 一次后台作业的结果，交给管理器统一落库。
@@ -105,7 +105,7 @@ async fn first_download(
     };
     let path = match result {
         Ok(Ok(path)) => path,
-        Ok(Err(error)) => return FinishedRun::Failed(error.to_string()),
+        Ok(Err(error)) => return FinishedRun::Http(Err(error)),
         Err(_) => return FinishedRun::Failed("HTTP 路径确认已关闭".into()),
     };
     let request = Download {
@@ -185,7 +185,7 @@ impl Manager {
                         Err(DownloadError::Cancelled) => FinishedRun::Http(Ok(Outcome::Paused {
                             checkpoint: request.checkpoint,
                         })),
-                        Err(error) => FinishedRun::Failed(error.diagnostic()),
+                        Err(error) => FinishedRun::Http(Err(error)),
                     }
                 }
                 .with_subscriber(crate::logging::dispatch()),
@@ -297,20 +297,24 @@ impl Manager {
     }
 
     /// 创建占位文件并持久化路径，成功后才允许写入正文。
-    fn prepare_transfer(&mut self, mut task: Task, metadata: Metadata) -> TaskResult<PathBuf> {
+    fn prepare_transfer(
+        &mut self,
+        mut task: Task,
+        metadata: Metadata,
+    ) -> Result<PathBuf, DownloadError> {
         let name = Path::new(&metadata.file_name);
         if task.directory.as_os_str().is_empty()
             || !valid_relative(name)
             || name.components().count() != 1
         {
-            return Err(failed("下载目录或文件名称无效"));
+            return Err(DownloadError::InvalidPath("下载目录或文件名称无效".into()));
         }
-        self.check_download_root(&task.directory)?;
+        self.check_download_root(&task.directory)
+            .map_err(|e| DownloadError::InvalidPath(e.to_string()))?;
         let path = reserve_file(&task.directory, name, |path| {
             self.download_path_reserved(path)
         })
-        .inspect_err(|error| crate::logging::io_error("http_create_placeholder", error))
-        .map_err(failed)?;
+        .inspect_err(|error| crate::logging::io_error("http_create_placeholder", error))?;
         let relative_path = PathBuf::from(path.file_name().expect("已预留文件名"));
         task.name = relative_path.to_string_lossy().into_owned();
         let tag = crate::logging::task_tag(&task.task_id);
@@ -337,7 +341,7 @@ impl Manager {
                     "任务保存失败后未能清理占位文件"
                 );
             }
-            return Err(error);
+            return Err(DownloadError::Checkpoint(error.to_string()));
         }
         Ok(path)
     }
@@ -452,15 +456,22 @@ impl Manager {
                         task.update_http_segments(checkpoint.as_ref());
                     }
                     Err(error) => {
-                        // 只采用本轮引擎明确返回的、已同步的区间。
                         task.mark_failed(error.diagnostic());
+                        let cause = error.failure_kind();
+                        task.failure_kind = Some(cause.into());
+                        task.http_status = error.http_status();
+                        // 新断点只包含已同步的区间。探测或写盘失败时保留上次已提交的进度。
+                        // 版本不匹配或顺序覆盖前，必须先由 flush_http_checkpoints 确认清除旧区间。
+                        if let Some(checkpoint) = error.checkpoint() {
+                            task.update_http_segments(Some(checkpoint));
+                        }
+                        let checkpoint_bytes = task.http_total_done();
                         tracing::warn!(
                             operation = "http_finish", task = %crate::logging::task_tag(&key.task_id),
-                            cause = error.log_kind(), resumable = error.checkpoint().is_some(),
-                            checkpoint_bytes = error.checkpoint().map_or(0, |c| c.bytes()),
+                            cause, status = task.http_status,
+                            resumable = checkpoint_bytes > 0, checkpoint_bytes,
                             "HTTP 作业失败，将按最后确认的断点更新任务"
                         );
-                        task.update_http_segments(error.checkpoint());
                     }
                 }
                 if task.total_size.is_some_and(crate::http::parts::multiple) {

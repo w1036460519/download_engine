@@ -162,13 +162,22 @@ impl HttpEngine {
         &self,
         url: Url,
         cancel: &CancellationToken,
-    ) -> Result<(Metadata, Option<Response>), DownloadError> {
-        let response = self.send(url.clone(), Some(0..1), None, cancel).await?;
+    ) -> Result<
+        (
+            Metadata,
+            Option<Response>,
+            tokio::sync::OwnedSemaphorePermit,
+        ),
+        DownloadError,
+    > {
+        let (response, permit) = self
+            .request_headers(url.clone(), Some(0..1), cancel)
+            .await?;
         let status = response.status();
         if status == StatusCode::PARTIAL_CONTENT {
             if let Some((_, size)) = content_range(&response).filter(|(range, _)| *range == (0..1))
             {
-                return Ok((metadata(&response, Some(size), true), None));
+                return Ok((metadata(&response, Some(size), true), None, permit));
             }
         } else if status == StatusCode::RANGE_NOT_SATISFIABLE
             && response
@@ -177,25 +186,33 @@ impl HttpEngine {
                 .is_some_and(|v| v == "bytes */0")
         {
             // 空文件没有第一个字节，416 配合 bytes */0 是有效结果。
-            return Ok((metadata(&response, Some(0), false), None));
+            return Ok((metadata(&response, Some(0), false), None, permit));
         } else if status == StatusCode::OK {
             return Ok((
                 metadata(&response, response.content_length(), false),
                 Some(response),
+                permit,
             ));
+        }
+        if (status.is_client_error() && status != StatusCode::RANGE_NOT_SATISFIABLE)
+            || status.is_server_error()
+        {
+            return Err(DownloadError::HttpStatus(status));
         }
         tracing::warn!(
             operation = "http_probe_fallback", task = %crate::logging::task_tag(url.as_str()),
             status = status.as_u16(), "Range 探测响应不可用，改用普通 GET"
         );
         drop(response);
-        let response = self.send(url, None, None, cancel).await?;
+        drop(permit);
+        let (response, permit) = self.request_headers(url, None, cancel).await?;
         if response.status() != StatusCode::OK {
             return Err(DownloadError::HttpStatus(response.status()));
         }
         Ok((
             metadata(&response, response.content_length(), false),
             Some(response),
+            permit,
         ))
     }
 }

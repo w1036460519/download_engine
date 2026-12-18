@@ -617,9 +617,9 @@ fn equivalent_http_urls_share_identity_across_operations_and_restart() {
 }
 
 /// 每次连接只响应一次，明确验证探测、首次请求以及恢复请求的区间。
-fn range_response(listener: &TcpListener, first: usize, last: usize, data: &[u8]) -> TcpStream {
+fn accept_range(listener: &TcpListener, first: usize, last: usize) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut socket = loop {
+    let socket = loop {
         match listener.accept() {
             Ok((socket, _)) => break socket,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -641,6 +641,11 @@ fn range_response(listener: &TcpListener, first: usize, last: usize, data: &[u8]
         .find(|l| l.starts_with("range:"))
         .unwrap();
     assert_eq!(range, format!("range: bytes={first}-{last}"));
+    socket
+}
+
+fn range_response(listener: &TcpListener, first: usize, last: usize, data: &[u8]) -> TcpStream {
+    let mut socket = accept_range(listener, first, last);
     write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{last}/12\r\nETag: \"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",last-first+1).unwrap();
     socket.write_all(data).unwrap();
     socket
@@ -777,4 +782,55 @@ fn adding_urls_preserves_signed_queries_and_rejects_invalid_sources() {
         assert_eq!(listed.task_id, format!("https://example.org/f{query}"));
     }
     assert_eq!(service.list_tasks().unwrap().len(), 3);
+}
+
+#[test]
+fn http_status_failure_preserves_ranges_and_reason_across_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/data.bin", listener.local_addr().unwrap());
+    let (mut config, params) = http_fixture(root.path(), &url);
+    config.max_retries = 1;
+    let server = thread::spawn(move || {
+        // 探测遇到 429，重试仍只请求首字节。首次传输在第 8 字节后断开。
+        write!(accept_range(&listener, 0, 0), "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        drop(range_response(&listener, 0, 0, b"a"));
+        drop(range_response(&listener, 0, 11, b"abcdefgh"));
+        write!(
+            accept_range(&listener, 8, 11),
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        // 重启后手动继续，403 不应自动重试，也不能丢掉前 8 字节。
+        drop(range_response(&listener, 0, 0, b"a"));
+        write!(
+            accept_range(&listener, 8, 11),
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        drop(range_response(&listener, 0, 0, b"a"));
+        write!(accept_range(&listener, 8, 11), "HTTP/1.1 502 Bad Gateway\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        drop(range_response(&listener, 8, 11, b"ijkl"));
+    });
+    let service = Service::start(config.clone()).unwrap();
+    service.add_task(params.clone()).unwrap();
+    let failure = wait_status(&service, &params, Status::Error);
+    assert_eq!((failure.downloaded, failure.http_status), (8, Some(503)));
+    drop(service);
+    let service = Service::start(config).unwrap();
+    let restored = service.get_task(params.clone()).unwrap();
+    assert_eq!(restored.failure_kind.as_deref(), Some("http_status"));
+    assert_eq!((restored.downloaded, restored.http_status), (8, Some(503)));
+    service.resume_task(params.clone()).unwrap();
+    let denied = wait_status(&service, &params, Status::Error);
+    assert_eq!((denied.downloaded, denied.http_status), (8, Some(403)));
+    service.resume_task(params.clone()).unwrap();
+    let completed = wait_status(&service, &params, Status::Completed);
+    assert!(completed.failure_kind.is_none() && completed.http_status.is_none());
+    assert_eq!(
+        fs::read(completed.files[0].full_path.as_ref().unwrap()).unwrap(),
+        b"abcdefghijkl"
+    );
+    server.join().unwrap();
 }

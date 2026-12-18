@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at INTEGER NOT NULL,
     completed_at INTEGER NOT NULL,
     last_error TEXT NOT NULL,
+    failure_kind TEXT,
+    http_status INTEGER,
     delete_files INTEGER NOT NULL,
     UNIQUE (app_id, protocol, task_id)
 );

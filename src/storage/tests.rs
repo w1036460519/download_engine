@@ -205,6 +205,11 @@ fn v2_upgrade_keeps_children_and_distinct_colliding_records() {
     }
     db.0.execute("UPDATE tasks SET status=?1", ["\"Downloading\""])
         .unwrap();
+    db.0.execute_batch(
+        "ALTER TABLE tasks DROP COLUMN failure_kind;
+                        ALTER TABLE tasks DROP COLUMN http_status;",
+    )
+    .unwrap();
     db.0.pragma_update(None, "user_version", 2).unwrap();
     drop(db);
     let db = TaskStore::open(tmp.path()).unwrap();
@@ -224,7 +229,7 @@ fn v2_upgrade_keeps_children_and_distinct_colliding_records() {
     assert_eq!(
         db.0.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
 }
 
@@ -385,4 +390,34 @@ fn failed_migration_preserves_both_version_and_task_ids() {
         .unwrap();
     assert_eq!(saved, id);
     assert_eq!(status, "Queued");
+}
+
+#[test]
+fn v3_upgrade_preserves_failed_task_and_clears_reason_on_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut db = TaskStore::open(tmp.path()).unwrap();
+    let mut task = sample("https://example.org/test");
+    task.mark_failed("interrupted".into());
+    db.save(&task).unwrap();
+    db.0.execute_batch(
+        "ALTER TABLE tasks DROP COLUMN failure_kind;
+                        ALTER TABLE tasks DROP COLUMN http_status;
+                        PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    drop(db);
+    let db = TaskStore::open(tmp.path()).unwrap();
+    let mut loaded = db.load_unfinished().unwrap().pop().unwrap();
+    assert_eq!(loaded.message, "interrupted");
+    assert!(loaded.http_status.is_none() && loaded.failure_kind.is_none());
+    loaded.http_status = Some(503);
+    loaded.failure_kind = Some("http_status".into());
+    db.save_status(&loaded).unwrap();
+    assert_eq!(db.load_unfinished().unwrap()[0].http_status, Some(503));
+    loaded.transition(Status::Queued);
+    db.save_status(&loaded).unwrap();
+    let queued = db.load_unfinished().unwrap().pop().unwrap();
+    assert!(
+        queued.failure_kind.is_none() && queued.http_status.is_none() && queued.message.is_empty()
+    );
 }

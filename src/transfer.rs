@@ -32,6 +32,10 @@ pub(crate) struct TaskFfi {
     pub downloaded: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub last_error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     /// -1 表示无实时值，0 表示尚未测得下载流量。
     pub download_rate: f64,
     /// 仅 BT 下载期间可能有值，其他情况返回 null。
@@ -71,6 +75,9 @@ pub(crate) struct TaskFileFfi {
     pub full_path: Option<PathBuf>,
     pub size: Option<u64>,
     pub downloaded: Option<u64>,
+    /// 仅在目录浏览时查询。文件系统不支持创建时间时省略，不用修改时间代替。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
     pub selected: Option<bool>,
     pub is_directory: bool,
     pub task_id: Option<String>,
@@ -111,6 +118,7 @@ impl TaskFile {
             size: self.size,
             downloaded: self.downloaded_bytes(),
             selected: Some(self.selected),
+            created_at: None,
             is_directory: false,
             task_id: Some(task_id.to_owned()),
             segments: None,
@@ -172,6 +180,8 @@ impl Task {
             total_size: self.total_size,
             downloaded: self.total_done,
             last_error: self.message.clone(),
+            failure_kind: self.failure_kind.clone(),
+            http_status: self.http_status,
             download_rate: self.rate,
             upload_rate: if self.status == Status::Downloading {
                 self.upload_rate

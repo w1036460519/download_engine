@@ -243,6 +243,10 @@ pub(crate) struct Task {
     pub(crate) supports_range: bool,
     /// 最近一次错误的提示文字。
     pub(crate) message: String,
+    /// 供客户端选择本地化提示，避免解析可能包含敏感信息的诊断文本。
+    pub(crate) failure_kind: Option<String>,
+    /// 下载源返回的状态码，与本机控制接口的业务码无关。
+    pub(crate) http_status: Option<u16>,
     /// 已采样到的最高下载速率，单位为字节每秒。
     pub(crate) max_rate: f64,
     /// 删除任务时是否同时删除目标文件。
@@ -282,6 +286,8 @@ impl Task {
             bt_piece_bytes: None,
             supports_range: false,
             message: String::new(),
+            failure_kind: None,
+            http_status: None,
             max_rate: 0.0,
             rate: -1.0,
             delete_files: false,

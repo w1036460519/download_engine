@@ -5,6 +5,7 @@ use checkpoint::Cursor;
 pub(crate) use checkpoint::Update as CheckpointUpdate;
 pub(crate) mod parts;
 mod protocol;
+mod retry;
 
 mod storage;
 mod types;
@@ -259,25 +260,19 @@ impl HttpEngine {
         url: Url,
         cancel: &CancellationToken,
     ) -> Result<Prepared, DownloadError> {
-        let permit = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
-            permit = self.requests.clone().acquire_owned() => permit.expect("引擎信号量未关闭"),
-        };
         let started = Instant::now();
-        let (metadata, response) =
-            self.inspect(url.clone(), cancel)
-                .await
-                .inspect_err(|error| {
-                    if !matches!(error, DownloadError::Cancelled) {
-                        tracing::warn!(
-                            operation = "http_probe", task = %crate::logging::task_tag(url.as_str()),
-                            cause = error.log_kind(),
-                            status = match error { DownloadError::HttpStatus(s) => Some(s.as_u16()), _ => None },
-                            elapsed_ms = started.elapsed().as_millis() as u64, "HTTP 探测失败"
-                        );
-                    }
-                })?;
+        let (metadata, response, permit) = self.inspect(url.clone(), cancel).await.inspect_err(
+            |error| {
+                if !matches!(error, DownloadError::Cancelled) {
+                    tracing::warn!(
+                        operation = "http_probe", task = %crate::logging::task_tag(url.as_str()),
+                        cause = error.log_kind(),
+                        status = error.http_status(),
+                        elapsed_ms = started.elapsed().as_millis() as u64, "HTTP 探测失败"
+                    );
+                }
+            },
+        )?;
         tracing::info!(
             operation = "http_probe", task = %crate::logging::task_tag(url.as_str()),
             size = metadata.size, supports_range = metadata.supports_range,
@@ -337,7 +332,7 @@ impl HttpEngine {
             Err(error) => {
                 tracing::error!(
                     operation = "http_transfer", task = %tag, elapsed_ms, cause = error.log_kind(),
-                    status = match error { DownloadError::HttpStatus(s) => Some(s.as_u16()), _ => None },
+                    status = error.http_status(),
                     checkpoint_bytes = error.checkpoint().map(Checkpoint::bytes), "HTTP 传输失败"
                 )
             }
@@ -370,10 +365,7 @@ impl HttpEngine {
                 operation = "http_restart", task = %crate::logging::task_tag(job.url.as_str()),
                 "分片校验未通过，清除旧断点后从头顺序下载"
             );
-            // 即使开始时没有断点，分片下载过程中也可能已经保存过周期快照。
-            checkpoint::clear(self.checkpoints.as_ref(), cancel).await?;
-            let _permit = permit(&self.requests, cancel).await?;
-            let response = self.send(job.url.clone(), None, None, cancel).await?;
+            let (response, _permit) = self.request_headers(job.url.clone(), None, cancel).await?;
             return self.sequential(&job, Some(response), cancel).await;
         }
 
@@ -391,7 +383,8 @@ impl HttpEngine {
         if meta.size == Some(0) {
             return self.sequential(&job, None, cancel).await;
         }
-        let response = self.send(job.url.clone(), None, None, cancel).await?;
+        drop(probe_permit);
+        let (response, _permit) = self.request_headers(job.url.clone(), None, cancel).await?;
         self.sequential(&job, Some(response), cancel).await
     }
 
@@ -586,20 +579,25 @@ impl HttpEngine {
                 }
                 Err(error) => {
                     // 写盘异常优先，不能让先到达的网络错误掩盖它。
-                    if failure.is_none() || !error.retryable() {
+                    if failure.is_none() || !error.can_keep_ranges() {
                         failure = Some(error);
                     }
                     workers_cancel.cancel();
                 }
             }
         }
+        // 一个分片发现版本或区间不匹配时，其他分片可能同时失败。
+        // 在处理这些错误前撤销周期断点，避免旧区间留到下次手动继续。
+        if fallback && !cancel.is_cancelled() {
+            checkpoint::clear(self.checkpoints.as_ref(), cancel).await?;
+        }
         sync_file(file).await.inspect_err(|error| {
             log_sync_error(job, "ranged", error);
         })?;
         let checkpoint = snapshot();
         if let Some(error) = failure {
-            // 网络故障不影响已经同步的字节。版本变化或写盘失败时不交出新断点。
-            if !fallback && error.retryable() && !checkpoint.ranges.is_empty() {
+            // 网络或 HTTP 错误不影响已经同步的字节。版本变化或写盘失败时不交出新断点。
+            if !fallback && error.can_keep_ranges() && !checkpoint.ranges.is_empty() {
                 return Err(DownloadError::Interrupted {
                     source: Box::new(error),
                     checkpoint: Box::new(checkpoint),
@@ -629,8 +627,9 @@ impl HttpEngine {
         cancel: &CancellationToken,
     ) -> Result<PartResult, DownloadError> {
         let end = cursor.end.expect("分片有明确的结束偏移");
-        let _permit = permit(&self.requests, cancel).await?;
         for attempt in 0..=self.retries {
+            let permit = permit(&self.requests, cancel).await?;
+            let mut delay = Duration::ZERO;
             let range = cursor.position()..end;
             let response = self
                 .send(url.clone(), Some(range.clone()), Some(etag.clone()), cancel)
@@ -648,31 +647,38 @@ impl HttpEngine {
                         return Ok(PartResult::RestartSequential);
                     }
                     if response.status() != StatusCode::PARTIAL_CONTENT {
-                        return Err(DownloadError::HttpStatus(response.status()));
+                        delay = retry::delay(&response, attempt);
+                        Err(DownloadError::HttpStatus(response.status()))
+                    } else {
+                        let received = content_range(&response);
+                        let etag_changed = response
+                            .headers()
+                            .get(header::ETAG)
+                            .is_some_and(|v| *v != etag);
+                        if received != Some((range.clone(), size)) || etag_changed {
+                            tracing::warn!(
+                                operation = "http_range_invalid", task = %crate::logging::task_tag(url.as_str()),
+                                ?range, size, ?received, etag_changed, "分片范围或资源版本变化"
+                            );
+                            return Ok(PartResult::RestartSequential);
+                        }
+                        self.copy_body(&url, response, file, cursor, cancel).await
                     }
-                    let received = content_range(&response);
-                    let etag_changed = response
-                        .headers()
-                        .get(header::ETAG)
-                        .is_some_and(|v| *v != etag);
-                    if received != Some((range.clone(), size)) || etag_changed {
-                        tracing::warn!(
-                            operation = "http_range_invalid", task = %crate::logging::task_tag(url.as_str()),
-                            ?range, size, ?received, etag_changed, "分片范围或资源版本变化"
-                        );
-                        return Ok(PartResult::RestartSequential);
-                    }
-                    self.copy_body(&url, response, file, cursor, cancel).await
                 }
                 Err(error) => Err(error),
             };
+            drop(permit);
             match result {
                 Err(error) if attempt < self.retries && error.retryable() => {
                     tracing::warn!(
                         operation = "http_retry", task = %crate::logging::task_tag(url.as_str()),
                         start = cursor.position(), end, retry = attempt + 1,
-                        limit = self.retries, cause = error.log_kind(), "从首个未写入的字节重试分片"
+                        limit = self.retries, cause = error.log_kind(), status = error.http_status(),
+                        wait_ms = delay.as_millis(), "从首个未写入的字节重试分片"
                     );
+                    if !delay.is_zero() {
+                        retry::wait(delay, cancel).await?;
+                    }
                 }
                 result => {
                     // 分片失败不代表任务失败。只记录重试的最终结果，普通分片不刷屏。
@@ -684,7 +690,7 @@ impl HttpEngine {
                         Err(error) if error.retryable() => tracing::warn!(
                             operation = "http_retry_exhausted", task = %crate::logging::task_tag(url.as_str()),
                             start = cursor.position(), end, retries = attempt,
-                            cause = error.log_kind(), "分片已用完自动重试次数"
+                            status = error.http_status(), cause = error.log_kind(), "分片已用完自动重试次数"
                         ),
                         _ => {}
                     }

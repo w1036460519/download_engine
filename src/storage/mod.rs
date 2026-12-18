@@ -46,7 +46,7 @@ fn migrate_v3(tx: &Transaction<'_>) -> Result<()> {
 const TASK_FIELDS: &str = "id, task_id, app_id, protocol, magnet_url, name,
                     save_path, wrapper_path, status, total_size, total_done, supports_range,
                     max_download_rate, max_upload_rate, created_at, updated_at, completed_at,
-                    last_error, delete_files";
+                    last_error, delete_files, failure_kind, http_status";
 const TASK_DETAILS: &str = "torrent_path, download_rate_history, upload_rate_history";
 
 fn read_summary(row: &Row<'_>) -> Result<Task> {
@@ -78,6 +78,8 @@ fn read_summary(row: &Row<'_>) -> Result<Task> {
         completed_at: read_u64(row, 16)?,
         message: row.get(17)?,
         delete_files: row.get(18)?,
+        failure_kind: row.get(19)?,
+        http_status: row.get(20)?,
         directory: Default::default(),
         files: Vec::new(),
         extents: TaskExtents::default(),
@@ -92,12 +94,12 @@ fn read_summary(row: &Row<'_>) -> Result<Task> {
 fn read_task(row: &Row<'_>) -> Result<Task> {
     let mut task = read_summary(row)?;
     task.torrent_path = row
-        .get::<_, Option<String>>(19)?
+        .get::<_, Option<String>>(21)?
         .as_deref()
         .map(serde_json::from_str::<TorrentLocation>)
         .transpose()?;
-    task.download_rate_history = parse_json(row, 20)?;
-    task.upload_rate_history = parse_json(row, 21)?;
+    task.download_rate_history = parse_json(row, 22)?;
+    task.upload_rate_history = parse_json(row, 23)?;
     // 旧版前 1000 格为进度采样，最后 50 格为归档，不能直接截取前 100 格。
     for history in [
         &mut task.download_rate_history,
@@ -121,20 +123,21 @@ impl TaskStore {
         let mut db = Connection::open(work_dir.join("tasks.sqlite3"))?;
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
         let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 3 {
+        const SCHEMA_VERSION: u32 = 4;
+        if version > SCHEMA_VERSION {
             tracing::error!(
                 operation = "check_schema",
                 version,
-                supported = 3,
+                supported = SCHEMA_VERSION,
                 "任务库来自更新版本的引擎，停止加载"
             );
             return Err("任务数据库版本高于当前程序支持的版本".into());
         }
-        if version < 3 {
+        if version < SCHEMA_VERSION {
             tracing::info!(
                 operation = "prepare_schema",
                 from_version = version,
-                to_version = 3,
+                to_version = SCHEMA_VERSION,
                 "开始建表或升级任务库"
             );
             let tx = db.transaction()?;
@@ -144,11 +147,22 @@ impl TaskStore {
             if version == 0 {
                 tx.execute_batch(include_str!("schema.sql"))?;
             } else {
-                migrate_v3(&tx)?;
+                if version < 3 {
+                    migrate_v3(&tx)?;
+                }
+                // 旧任务没有结构化原因，保留原始错误供诊断，不猜测状态码。
+                tx.execute_batch(
+                    "ALTER TABLE tasks ADD COLUMN failure_kind TEXT;
+                     ALTER TABLE tasks ADD COLUMN http_status INTEGER;",
+                )?;
             }
-            tx.pragma_update(None, "user_version", 3)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
-            tracing::info!(operation = "prepare_schema", version = 3, "任务库已就绪");
+            tracing::info!(
+                operation = "prepare_schema",
+                version = SCHEMA_VERSION,
+                "任务库已就绪"
+            );
         }
         Ok(Self(db))
     }
@@ -373,7 +387,7 @@ impl TaskStore {
     /// 纯状态切换不重写文件列表和断点。
     pub fn save_status(&self, task: &Task) -> Result<()> {
         let changed = self.0.execute(
-            "UPDATE tasks SET status=?1, updated_at=?2, last_error=?3, delete_files=?4
+            "UPDATE tasks SET status=?1, updated_at=?2, last_error=?3, delete_files=?4, failure_kind=?8, http_status=?9
              WHERE app_id=?5 AND protocol=?6 AND task_id=?7",
             params![
                 task.status.as_db(),
@@ -382,7 +396,7 @@ impl TaskStore {
                 task.delete_files,
                 task.client_id,
                 task.protocol as u8,
-                task.task_id
+                task.task_id, task.failure_kind, task.http_status
             ],
         )?;
         if changed != 1 {
@@ -410,8 +424,8 @@ impl TaskStore {
             "INSERT INTO tasks (app_id, protocol, task_id, magnet_url, torrent_path, name,
              save_path, wrapper_path, status, total_size, total_done, supports_range,
              download_rate_history, upload_rate_history, max_download_rate, max_upload_rate,
-             created_at, updated_at, completed_at, last_error, delete_files)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+             created_at, updated_at, completed_at, last_error, delete_files, failure_kind, http_status)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
              ON CONFLICT(app_id, protocol, task_id) DO UPDATE SET
                magnet_url=excluded.magnet_url, torrent_path=excluded.torrent_path, name=excluded.name,
                save_path=excluded.save_path, wrapper_path=excluded.wrapper_path,
@@ -419,7 +433,8 @@ impl TaskStore {
                supports_range=excluded.supports_range, download_rate_history=excluded.download_rate_history,
                upload_rate_history=excluded.upload_rate_history, max_download_rate=excluded.max_download_rate,
                max_upload_rate=excluded.max_upload_rate, updated_at=excluded.updated_at,
-               completed_at=excluded.completed_at, last_error=excluded.last_error, delete_files=excluded.delete_files
+               completed_at=excluded.completed_at, last_error=excluded.last_error, delete_files=excluded.delete_files,
+               failure_kind=excluded.failure_kind, http_status=excluded.http_status
              RETURNING id",
             params![task.client_id, task.protocol as u8, task.task_id, task.magnet_url,
                 task.torrent_path.as_ref().map(serde_json::to_string).transpose()?, task.name,
@@ -427,7 +442,7 @@ impl TaskStore {
                 task.status.as_db(), task.total_size.map(i64::try_from).transpose()?, i64::try_from(task.total_done)?, task.supports_range,
                 serde_json::to_string(&task.download_rate_history)?, serde_json::to_string(&task.upload_rate_history)?,
                 task.max_rate, task.max_upload_rate, i64::try_from(task.created_at)?, i64::try_from(task.modified_at)?, i64::try_from(task.completed_at)?,
-                task.message, task.delete_files],
+                task.message, task.delete_files, task.failure_kind, task.http_status],
             |row| row.get(0),
         )?;
         tx.execute("DELETE FROM task_files WHERE task_id=?1", [row_id])?;

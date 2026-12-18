@@ -942,6 +942,13 @@ fn directory_listing_associates_only_matching_unfinished_files() {
         active.task_id.as_deref(),
         Some("https://example.test/same.bin")
     );
+    let created = fs::metadata(downloads.join("same.bin"))
+        .unwrap()
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    assert_eq!(active.created_at, created);
     assert_eq!(active.size, Some(100));
     assert_eq!(active.downloaded, Some(50));
     assert!(

@@ -10,11 +10,12 @@ pub enum DownloadError {
     Network(reqwest::Error),
     Disk(io::Error),
     InvalidResponse(&'static str),
+    InvalidPath(String),
     HttpStatus(StatusCode),
     Worker(tokio::task::JoinError),
     UnexpectedEof,
     Checkpoint(String),
-    /// 网络中断后，只有已同步且版本仍然可信的文件区间可以复用。
+    /// 请求中断或被拒绝后，只有已同步且版本仍然可信的文件区间可以复用。
     Interrupted {
         source: Box<DownloadError>,
         checkpoint: Box<Checkpoint>,
@@ -29,6 +30,7 @@ impl std::fmt::Display for DownloadError {
             Self::Network(e) => write!(f, "HTTP 请求失败: {e}"),
             Self::Disk(e) => write!(f, "文件操作失败: {e}"),
             Self::InvalidResponse(reason) => f.write_str(reason),
+            Self::InvalidPath(reason) => f.write_str(reason),
             Self::HttpStatus(status) => write!(f, "HTTP 响应失败: {status}"),
             Self::Worker(e) => write!(f, "下载任务异常: {e}"),
             Self::UnexpectedEof => f.write_str("下载正文提前结束"),
@@ -42,6 +44,60 @@ impl DownloadError {
     /// 分片只能从已写入的位置重试。写盘失败、响应不合法或用户取消时立即退出。
     pub(super) fn retryable(&self) -> bool {
         matches!(self, Self::Network(_) | Self::UnexpectedEof)
+            || matches!(self, Self::HttpStatus(s) if matches!(s.as_u16(), 429 | 500 | 502 | 503 | 504))
+    }
+
+    /// 即使服务器拒绝后续请求，已经校验过版本并同步到磁盘的区间仍可用于手动继续。
+    pub(super) fn can_keep_ranges(&self) -> bool {
+        matches!(
+            self,
+            Self::Network(_) | Self::UnexpectedEof | Self::HttpStatus(_)
+        )
+    }
+
+    pub(crate) fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::HttpStatus(s) => Some(s.as_u16()),
+            Self::Interrupted { source, .. } => source.http_status(),
+            _ => None,
+        }
+    }
+
+    /// 在错误链仍有类型信息时分类。系统 DNS 和证书错误有时只提供底层描述。
+    pub(crate) fn failure_kind(&self) -> &'static str {
+        match self {
+            Self::Interrupted { source, .. } => source.failure_kind(),
+            Self::Network(e) if e.is_timeout() => "network_timeout",
+            Self::Network(e) => {
+                // 第一层可能带 URL，跳过它，避免把地址里的关键字误认成证书或 DNS 错误。
+                let causes = super::protocol::network_causes(e)[1..]
+                    .join(" ")
+                    .to_lowercase();
+                if [
+                    "dns error",
+                    "os error 11001",
+                    "failed to lookup address",
+                    "could not resolve host",
+                ]
+                .iter()
+                .any(|s| causes.contains(s))
+                {
+                    "dns"
+                } else if causes.contains("certificate") || causes.contains("证书") {
+                    "tls"
+                } else if e.is_connect() {
+                    "connection"
+                } else {
+                    "network"
+                }
+            }
+            Self::Disk(e) => match e.kind() {
+                io::ErrorKind::StorageFull => "disk_full",
+                io::ErrorKind::PermissionDenied => "permission",
+                _ => "disk_io",
+            },
+            _ => self.log_kind(),
+        }
     }
 
     pub fn checkpoint(&self) -> Option<&Checkpoint> {
@@ -57,6 +113,7 @@ impl DownloadError {
             Self::Network(_) => "network",
             Self::Disk(_) => "disk",
             Self::InvalidResponse(_) => "invalid_response",
+            Self::InvalidPath(_) => "invalid_path",
             Self::HttpStatus(_) => "http_status",
             Self::Worker(_) => "worker",
             Self::UnexpectedEof => "unexpected_eof",
