@@ -1,4 +1,4 @@
-name: build download
+name: Build Download Engine
 
 on:
   workflow_dispatch:
@@ -12,15 +12,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos-universal, os: macos-latest, targets: "aarch64-apple-darwin x86_64-apple-darwin", source: libdownload.dylib, output: download-macos-universal.dylib }
-          - { name: ios-arm64, os: macos-latest, targets: aarch64-apple-ios, source: libdownload.a, output: download-ios-arm64.a }
-          - { name: ios-simulator-universal, os: macos-latest, targets: "aarch64-apple-ios-sim x86_64-apple-ios", source: libdownload.a, output: download-ios-simulator-universal.a }
-          - { name: android-arm64, os: ubuntu-latest, targets: aarch64-linux-android, source: libdownload.so, output: download-android-arm64.so }
-          - { name: android-x64, os: ubuntu-latest, targets: x86_64-linux-android, source: libdownload.so, output: download-android-x64.so }
-          - { name: linux-x64, os: ubuntu-latest, targets: x86_64-unknown-linux-gnu, source: libdownload.so, output: download-linux-x64.so }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-gnu, source: libdownload.so, output: download-linux-arm64.so }
-          - { name: windows-x64, os: windows-latest, targets: x86_64-pc-windows-msvc, source: download.dll, output: download-windows-x64.dll, msvc: amd64 }
-          - { name: windows-arm64, os: windows-11-arm, targets: aarch64-pc-windows-msvc, source: download.dll, output: download-windows-arm64.dll, msvc: arm64 }
+          - { name: macos-universal, os: macos-latest, targets: "aarch64-apple-darwin x86_64-apple-darwin", source: libdownload_engine.dylib, output: download-macos-universal.dylib }
+          - { name: ios-arm64, os: macos-latest, targets: aarch64-apple-ios, source: libdownload_engine.a, output: download-ios-arm64.a }
+          - { name: ios-simulator-universal, os: macos-latest, targets: "aarch64-apple-ios-sim x86_64-apple-ios", source: libdownload_engine.a, output: download-ios-simulator-universal.a }
+          - { name: android-arm64, os: ubuntu-latest, targets: aarch64-linux-android, source: libdownload_engine.so, output: download-android-arm64.so }
+          - { name: android-x64, os: ubuntu-latest, targets: x86_64-linux-android, source: libdownload_engine.so, output: download-android-x64.so }
+          - { name: linux-x64, os: ubuntu-latest, targets: x86_64-unknown-linux-gnu, source: libdownload_engine.so, output: download-linux-x64.so }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-gnu, source: libdownload_engine.so, output: download-linux-arm64.so }
+          - { name: windows-x64, os: windows-latest, targets: x86_64-pc-windows-msvc, source: download_engine.dll, output: download-windows-x64.dll, msvc: amd64 }
+          - { name: windows-arm64, os: windows-11-arm, targets: aarch64-pc-windows-msvc, source: download_engine.dll, output: download-windows-arm64.dll, msvc: arm64 }
     runs-on: ${{ matrix.os }}
     env:
       TARGETS: ${{ matrix.targets }}
@@ -119,7 +119,7 @@ jobs:
           tar -czf "$OUTPUT.tar.gz" -C dist "$OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
-          name: wrapper-${{ matrix.name }}
+          name: engine-${{ matrix.name }}
           path: ${{ matrix.output }}.tar.gz
           if-no-files-found: error
 
@@ -129,15 +129,15 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: wrapper-release
+      group: engine-release
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: wrapper-*
+          pattern: engine-*
           path: artifacts
-      - name: Publish wrapper release
+      - name: Publish engine release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -149,7 +149,7 @@ jobs:
             echo "::error::VERSION must contain a version like 0.1.0"
             exit 1
           fi
-          tag="wrapper-v$VERSION"
+          tag="engine-v$VERSION"
           mkdir -p release
           assets=()
           for target in macos-universal ios-arm64 ios-simulator-universal android-arm64 android-x64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
@@ -160,7 +160,7 @@ jobs:
               *) ext=so ;;
             esac
             lib="download-$target.$ext"
-            archive="artifacts/wrapper-$target/$lib.tar.gz"
+            archive="artifacts/engine-$target/$lib.tar.gz"
             tar -tzf "$archive" | grep -Fx "$lib" > /dev/null
             asset="release/$tag-$target.tar.gz"
             cp "$archive" "$asset"

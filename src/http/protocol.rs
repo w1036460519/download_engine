@@ -27,13 +27,25 @@ pub(super) fn log_network_error(
     range: &str,
     started: Instant,
 ) {
-    let chain = network_causes(error);
-    tracing::error!(operation="http_network", stage, %url, range,
-        elapsed_ms=started.elapsed().as_millis() as u64,
-        is_connect=error.is_connect(), is_timeout=error.is_timeout(),
-        is_request=error.is_request(), is_redirect=error.is_redirect(), is_body=error.is_body(),
-        root_cause=chain.last().map(String::as_str).unwrap_or_default(),
-        error_chain=%chain.join(" -> "), detail=?error, "HTTP 网络异常");
+    // reqwest 的错误文本可能包含带签名的地址。只提取便于定位网络问题的分类和系统错误码。
+    let mut cause = error.source();
+    let mut io = None;
+    while let Some(inner) = cause {
+        if let Some(e) = inner.downcast_ref::<std::io::Error>() {
+            io = Some(e);
+        }
+        cause = inner.source();
+    }
+    tracing::error!(
+        operation = "http_network", task = %crate::logging::task_tag(url.as_str()), stage, range,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        redirected = error.url().is_some_and(|target| target != url),
+        status = error.status().map(|s| s.as_u16()),
+        is_connect = error.is_connect(), is_timeout = error.is_timeout(),
+        is_request = error.is_request(), is_redirect = error.is_redirect(), is_body = error.is_body(),
+        io_kind = ?io.map(|e| e.kind()), os_code = io.and_then(|e| e.raw_os_error()),
+        "HTTP 网络异常"
+    );
 }
 
 impl HttpEngine {
@@ -55,6 +67,7 @@ impl HttpEngine {
             .header(header::ACCEPT_ENCODING, "identity");
         let range = match range {
             Some(r) => {
+                // 内部区间不包含 end，HTTP Range 的最后一个字节要减一。
                 let value = format!("bytes={}-{}", r.start, r.end - 1);
                 request = request.header(header::RANGE, &value);
                 value
@@ -65,36 +78,28 @@ impl HttpEngine {
         if let Some(tag) = etag {
             request = request.header(header::IF_RANGE, tag);
         }
-        tracing::debug!(operation="http_send", %url, %range, if_range, "发起 HTTP GET");
+        tracing::debug!(operation = "http_send", task = %crate::logging::task_tag(url.as_str()), %range, if_range, "发起 HTTP GET");
         let response = tokio::select! {
             _ = cancel.cancelled() => {
-                tracing::debug!(operation="http_cancel", %url, %range, "等待响应头时取消");
+                tracing::debug!(operation = "http_cancel", task = %crate::logging::task_tag(url.as_str()), %range, "等待响应头时取消");
                 return Err(DownloadError::Cancelled);
             },
             result = request.send() => result.inspect_err(|e| log_network_error(e,"send",&url,&range,started))?,
         };
-        // 只记录下载决策依赖的响应头，避免输出 Cookie 等无关凭据。
-        let headers = response.headers();
-        let field = |name| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-        };
-        tracing::debug!(operation="http_response", %url, effective_url=%response.url(), %range,
-            status=response.status().as_u16(), version=?response.version(),
-            elapsed_ms=started.elapsed().as_millis() as u64,
-            content_range=field(header::CONTENT_RANGE), content_length=field(header::CONTENT_LENGTH),
-            encoding=field(header::CONTENT_ENCODING), accept_ranges=field(header::ACCEPT_RANGES),
-            etag=field(header::ETAG), disposition=field(header::CONTENT_DISPOSITION),
-            content_type=field(header::CONTENT_TYPE), "收到 HTTP 响应头");
+        tracing::debug!(
+            operation = "http_response", task = %crate::logging::task_tag(url.as_str()), %range,
+            redirected = response.url() != &url, status = response.status().as_u16(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            content_length = response.content_length(), identity = identity(&response),
+            "收到 HTTP 响应头"
+        );
         Ok(response)
     }
 
     /// 创建可入队的 HTTP 任务。添加时即使离线也可成功。
     pub(crate) fn draft_task(
         params: &crate::task::TaskParams,
-    ) -> Result<crate::manager::task::Task, DownloadError> {
+    ) -> Result<crate::task::Task, DownloadError> {
         let id = params
             .task_id
             .as_ref()
@@ -110,10 +115,10 @@ impl HttpEngine {
             .filter(|value| !value.is_empty())
             .unwrap_or("download")
             .to_owned();
-        Ok(crate::manager::task::Task::draft(
+        Ok(crate::task::Task::draft(
             params,
             crate::task::Protocol::Http,
-            id.clone(),
+            url.into(),
             name,
         ))
     }
@@ -122,11 +127,11 @@ impl HttpEngine {
     pub(crate) async fn parse_task(
         &self,
         params: &crate::task::TaskParams,
-    ) -> Result<crate::manager::task::Task, DownloadError> {
+    ) -> Result<crate::task::Task, DownloadError> {
         let mut task = Self::draft_task(params)?;
         let url = Url::parse(&task.task_id)
             .map_err(|_| DownloadError::InvalidResponse("无效 HTTP 下载地址"))?;
-        let metadata = self.probe(url, &CancellationToken::new()).await?;
+        let metadata = self.probe(url, &self.previews).await?;
         task.name = metadata.file_name;
         task.total_size = metadata.size;
         task.supports_range = metadata.supports_range;
@@ -151,7 +156,8 @@ impl HttpEngine {
         Ok(self.prepare(url, cancel).await?.metadata)
     }
 
-    /// 如果探测得到 200，把正文交给顺序下载，省去第二次 GET。
+    /// 只请求第一个字节，通过 206 和 Content-Range 确认服务器确实按范围返回。
+    /// 如果服务器返回 200，就把已打开的响应交给顺序下载，省去第二次 GET。
     pub(super) async fn inspect(
         &self,
         url: Url,
@@ -170,6 +176,7 @@ impl HttpEngine {
                 .get(header::CONTENT_RANGE)
                 .is_some_and(|v| v == "bytes */0")
         {
+            // 空文件没有第一个字节，416 配合 bytes */0 是有效结果。
             return Ok((metadata(&response, Some(0), false), None));
         } else if status == StatusCode::OK {
             return Ok((
@@ -177,7 +184,10 @@ impl HttpEngine {
                 Some(response),
             ));
         }
-        tracing::warn!(operation="http_probe_fallback", %url, %status, "Range 探测响应不可用，改用普通 GET");
+        tracing::warn!(
+            operation = "http_probe_fallback", task = %crate::logging::task_tag(url.as_str()),
+            status = status.as_u16(), "Range 探测响应不可用，改用普通 GET"
+        );
         drop(response);
         let response = self.send(url, None, None, cancel).await?;
         if response.status() != StatusCode::OK {
@@ -248,8 +258,7 @@ pub(super) fn content_range(response: &Response) -> Option<(Range<u64>, u64)> {
     .then_some((first..end, size))
 }
 
-// 文件名只能作为目标目录下的单个文件名使用。
-/// 清理候选文件名，使其可以作为本地目标文件名。
+/// 只取最末一级名称，阻止响应头指定保存目录，并避开 Windows 保留名称。
 fn safe_file_name(value: &str) -> Option<String> {
     let name = value.rsplit(['/', '\\']).next()?.trim();
     let name = name.replace(

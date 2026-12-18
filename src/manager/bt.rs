@@ -1,12 +1,12 @@
 //! BT 的会话采集和状态合并。解析和恢复由 Rust 调度器推进。
-use super::{Manager, TaskKey, TaskResult, now, task::Status};
+use super::{Manager, Status, Task, TaskKey, TaskResult, failed, task_key};
 use crate::{
     task::{Protocol, cover},
     torrent::{BtEvent, EventKind},
 };
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// 相对上次文件采集，进度向任一方向变化严格超过 0.1 个百分点才重读位图。
@@ -15,7 +15,7 @@ fn needs_segments(sampled: u64, done: u64, wanted: u64) -> bool {
 }
 
 impl Manager {
-    /// 一个 session 只有一个消费者，错过周期时跳过积压的 tick。
+    /// 一个会话只启动一个采集器。调度延迟时直接读取最新状态，不补跑错过的轮次。
     pub(crate) fn start_bt_polling(
         manager: &Arc<Mutex<Self>>,
         runtime: &tokio::runtime::Handle,
@@ -24,19 +24,34 @@ impl Manager {
         runtime.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut poll_failed = false;
             loop {
                 interval.tick().await;
                 let Some(manager) = manager.upgrade() else {
                     break;
                 };
-                tokio::task::block_in_place(|| {
-                    let mut manager = manager.lock().unwrap_or_else(|e| e.into_inner());
+                let healthy = tokio::task::block_in_place(|| {
+                    let Ok(mut manager) = manager.lock() else {
+                        return false;
+                    };
                     crate::logging::with_logging(|| {
-                        if let Err((_, reason)) = manager.poll_bt() {
-                            tracing::warn!(%reason,"BT 事件采集失败");
+                        // 同一次故障只报告首次失败和恢复，避免每半秒重复写日志。
+                        if !manager.config.network_allowed() {
+                            return;
                         }
+                        let failed = manager.poll_bt().is_err();
+                        if failed && !poll_failed {
+                            tracing::warn!(operation = "bt_poll", "BT 事件采集失败，下轮继续尝试");
+                        } else if !failed && poll_failed {
+                            tracing::info!(operation = "bt_poll", "BT 事件采集已恢复");
+                        }
+                        poll_failed = failed;
                     });
+                    true
                 });
+                if !healthy {
+                    break;
+                }
             }
         })
     }
@@ -52,15 +67,11 @@ impl Manager {
     }
 
     pub(super) fn apply_bt_events(&mut self, events: &[BtEvent]) {
-        // 直接遍历返回的集合。同批次写盘错误优先，其余事件保持原顺序。
+        // 先处理错误。同一批次再出现该任务的进度或完成事件时，状态检查会跳过它。
         let errors = events.iter().filter(|e| e.kind == EventKind::Error);
         let updates = events.iter().filter(|e| e.kind != EventKind::Error);
         for event in errors.chain(updates) {
-            let key = (
-                self.config.client_id.clone(),
-                Protocol::Torrent,
-                event.infohash(),
-            );
+            let key = TaskKey::new(&self.config.client_id, Protocol::Torrent, &event.infohash());
             // 已完成任务可能仍在做种，分享达标后由 libtorrent 桥接层回收。
             let Some(task) = self.tasks.get(&key) else {
                 continue;
@@ -73,10 +84,87 @@ impl Manager {
                 EventKind::Error => Err(super::failed(event.message())),
                 EventKind::Progress | EventKind::Completed => self.apply_bt_progress(&key, event),
             };
-            if let Err((_, reason)) = result {
+            if let Err(reason) = result {
                 self.fail_run(&key, reason);
             }
         }
+    }
+
+    /// 只有获得并发名额后才进入解析中。恢复时优先使用已验证的归档。
+    pub(super) fn start_torrent(&mut self, key: &TaskKey, mut task: Task) -> TaskResult<()> {
+        if task.directory.as_os_str().is_empty() {
+            return Err(failed("BT 下载目录不可用"));
+        }
+        if task.magnet_url.is_some()
+            && let Some(documents) = self.config.documents_dir()
+        {
+            crate::torrent::TorrentEngine::restore_metadata(&mut task, documents);
+        }
+        task.transition(Status::Resolving);
+        self.commit_run(task)?;
+        self.advance_torrent(key)
+    }
+
+    /// 解析中的任务已占用并发名额，优先检查元数据和保存路径，不依赖原生就绪通知。
+    pub(super) fn advance_active_torrents(&mut self) {
+        let resolving: Vec<_> = self
+            .tasks
+            .values()
+            .filter(|task| {
+                task.client_id == self.config.client_id
+                    && task.protocol == Protocol::Torrent
+                    && task.status == Status::Resolving
+            })
+            .map(task_key)
+            .collect();
+        for key in resolving {
+            if let Err(reason) = self.advance_torrent(&key) {
+                self.fail_run(&key, reason);
+            }
+        }
+    }
+
+    /// 同一任务的进度与文件区间在同一事务中提交，再通知任务变更。
+    pub(crate) fn flush_bt_changes(&mut self) {
+        // 先取走本批变化，只有提交失败的文件索引才留给下一轮重试。
+        for (key, indices) in std::mem::take(&mut self.bt_changes) {
+            let Some(task) = self.tasks.get(&key) else {
+                continue;
+            };
+            // 首次同步文件时完整保存，下载中的例行采样仅写变化的区间。
+            let result = if task.status == Status::Downloading {
+                self.store.save_bt_progress(task, &indices)
+            } else {
+                self.store.save(task)
+            };
+            if let Err(error) = result {
+                // 数据库持续不可写时所有任务都会重试。每 30 秒只记录一次代表性错误。
+                static LAST_REPORT: Mutex<Option<Instant>> = Mutex::new(None);
+                let mut last = LAST_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+                if last.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+                    *last = Some(Instant::now());
+                    let _span = tracing::error_span!(
+                        "bt_save_progress", task = %crate::logging::task_tag(&key.task_id),
+                        changed_files = indices.len(), status = ?task.status
+                    )
+                    .entered();
+                    crate::logging::db_error("bt_save_progress", error.as_ref());
+                }
+                self.bt_changes.insert(key, indices);
+                continue;
+            }
+            self.emit_task_change(&key);
+        }
+    }
+
+    /// 暂停后不保留原生句柄，下一次调度会重新校验文件。
+    pub(super) fn pause_torrent(&mut self, task: Task) -> TaskResult<()> {
+        self.torrent.pause(&task)?;
+        let key = task_key(&task);
+        self.finish_transfer(task, Some(Status::Paused))
+            .inspect_err(|reason| {
+                self.fail_run(&key, reason.to_string());
+            })
     }
 
     /// 解析中的任务已占用名额。每轮调度尝试推进一次，等待元数据或切换目录时立即返回。
@@ -86,7 +174,7 @@ impl Manager {
         if !self.torrent.load(task, &self.config)? || task.files.is_empty() {
             return Ok(());
         }
-        if task.wrapper_path.is_none() {
+        if task.wrapper_path.pending() {
             let mut planned = task.clone();
             self.prepare_torrent_path(&mut planned)?;
             self.commit_run(planned)?;
@@ -101,15 +189,16 @@ impl Manager {
     /// 完成事件返回时句柄可能已被回收，直接按 Rust 已选文件的大小收尾。
     fn apply_bt_progress(&mut self, key: &TaskKey, event: &BtEvent) -> TaskResult<()> {
         let task = self.tasks.get_mut(key).expect("已匹配 BT 任务");
+        // 磁力链接在拿到元数据前没有文件表，第一条进度用于补齐文件和保存位置。
         if event.kind == EventKind::Progress && task.files.is_empty() {
             self.torrent.load_files(task, &self.config)?;
-            if task.wrapper_path.is_some() {
+            if !task.wrapper_path.pending() {
                 // 已确认的目录不会再次分配，补回文件后直接完整保存。
                 let restored = task.clone();
                 return self.commit_run(restored);
             }
             // 正常由下一轮路径分配一起保存，提前退出时也能刷入数据库。
-            task.modified_at = now().max(task.modified_at.saturating_add(1));
+            task.touch();
             self.bt_changes.entry(key.clone()).or_default();
             return Ok(());
         }
@@ -118,8 +207,8 @@ impl Manager {
         }
         if event.kind == EventKind::Completed {
             let mut finished = task.clone();
-            finished.status = Status::Completed;
             finished.total_done = task.total_size.unwrap_or(event.done);
+            finished.transition(Status::Completed);
             for file in finished.files.iter_mut().filter(|file| file.selected) {
                 file.segments = file
                     .size
@@ -161,7 +250,7 @@ impl Manager {
         task.upload_rate = Some(up);
         task.max_rate = task.max_rate.max(down);
         task.max_upload_rate = Some(task.max_upload_rate.unwrap_or_default().max(up));
-        task.modified_at = now().max(task.modified_at.saturating_add(1));
+        task.touch();
         task.sample_history(true);
         self.bt_changes
             .entry(key.clone())

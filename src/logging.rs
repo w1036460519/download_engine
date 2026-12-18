@@ -1,4 +1,4 @@
-//! 日志
+//! 引擎日志按 UTC 日期轮转。后台线程和异步任务也要绑定当前会话，才能写进同一份文件。
 
 use std::{
     fmt, fs,
@@ -8,6 +8,7 @@ use std::{
     time::SystemTime,
 };
 
+use aws_lc_rs::digest::{SHA256, digest};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use tracing::Dispatch;
 use tracing_appender::{
@@ -16,11 +17,42 @@ use tracing_appender::{
 };
 use tracing_subscriber::fmt::{format::Writer, time::FormatTime, writer::MakeWriterExt};
 
+/// HTTP 任务 ID 可能含有签名。与 Flutter 的 TaskKey 统一取 SHA-256 的前 8 个字节，
+/// 方便在两份日志里搜索同一任务。短标识仅用于排查，同一来源在不同设备上会得到相同值。
+pub(crate) fn task_tag(id: &str) -> String {
+    let hash = digest(&SHA256, id.as_bytes());
+    let prefix = hash.as_ref()[..8]
+        .try_into()
+        .expect("SHA-256 摘要长度为 32 字节");
+    format!("{:016x}", u64::from_be_bytes(prefix))
+}
+
+/// 文件名、目录和错误原文可能带有用户信息。通过操作名和系统错误码区分
+/// 目录不存在、权限不足、磁盘已满等常见问题。
+pub(crate) fn io_error(operation: &'static str, error: &io::Error) {
+    tracing::error!(operation, io_kind = ?error.kind(), os_code = error.raw_os_error(), "系统调用失败");
+}
+
+/// SQLite 的扩展错误码能区分约束冲突、只读和磁盘错误。JSON 无法解析时记录行列号。
+pub(crate) fn db_error(operation: &'static str, error: &(dyn std::error::Error + 'static)) {
+    if let Some(sqlite) = error.downcast_ref::<rusqlite::Error>() {
+        if let Some(code) = sqlite.sqlite_error() {
+            tracing::error!(operation, sqlite_code = code.extended_code, reason = ?code.code, "SQLite 操作失败");
+        } else {
+            tracing::error!(operation, "SQLite 读取或转换字段失败");
+        }
+    } else if let Some(json) = error.downcast_ref::<serde_json::Error>() {
+        tracing::error!(operation, category = ?json.classify(), line = json.line(), column = json.column(), "任务记录的 JSON 无法解析");
+    } else {
+        tracing::error!(operation, "任务数据校验失败");
+    }
+}
+
 /// 日志文件名前缀。
 pub(crate) const PREFIX: &str = "download_engine_";
 /// 日志文件扩展名。
 const SUFFIX: &str = "jsonl";
-/// 保留30天的日志。
+/// 保留 30 天的日志。
 const RETENTION_DAYS: i64 = 30;
 // 每次清理优先保留最新日志，当天正在写入的文件不截断。
 const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
@@ -29,7 +61,7 @@ const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
 static LOG: Mutex<Option<LogSession>> = Mutex::new(None);
 
 struct LogSession {
-    /// 日志调度器。
+    /// 只绑定引擎自己的线程和任务，避免更改宿主的全局日志配置。
     dispatch: Dispatch,
     /// 持有后台写盘线程的守卫，释放时尝试刷完队列中的日志。
     _worker: WorkerGuard,
@@ -40,7 +72,7 @@ struct LogSession {
 }
 
 struct Retention {
-    /// 位于 Documents 下的应用日志目录。
+    /// 只在应用的日志目录里清理引擎生成的文件。
     directory: PathBuf,
 }
 

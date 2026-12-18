@@ -17,40 +17,37 @@ fn main() {
     let target = env::var("TARGET").expect("Cargo target");
     let triplet = env::var("VCPKG_TARGET_TRIPLET").unwrap_or_else(|_| triplet(&target).to_owned());
     let install_root = env::var_os("VCPKG_INSTALLED_DIR");
+    // torrent-release.py 按 Rust 目标分目录，直接用 vcpkg 安装时只有 triplet 这一层。
     let installed = install_root
         .as_ref()
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("vcpkg_installed"))
+        .unwrap_or_else(|| {
+            let root = PathBuf::from("vcpkg_installed");
+            let fetched = root.join(&target);
+            if fetched
+                .join(&triplet)
+                .join("include/libtorrent/version.hpp")
+                .is_file()
+            {
+                fetched
+            } else {
+                root
+            }
+        })
         .join(&triplet);
     let project = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let local = project.join("../../self/download/download_wrapper");
-    // 本机按架构安装的 libtorrent 独立于旧 wrapper，cargo clean 不会移除它。
-    let mut prebuilt = project.join("../tools/libtorrent").join(&triplet);
-    if !prebuilt.join("include/libtorrent/version.hpp").is_file() {
-        prebuilt = local.join("build-libtorrent/macos-universal");
-    }
+    // 本机预编译目录按架构同时存放 libtorrent、Boost 和 OpenSSL。
+    let prebuilt = project.join("../tools/libtorrent").join(&triplet);
     let manual = env::var_os("LIBTORRENT_DIR").map(PathBuf::from);
     let adjacent = install_root.is_none()
         && target.ends_with("-apple-darwin")
         && !installed.join("include/libtorrent/version.hpp").is_file()
         && prebuilt.join("include/libtorrent/version.hpp").is_file();
-    let torrent = manual.clone().unwrap_or_else(|| {
-        if adjacent {
-            prebuilt
-        } else {
-            installed.clone()
-        }
-    });
+    let root = if adjacent { prebuilt } else { installed };
+    let torrent = manual.clone().unwrap_or_else(|| root.clone());
     let deps = env::var_os("LIBTORRENT_DEPS_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            if adjacent {
-                local.join("vcpkg_installed").join(&triplet)
-            } else {
-                installed
-            }
-        });
-
+        .unwrap_or(root);
     println!(
         "cargo:rerun-if-changed={}",
         torrent.join("include/libtorrent/version.hpp").display()

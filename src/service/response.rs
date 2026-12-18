@@ -3,17 +3,22 @@
 use serde::Serialize;
 
 use crate::{
-    manager::{TaskResult, task::Task},
-    task::TaskFileFfi,
+    error::{TaskError, TaskResult},
+    task::Task,
+    transfer::TaskFileFfi,
 };
 
 #[derive(Serialize)]
 pub(crate) struct ParsedTaskFfi {
+    /// 添加任务时原样传回，避免重定向或再次解析导致两次操作指向不同资源。
     task_id: String,
     name: String,
+    /// 字节数。磁力链接尚未拿到元数据，或 HTTP 未返回长度时为 null。
     total_size: Option<u64>,
+    /// HTTP 服务器是否支持按字节范围读取，决定能否分片下载。
     supports_range: bool,
     files: Vec<TaskFileFfi>,
+    /// 命中本机种子归档时返回可读路径，可直接用于添加任务。
     torrent_path: Option<std::path::PathBuf>,
 }
 
@@ -37,8 +42,11 @@ impl ParsedTaskFfi {
 
 #[derive(Serialize)]
 pub(crate) struct ApiResponse<T> {
+    /// HTTP 200 只说明请求已处理。业务结果看这里，0 成功，1 服务异常，3 参数有误，5 操作失败。
     code: u8,
+    /// 供调用方展示，可能包含第三方返回的原文，不能整段写入日志。
     msg: String,
+    /// 暂停、删除等操作成功时也会返回 null。
     data: Option<T>,
 }
 
@@ -50,9 +58,13 @@ impl<T> From<TaskResult<T>> for ApiResponse<T> {
                 msg: String::new(),
                 data: Some(data),
             },
-            Err((code, msg)) => Self {
-                code,
-                msg,
+            Err(error) => Self {
+                code: match error {
+                    TaskError::Service(_) => 1,
+                    TaskError::InvalidInput(_) => 3,
+                    TaskError::NotFound | TaskError::Failed(_) => 5,
+                },
+                msg: error.to_string(),
                 data: None,
             },
         }
@@ -60,7 +72,29 @@ impl<T> From<TaskResult<T>> for ApiResponse<T> {
 }
 
 impl<T> ApiResponse<T> {
-    pub fn error(&self) -> Option<(u8, &str)> {
-        (self.code != 0).then_some((self.code, self.msg.as_str()))
+    pub fn error_code(&self) -> Option<u8> {
+        (self.code != 0).then_some(self.code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_keep_the_app_contract() {
+        for (error, code) in [
+            (TaskError::Service("服务错误".into()), 1),
+            (TaskError::InvalidInput("参数错误".into()), 3),
+            (TaskError::Failed("操作失败".into()), 5),
+            (TaskError::NotFound, 5),
+        ] {
+            let message = error.to_string();
+            let response: ApiResponse<()> = Err(error).into();
+            assert_eq!(
+                serde_json::to_value(response).unwrap(),
+                serde_json::json!({"code":code, "msg":message, "data":null})
+            );
+        }
     }
 }

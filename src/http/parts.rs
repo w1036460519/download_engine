@@ -14,6 +14,7 @@ pub(crate) fn multiple(size: u64) -> bool {
 pub(crate) struct HttpPart {
     pub start: u64,
     pub end: u64,
+    /// 这一格内累计写入的字节可能不连续，不能据此计算下一次请求的起点。
     pub downloaded: u64,
 }
 

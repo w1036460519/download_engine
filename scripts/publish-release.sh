@@ -7,12 +7,12 @@ shift
 assets=("$@")
 options=(--draft=false --prerelease=false)
 case "$tag" in
-  wrapper-v*) description="Rust wrapper"; expected=9 ;;
+  engine-v*) description="Download Engine"; expected=9 ;;
   torrent-v*) description="Prebuilt libtorrent, Boost and OpenSSL"; expected=11; options+=(--latest=false) ;;
   *) echo "::error::未知发布标签 $tag"; exit 1 ;;
 esac
 
-# macOS 和 iOS 模拟器的依赖按架构分别打包，wrapper 则已合并为通用库。
+# macOS 和 iOS 模拟器的依赖按架构分别打包，引擎则已合并为通用库。
 if (( ${#assets[@]} != expected )); then
   echo "::error::$tag 需要 $expected 个压缩包，实际 ${#assets[@]} 个"
   exit 1

@@ -169,11 +169,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "download"
-version = "0.1.0"
+name = "download_engine"
+version = "0.1.2"
 dependencies = [
+ "aws-lc-rs",
  "cc",
  "chrono",
+ "httparse",
  "percent-encoding",
  "reqwest",
  "rusqlite",

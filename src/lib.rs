@@ -2,9 +2,15 @@
 
 pub mod http;
 
+mod api;
+mod config;
+mod error;
 mod ffi;
+mod listener;
 mod logging;
 mod manager;
 mod service;
+mod storage;
 mod task;
 mod torrent;
+mod transfer;

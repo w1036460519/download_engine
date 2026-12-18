@@ -1,0 +1,13 @@
+# Cargo 编译产物
+/target/
+
+# RustRover / IntelliJ 本机项目配置
+/.idea/
+*.iml
+
+# macOS Finder 生成的文件
+.DS_Store
+/identifier.sqlite*
+/vcpkg_installed/
+/native-dist/
+/dist/

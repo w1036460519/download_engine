@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -10,6 +11,7 @@
 #include <limits>
 #include <string>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 #include <libtorrent/error_code.hpp>
@@ -40,6 +42,19 @@ struct LibTorrentTask {
     void* owner;  // 为空表示调用失败。
 };
 
+struct BtConfig {
+    int download;
+    int upload;
+    int ratio;
+    int proxy;  // 0 直连，1 HTTP，2 SOCKS5。
+    int port;
+    const char* host;
+    const char* username;
+    const char* password;
+    const char* const* trackers;
+    std::size_t tracker_count;
+};
+
 namespace {
 // 字符串和数组留在 C++ 堆上，跨语言只传递指针和长度。
 struct TaskStorage {
@@ -55,11 +70,61 @@ LibTorrentTask into_task(std::unique_ptr<TaskStorage> task) noexcept {
             task->torrent.data(), task->torrent.size(), task.release()};
 }
 
-// 只订阅任务状态、存储和错误通知。
-lt::settings_pack session_settings() {
-    lt::settings_pack settings;
-    settings.set_int(lt::settings_pack::alert_mask, static_cast<std::uint32_t>(lt::alert_category::status | lt::alert_category::storage | lt::alert_category::error));
+using Settings = lt::settings_pack;
+
+Settings session_settings(const BtConfig& config) {
+    Settings settings;
+    settings.set_int(Settings::alert_mask, static_cast<std::uint32_t>(lt::alert_category::status | lt::alert_category::storage | lt::alert_category::error));
+    settings.set_int(Settings::download_rate_limit, config.download);
+    settings.set_int(Settings::upload_rate_limit, config.upload);
+    const bool auth = *config.username || *config.password;
+    int type = Settings::none;
+    if (config.proxy == 1) type = auth ? Settings::http_pw : Settings::http;
+    if (config.proxy == 2) type = auth ? Settings::socks5_pw : Settings::socks5;
+    // 关闭代理时 Rust 会传空字符串和端口 0，一并清掉上次的地址和凭据。
+    settings.set_int(Settings::proxy_type, type);
+    settings.set_int(Settings::proxy_port, config.port);
+    settings.set_str(Settings::proxy_hostname, config.host);
+    settings.set_str(Settings::proxy_username, config.username);
+    settings.set_str(Settings::proxy_password, config.password);
+    settings.set_bool(Settings::proxy_hostnames, true);
+    settings.set_bool(Settings::proxy_peer_connections, true);
+    settings.set_bool(Settings::proxy_tracker_connections, true);
+    // HTTP 代理不支持 UDP。切回直连或 SOCKS5 后恢复 DHT 和 uTP。
+    settings.set_bool(Settings::enable_dht, config.proxy != 1);
+    settings.set_bool(Settings::enable_outgoing_utp, config.proxy != 1);
     return settings;
+}
+
+bool proxy_changed(const Settings& old, const Settings& next) {
+    return old.get_int(Settings::proxy_type) != next.get_int(Settings::proxy_type)
+        || old.get_int(Settings::proxy_port) != next.get_int(Settings::proxy_port)
+        || old.get_str(Settings::proxy_hostname) != next.get_str(Settings::proxy_hostname)
+        || old.get_str(Settings::proxy_username) != next.get_str(Settings::proxy_username)
+        || old.get_str(Settings::proxy_password) != next.get_str(Settings::proxy_password);
+}
+
+// 只有引擎附加的地址标记为 source_client。种子、磁力自带的同名地址仍保留原来源。
+bool custom_tracker(const lt::announce_entry& tracker) {
+    return tracker.source == lt::announce_entry::source_client;
+}
+
+void apply_trackers(const lt::torrent_handle& handle, const std::vector<std::string>& urls) {
+    // 磁力只有拿到元数据后才能判定是否私有，之前不向附加 Tracker 暴露 infohash。
+    const auto info = handle.torrent_file();
+    if (!info || !info->is_valid() || info->priv()) return;
+    auto trackers = handle.trackers();
+    const auto end = std::remove_if(trackers.begin(), trackers.end(), custom_tracker);
+    bool changed = end != trackers.end();
+    trackers.erase(end, trackers.end());
+    std::unordered_set<std::string> seen;
+    for (const auto& tracker : trackers) seen.insert(tracker.url);
+    for (const auto& url : urls) {
+        if (!seen.insert(url).second) continue;
+        trackers.emplace_back(url).source = lt::announce_entry::source_client;
+        changed = true;
+    }
+    if (changed) handle.replace_trackers(trackers);
 }
 
 // 将二进制哈希转为小写十六进制任务 ID。
@@ -117,7 +182,7 @@ std::string task_hash(const lt::torrent_handle& handle, const lt::info_hash_t& h
 
 // 每条记录只携带一个任务标识。
 enum class EventKind : std::uint8_t { progress = 0, completed = 1, error = 2 };
-enum class StopMode : std::uint8_t { pause, delete_partfile, delete_files };
+enum class StopMode : std::uint8_t { pause, delete_partfile };
 
 // 暂停后由调度器重新装载。普通移除保留正文和跨文件分片。
 void pause_and_remove(lt::session& session, const lt::torrent_handle& handle) {
@@ -136,7 +201,9 @@ void remove_partfile(const char* directory, const char* id, const char* archive)
     if (!directory) return;
     namespace fs = std::filesystem;
     const auto folder = fs::u8path(directory) / ".bt";
-    if (!fs::is_directory(fs::symlink_status(folder))) return;
+    const auto status = fs::symlink_status(folder);
+    if (!fs::exists(status)) return;
+    if (!fs::is_directory(status)) throw std::runtime_error("BT 分片目录已被替换");
     std::string hash(id);
     if (hash.size() == 40 && archive) {
         // 混合种子用 v1 作为任务 ID，但 libtorrent 存储使用截断后的 v2。
@@ -149,7 +216,11 @@ void remove_partfile(const char* directory, const char* id, const char* archive)
     }
     if ((hash.size() != 40 && hash.size() != 64)
         || hash.find_first_not_of("0123456789abcdef") != std::string::npos) return;
-    fs::remove(folder / ("." + hash.substr(0, 40) + ".parts"));
+    const auto part = folder / ("." + hash.substr(0, 40) + ".parts");
+    const auto file = fs::symlink_status(part);
+    if (!fs::exists(file)) return;
+    if (!fs::is_regular_file(file)) throw std::runtime_error("BT 分片文件已被替换");
+    fs::remove(part);
 }
 
 struct BtEvent {
@@ -181,11 +252,44 @@ constexpr bool reached_ratio(std::int64_t uploaded, std::int64_t wanted, int rat
     return ratio <= 0 || wanted <= 0 || uploaded / wanted >= ratio;
 }
 
-struct DownloadSession {
-    lt::session session{session_settings()};  // 所有 BT 任务共用的会话。
-    int seed_ratio_limit = 0;  // 分享倍率，0 表示完成后立即回收句柄。
+// 暂停或删除后仍可能收到旧通知。libtorrent 2.1.2 在句柄已释放时调用 in_session()
+// 会抛异常，中断整批通知。仍持有对象的句柄也可能已经退出会话，所以两项都要检查。
+bool active_handle(const lt::torrent_handle& handle) {
+    if (!handle.is_valid()) return false;
+    try {
+        return handle.in_session();
+    } catch (const lt::system_error& error) {
+        // is_valid() 和 in_session() 之间，后台线程也可能刚好释放最后一个引用。
+        if (error.code() == lt::errors::invalid_torrent_handle) return false;
+        throw;
+    }
+}
 
-    explicit DownloadSession(int ratio) : seed_ratio_limit(ratio) {}
+struct DownloadSession {
+    lt::session session;  // 所有 BT 任务共用的会话。
+    int seed_ratio_limit = 0;  // 分享倍率，0 表示完成后立即回收句柄。
+    std::vector<std::string> trackers;
+    std::vector<BtEvent> events;  // 等待删除回执时也要保留其他任务的通知。
+
+    explicit DownloadSession(const BtConfig& config)
+        : session(session_settings(config)), seed_ratio_limit(config.ratio),
+          trackers(config.trackers, config.trackers + config.tracker_count) {}
+
+    void configure(const BtConfig& config) {
+        auto settings = session_settings(config);
+        std::vector<std::string> next(config.trackers, config.trackers + config.tracker_count);
+        // apply_settings 只影响新连接。切换代理时先断开旧连接，保留句柄、文件选择和做种状态。
+        const bool reconnect = proxy_changed(session.get_settings(), settings);
+        if (reconnect) session.pause();
+        session.apply_settings(std::move(settings));
+        if (reconnect) session.resume();
+        seed_ratio_limit = config.ratio;
+        if (next == trackers) return;
+        for (const auto& handle : session.get_torrents()) {
+            if (active_handle(handle)) apply_trackers(handle, next);
+        }
+        trackers = std::move(next);
+    }
 
     // 一个应用使用一个会话，直接按 v1 或 v2 infohash 查找。
     lt::torrent_handle find(const std::string& hash) const {
@@ -203,9 +307,27 @@ struct DownloadSession {
         return handle;
     }
 
-    // 采集本轮已到达的通知，完成采集后统一回收达标的句柄。
     std::vector<BtEvent> poll() {
-        std::vector<BtEvent> events;
+        session.post_torrent_updates({});
+        collect_alerts(nullptr);
+        return std::exchange(events, {});
+    }
+
+    void delete_partfile(const lt::torrent_handle& handle) {
+        session.remove_torrent(handle, lt::session_handle::delete_partfile);
+        const auto deadline = lt::clock_type::now() + std::chrono::seconds(10);
+        for (;;) {
+            const auto now = lt::clock_type::now();
+            if (now >= deadline || !session.wait_for_alert(deadline - now))
+                throw std::runtime_error("等待 BT 删除回执超时");
+            if (collect_alerts(&handle)) return;
+        }
+    }
+
+    // 删除回执到达时句柄已经离开会话，仍可按句柄身份匹配本次请求。
+    bool collect_alerts(const lt::torrent_handle* deleting) {
+        bool deleted = false;
+        std::string delete_error;
         // 完成通知和补查产生的 status 是临时对象，只保留本批达标的句柄。
         std::vector<lt::torrent_handle> to_retire;
         // 先写入公共字段，再由调用方补充进度或错误信息。
@@ -223,7 +345,7 @@ struct DownloadSession {
         // 有元数据就上报，不按暂停、校验或移盘状态过滤进度。
         const auto collect = [&](const lt::torrent_status& status) {
             // 旧句柄在后台 I/O 结束前仍可能有效，不能把迟到事件交给同哈希的新任务。
-            if (!status.handle.in_session()) return;
+            if (!active_handle(status.handle)) return;
             if (status.errc) return failure(status.handle, status.errc.message());
             if (!status.has_metadata) return;
 
@@ -241,8 +363,6 @@ struct DownloadSession {
             }
         };
 
-        // 状态请求是异步的，本轮未到达的结果由下一轮读取。
-        session.post_torrent_updates({});
         std::vector<lt::alert*> alerts;
         session.pop_alerts(&alerts);
         for (const auto* alert : alerts) {
@@ -261,7 +381,13 @@ struct DownloadSession {
             const auto* torrent = dynamic_cast<const lt::torrent_alert*>(alert);
             if (!torrent) continue;
             const auto& handle = torrent->handle;
-            if (!handle.in_session()) continue;
+            if (deleting && handle == *deleting) {
+                if (lt::alert_cast<lt::torrent_deleted_alert>(alert)) deleted = true;
+                if (auto* error = lt::alert_cast<lt::torrent_delete_failed_alert>(alert))
+                    delete_error = "BT 删除失败：" + error->error.message();
+                continue;
+            }
+            if (!active_handle(handle)) continue;
             if (auto* added = lt::alert_cast<lt::add_torrent_alert>(alert)) {
                 if (!added->error) handle.post_status({});
             } else if (lt::alert_cast<lt::metadata_received_alert>(alert)) {
@@ -279,9 +405,10 @@ struct DownloadSession {
 
         // 同批可能还有该任务的错误通知，全部采集完再移除，保留下载文件。
         for (const auto& handle : to_retire) {
-            if (handle.in_session()) session.remove_torrent(handle);
+            if (active_handle(handle)) session.remove_torrent(handle);
         }
-        return events;
+        if (!delete_error.empty()) throw std::runtime_error(delete_error);
+        return deleted;
     }
 };
 
@@ -385,9 +512,9 @@ LibTorrentTask lib_torrent_parse(const char* data, std::size_t size, bool magnet
 void lib_torrent_free(void* owner) noexcept { delete static_cast<TaskStorage*>(owner); }
 
 // 首次调度 BT 任务时创建共享会话。
-void* lib_bt_open(int ratio, char* error, std::size_t capacity) noexcept {
+void* lib_bt_open(const BtConfig* config, char* error, std::size_t capacity) noexcept {
     try {
-        return new DownloadSession(ratio);
+        return new DownloadSession(*config);
     } catch (const std::exception& exception) {
         copy_error(error, capacity, exception.what());
     } catch (...) {
@@ -456,6 +583,8 @@ int lib_bt_resume(void* session, const char* infohash, const char* path,
             return 0;
         }
         select_files(handle, selected, count);
+        // 种子和磁力都在元数据、路径及选中文件就绪后走到这里。
+        if (!owner.trackers.empty()) apply_trackers(handle, owner.trackers);
         handle.unset_flags(lt::torrent_flags::upload_mode);
         handle.resume();
         return 1;
@@ -518,8 +647,9 @@ LibTorrentTask lib_task_file(void* session, const char* infohash, char* error, s
         try {
             lt::add_torrent_params params;
             params.ti = std::make_shared<lt::torrent_info>(*info);
-            // 归档时保留当前句柄的 tracker 和 Web Seed，便于重启后恢复。
+            // 自定义 Tracker 仅随当前设置生效，不能固化到种子归档。
             for (const auto& tracker : handle.trackers()) {
+                if (custom_tracker(tracker)) continue;
                 params.trackers.push_back(tracker.url);
                 params.tracker_tiers.push_back(tracker.tier);
             }
@@ -535,11 +665,13 @@ LibTorrentTask lib_task_file(void* session, const char* infohash, char* error, s
     return result;
 }
 
-// 0 表示没有可清理的原生存储，1 表示请求已提交。无需等待删除通知。
+// 0 表示没有可清理的原生存储，1 表示暂停或分片清理已完成。
 int lib_bt_stop(void* session, const char* infohash, StopMode mode, const char* directory,
                char* error, std::size_t capacity) noexcept {
     return checked(error, capacity, [&] {
         auto& owner = *static_cast<DownloadSession*>(session);
+        owner.events.erase(std::remove_if(owner.events.begin(), owner.events.end(),
+            [&](const BtEvent& e) { return std::strcmp(e.infohash, infohash) == 0; }), owner.events.end());
         const auto handle = owner.find(infohash);
         if (!handle.is_valid()) return 0;
         if (mode == StopMode::pause) {
@@ -553,13 +685,12 @@ int lib_bt_stop(void* session, const char* infohash, StopMode mode, const char* 
             owner.session.remove_torrent(handle);
             return 0;
         }
-        owner.session.remove_torrent(handle, mode == StopMode::delete_files
-            ? lt::session_handle::delete_files : lt::session_handle::delete_partfile);
+        owner.delete_partfile(handle);
         return 1;
     });
 }
 
-// 无句柄的文件清理与移除请求分开，清理失败不改变任务的删除结果。
+// 无句柄时同步清理分片，错误原样交给调用方。
 int lib_bt_remove_partfile(const char* directory, const char* id, const char* archive,
                            char* error, std::size_t capacity) noexcept {
     return checked(error, capacity, [&] {
@@ -572,6 +703,7 @@ int lib_bt_remove_partfile(const char* directory, const char* id, const char* ar
 int lib_bt_pause_all(void* session, char* error, std::size_t capacity) noexcept {
     return checked(error, capacity, [&] {
         auto& owner = *static_cast<DownloadSession*>(session);
+        owner.events.clear();
         for (const auto& handle : owner.session.get_torrents()) {
             pause_and_remove(owner.session, handle);
         }
@@ -589,17 +721,10 @@ int lib_bt_poll(void* session, Batch<BtEvent>* result,
     });
 }
 
-// 配置只更新限速和分享倍率。收到任务事件时再判断是否回收。
-int lib_bt_configure(void* session, int rate, int ratio,
+int lib_bt_configure(void* session, const BtConfig* config,
                     char* error, std::size_t capacity) noexcept {
     return checked(error, capacity, [&] {
-        auto& owner = *static_cast<DownloadSession*>(session);
-        lt::settings_pack settings;
-        // 上传和下载分别使用相同的速率上限，单位为字节每秒。
-        settings.set_int(lt::settings_pack::download_rate_limit, rate);
-        settings.set_int(lt::settings_pack::upload_rate_limit, rate);
-        owner.session.apply_settings(std::move(settings));
-        owner.seed_ratio_limit = ratio;
+        static_cast<DownloadSession*>(session)->configure(*config);
         return 1;
     });
 }

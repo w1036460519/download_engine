@@ -1,245 +1,20 @@
 //! BT 引擎负责解析下载来源、控制原生会话，并将事件和文件进度转换为 Rust 数据。
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{CString, c_char, c_void},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::NonNull,
 };
 
 use crate::{
-    manager::{TaskResult, failed, input, task::Task},
-    task::{Protocol, TaskFile, TaskParams},
+    error::{TaskResult, failed, input},
+    logging::{io_error, task_tag},
+    task::{Protocol, Task, TaskFile, TaskParams},
 };
 
-/// 解析和按 infohash 查询共用的返回值。独占 owner，不能复制。
-#[repr(C)]
-struct LibTorrentTask {
-    /// 任务的十六进制 infohash，读取磁力元数据时沿用已有任务 ID。
-    id: *const c_char,
-    /// 种子名称或磁力链接中的显示名称，可能为空。
-    name: *const c_char,
-    /// 已排除填充文件的连续数组。
-    files: *const LibTorrentTaskFile,
-    file_count: usize,
-    /// 可供归档的磁力元数据，长度为零时不可解引用。
-    torrent: *const u8,
-    torrent_size: usize,
-    /// C++ 分配的存储对象，空指针表示调用失败。
-    owner: *mut c_void,
-}
-
-#[repr(C)]
-struct LibTorrentTaskFile {
-    /// 相对于任务保存目录的路径，字符串由原生元数据持有。
-    path: *const c_char,
-    /// 文件大小，单位为字节。
-    size: u64,
-    /// 种子中的原始文件编号，跳过填充文件后可能不连续。
-    index: u32,
-}
-
-/// 与 C++ StopMode 对齐。暂停和重加只移除句柄，用户删除才清理文件。
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum StopMode {
-    Pause = 0,
-    DeletePartfile = 1,
-    DeleteFiles = 2,
-}
-
-unsafe extern "C" {
-    // 创建 session
-    fn lib_bt_open(ratio: i32, error: *mut c_char, capacity: usize) -> *mut c_void;
-
-    // 释放 session
-    fn lib_bt_close(session: *mut c_void);
-
-    // 向 session 中添加任务
-    fn lib_bt_load(
-        engine: *mut c_void,
-        infohash: *const c_char,
-        source: *const c_char,
-        magnet: bool,
-        hint: *const c_char,
-        directory: *const c_char,
-        error: *mut c_char,
-        capacity: usize,
-    ) -> i32;
-
-    // 继续任务
-    fn lib_bt_resume(
-        engine: *mut c_void,
-        infohash: *const c_char,
-        directory: *const c_char,
-        selected: *const u32,
-        count: usize,
-        error: *mut c_char,
-        capacity: usize,
-    ) -> i32;
-
-    // 按 infohash 获取任务名称、文件列表和可归档的种子字节。
-    fn lib_task_file(
-        engine: *mut c_void,
-        infohash: *const c_char,
-        error: *mut c_char,
-        capacity: usize,
-    ) -> LibTorrentTask;
-    // 读取每个文件已经校验的字节区间。
-    fn lib_bt_file_segments(
-        engine: *mut c_void,
-        hash: *const c_char,
-        result: *mut Batch<FileRange>,
-        error: *mut c_char,
-        capacity: usize,
-    ) -> i32;
-    // 按任务标识停止，返回 0 表示没有可操作的原生存储。
-    fn lib_bt_stop(
-        engine: *mut c_void,
-        infohash: *const c_char,
-        mode: StopMode,
-        directory: *const c_char,
-        error: *mut c_char,
-        capacity: usize,
-    ) -> i32;
-    // 没有可操作的句柄时只清理该任务的跨文件分片。
-    fn lib_bt_remove_partfile(
-        directory: *const c_char,
-        infohash: *const c_char,
-        archive: *const c_char,
-        error: *mut c_char,
-        capacity: usize,
-    ) -> i32;
-    fn lib_bt_pause_all(engine: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
-    // 获取一批已到达的事件。
-    fn lib_bt_poll(
-        engine: *mut c_void,
-        result: *mut Batch<BtEvent>,
-        error: *mut c_char,
-        capacity: usize,
-    ) -> i32;
-    // 更新上下行速率上限和分享倍率。
-    fn lib_bt_configure(
-        engine: *mut c_void,
-        rate: i32,
-        ratio: i32,
-        error: *mut c_char,
-        capacity: usize,
-    ) -> i32;
-    // 解析磁力链接或种子原文，返回完整任务信息。
-    fn lib_torrent_parse(
-        data: *const u8,
-        size: usize,
-        magnet: bool,
-        restore_v2: bool,
-        error: *mut c_char,
-        capacity: usize,
-    ) -> LibTorrentTask;
-    fn lib_torrent_free(owner: *mut c_void);
-}
-
-impl Drop for LibTorrentTask {
-    fn drop(&mut self) {
-        if !self.owner.is_null() {
-            unsafe { lib_torrent_free(self.owner) };
-        }
-    }
-}
-
-/// 本次查询返回的只读集合。持有期间可以继续操作 session，离开作用域时由 C++ 释放。
-#[repr(C)]
-pub(crate) struct Batch<T> {
-    /// 原生数组的首地址，空批次允许为空指针。
-    data: *const T,
-    /// 数组元素个数。
-    count: usize,
-    /// 持有数组的 C++ vector，释放时要传回这个指针。
-    owner: *mut c_void,
-    /// 由 C++ 提供的释放函数，空批次无需释放。
-    release: Option<unsafe extern "C" fn(*mut c_void)>,
-}
-
-impl<T> Batch<T> {
-    /// 构造空的输出参数，交给原生函数填充。
-    fn empty() -> Self {
-        Self {
-            data: std::ptr::null(),
-            count: 0,
-            owner: std::ptr::null_mut(),
-            release: None,
-        }
-    }
-
-    /// 借用批次中的数据，不复制数组。
-    pub fn items(&self) -> &[T] {
-        // 即使长度为零，from_raw_parts 也要求指针非空。
-        if self.count == 0 {
-            return &[];
-        }
-        // 原生 vector 已移交给本批次，切片不能超过 self 的生命周期。
-        unsafe { std::slice::from_raw_parts(self.data, self.count) }
-    }
-}
-
-impl<T> Drop for Batch<T> {
-    fn drop(&mut self) {
-        if let Some(release) = self.release {
-            unsafe { release(self.owner) };
-        }
-    }
-}
-
-/// 与原生 EventKind 和 BtEvent 一一对应，批次内没有指向 libtorrent 的指针。
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum EventKind {
-    /// 更新进度和速率，任务状态由 Rust 调度器推进。
-    Progress = 0,
-    /// 已选内容下载完成，句柄可能仍在做种。
-    Completed = 1,
-    /// 阻止任务继续执行的错误。
-    Error = 2,
-}
-
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(crate) struct BtEvent {
-    /// 40 位 v1 或 64 位 v2 十六进制字符串，末尾预留空字符。
-    infohash: [c_char; 65],
-    /// 错误消息缓冲区，仅在错误事件中读取。
-    error: [c_char; 512],
-    /// 事件类型，与 C++ 枚举值一致。
-    pub kind: EventKind,
-    /// 已选内容中已完成的字节数。
-    pub done: u64,
-    /// 已选内容的总字节数。
-    pub wanted: u64,
-    /// 下载有效数据速率，单位为字节每秒。
-    pub down: i32,
-    /// 上传有效数据速率，单位为字节每秒。
-    pub up: i32,
-}
-
-impl BtEvent {
-    /// 原生层提供以空字符结尾的十六进制 infohash。
-    pub fn infohash(&self) -> String {
-        read_string(self.infohash.as_ptr())
-    }
-
-    /// 把原生错误消息复制为 Rust 字符串。
-    pub fn message(&self) -> String {
-        read_string(self.error.as_ptr())
-    }
-}
-
-#[repr(C)]
-struct FileRange {
-    /// 区间所属文件在种子中的原始编号。
-    index: u32,
-    /// 文件内起始字节偏移，包含该位置。
-    start: u64,
-    /// 文件内结束字节偏移，不包含该位置。
-    end: u64,
-}
+mod ffi;
+use ffi::*;
+pub(crate) use ffi::{Batch, BtEvent, EventKind};
 
 /// 根据已校验区间更新文件进度，只返回需要持久化的文件编号。
 fn apply_ranges(files: &mut [TaskFile], ranges: &[FileRange]) -> Vec<u32> {
@@ -275,12 +50,8 @@ fn directory(task: &Task) -> TaskResult<CString> {
     if !root.is_absolute() {
         return Err(input("BT 下载目录无效"));
     }
-    if task
-        .wrapper_path
-        .as_ref()
-        .is_some_and(|p| !p.as_os_str().is_empty())
-        && fs::symlink_metadata(root).is_ok_and(|m| !m.is_dir())
-    {
+    if task.wrapper_path.wrapped() && fs::symlink_metadata(root).is_ok_and(|m| !m.is_dir()) {
+        tracing::warn!(operation = "check_bt_directory", task = %task_tag(&task.task_id), "包装目录已被替换，拒绝访问");
         return Err(failed("BT 包装目录已被替换"));
     }
     CString::new(root.to_str().ok_or_else(|| input("BT 目录不是 UTF-8"))?).map_err(failed)
@@ -297,45 +68,51 @@ fn checked(call: impl FnOnce(*mut c_char, usize) -> i32) -> TaskResult<bool> {
 
 /// 把磁力元数据保存为种子文件，供下次加载任务时复用。
 fn archive_metadata(metadata: &LibTorrentTask, archive: &std::path::Path) -> TaskResult<()> {
-    if metadata.torrent_size == 0 {
+    let bytes = metadata.torrent();
+    if bytes.is_empty() {
         return Err(failed("未取得可归档的磁力元数据"));
     }
-    // 写盘期间 metadata 持有种子原文，无需再复制一份。
-    let bytes = unsafe { std::slice::from_raw_parts(metadata.torrent, metadata.torrent_size) };
     let directory = archive.parent().ok_or_else(|| failed("种子归档目录无效"))?;
-    fs::create_dir_all(directory).map_err(failed)?;
-    // 在目标目录写完临时文件再替换归档，避免下次读到半份种子。
-    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(failed)?;
-    std::io::Write::write_all(&mut temporary, bytes).map_err(failed)?;
-    temporary.as_file().sync_all().map_err(failed)?;
-    temporary.persist(archive).map_err(failed)?;
+    fs::create_dir_all(directory)
+        .inspect_err(|e| io_error("create_seed_dir", e))
+        .map_err(failed)?;
+    persist_seed(directory, archive, bytes)
+}
+
+/// 导入种子和磁力解析共用同一套写入步骤。临时文件与归档在同一目录，
+/// 写完并同步成功后才替换旧种子，避免中途断电留下半份文件。
+pub(crate) fn persist_seed(directory: &Path, archive: &Path, bytes: &[u8]) -> TaskResult<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)
+        .inspect_err(|e| io_error("create_seed", e))
+        .map_err(failed)?;
+    std::io::Write::write_all(&mut temporary, bytes)
+        .inspect_err(|e| io_error("write_seed", e))
+        .map_err(failed)?;
+    temporary
+        .as_file()
+        .sync_all()
+        .inspect_err(|e| io_error("sync_seed", e))
+        .map_err(failed)?;
+    temporary
+        .persist(archive)
+        .inspect_err(|e| io_error("persist_seed", &e.error))
+        .map_err(failed)?;
     Ok(())
 }
 
 /// 把原生错误缓冲区转换为任务错误。
-fn native_failure(error: &[c_char]) -> (u8, String) {
-    failed(read_string(error.as_ptr()))
-}
-
-/// 复制有效的 C 字符串，遇到无效 UTF-8 时使用替代字符。
-fn read_string(value: *const c_char) -> String {
-    unsafe { CStr::from_ptr(value) }
-        .to_string_lossy()
-        .into_owned()
+fn native_failure(error: &[c_char]) -> crate::error::TaskError {
+    failed(buffer_string(error))
 }
 
 /// 复制原生文件列表，默认全选，保留种子中的原始编号。
 fn read_files(metadata: &LibTorrentTask) -> Vec<TaskFile> {
-    // 磁力预览可能只有 infohash，空数组的指针不能用于构造切片。
-    if metadata.file_count == 0 {
-        return Vec::new();
-    }
-    let files = unsafe { std::slice::from_raw_parts(metadata.files, metadata.file_count) };
-    files
+    metadata
+        .files()
         .iter()
         .map(|file| TaskFile {
             index: file.index,
-            relative_path: PathBuf::from(read_string(file.path)),
+            relative_path: PathBuf::from(file.path()),
             size: Some(file.size),
             selected: true,
             segments: None,
@@ -350,12 +127,13 @@ pub(crate) struct TorrentEngine {
     engine: Option<NonNull<c_void>>,
 }
 
-// 所有访问均由 Manager 独占串行执行，不允许多线程共享裸指针。
+// SAFETY: 会话不绑定创建线程，Manager 独占并串行访问，移动所有权不会并发使用指针。
 unsafe impl Send for TorrentEngine {}
 
 impl Drop for TorrentEngine {
     fn drop(&mut self) {
         if let Some(engine) = self.engine.take() {
+            // SAFETY: take 移出唯一会话指针，之后不能再次关闭。
             unsafe { lib_bt_close(engine.as_ptr()) };
         }
     }
@@ -363,17 +141,18 @@ impl Drop for TorrentEngine {
 
 impl TorrentEngine {
     /// 首次调度才初始化原生引擎。新建任务本轮只获取元数据，不放行正文。
-    pub(crate) fn load(
-        &mut self,
-        task: &Task,
-        config: &crate::manager::Config,
-    ) -> TaskResult<bool> {
+    pub(crate) fn load(&mut self, task: &Task, config: &crate::config::Config) -> TaskResult<bool> {
         if self.engine.is_none() {
             let mut error = [0; 512];
-            let ptr =
-                unsafe { lib_bt_open(config.seed_ratio_limit, error.as_mut_ptr(), error.len()) };
-            self.engine = Some(NonNull::new(ptr).ok_or_else(|| native_failure(&error))?);
-            self.configure(config)?;
+            // libtorrent 构造时就会启动网络线程，必须在首次连接前装好代理。
+            self.engine = Some(with_config(config, |settings| {
+                // SAFETY: 配置和错误缓冲区在调用期间有效，返回的会话交给 self 托管。
+                let ptr = unsafe { lib_bt_open(settings, error.as_mut_ptr(), error.len()) };
+                NonNull::new(ptr).ok_or_else(|| {
+                    tracing::error!(operation = "bt_open", "无法创建 libtorrent 会话");
+                    native_failure(&error)
+                })
+            })?);
         }
         let infohash = native_infohash(task)?;
         let root = directory(task)?;
@@ -393,6 +172,7 @@ impl TorrentEngine {
             .map(CString::new)
             .transpose()
             .map_err(failed)?;
+        // SAFETY: 会话已创建，所有 CString 在同步调用期间有效，原生端复制所需内容。
         checked(|err, len| unsafe {
             lib_bt_load(
                 self.ptr(),
@@ -405,6 +185,7 @@ impl TorrentEngine {
                 len,
             )
         })
+        .inspect_err(|_| tracing::error!(operation = "bt_load", task = %task_tag(&task.task_id), magnet, "加载 BT 下载来源失败"))
     }
 
     /// 取得已创建的会话指针，仅在 load 初始化后使用。
@@ -416,11 +197,12 @@ impl TorrentEngine {
     pub(crate) fn load_files(
         &self,
         task: &mut Task,
-        config: &crate::manager::Config,
+        config: &crate::config::Config,
     ) -> TaskResult<()> {
-        use crate::manager::task::TorrentLocation;
+        use crate::task::TorrentLocation;
         let infohash = native_infohash(task)?;
         let mut error = [0; 512];
+        // SAFETY: 会话与 infohash 在调用期间有效，返回的元数据由独立 owner 管理。
         let meta = unsafe {
             lib_task_file(
                 self.ptr(),
@@ -429,13 +211,14 @@ impl TorrentEngine {
                 error.len(),
             )
         };
-        if meta.owner.is_null() {
+        if !meta.is_valid() {
+            tracing::error!(operation = "bt_metadata", task = %task_tag(&task.task_id), "无法从 BT 会话取得文件列表");
             return Err(native_failure(&error));
         }
-        if meta.file_count == 0 {
+        if meta.files().is_empty() {
             return Err(failed("种子没有可下载文件"));
         }
-        task.name = read_string(meta.name);
+        task.name = meta.name();
         task.files = read_files(&meta);
         task.total_size = Some(task.files.iter().filter_map(|f| f.size).sum());
         if task.torrent_path.is_some() {
@@ -447,8 +230,8 @@ impl TorrentEngine {
             .ok_or_else(|| input("种子归档目录无效"))?;
         match archive_metadata(&meta, &path) {
             Ok(()) => task.torrent_path = Some(location),
-            Err((_, error)) => {
-                tracing::warn!(%error,"磁力元数据归档失败，本次下载继续，任务 {}",task.task_id)
+            Err(_) => {
+                tracing::warn!(operation = "bt_archive", task = %task_tag(&task.task_id), "磁力元数据归档失败，本次下载继续")
             }
         }
         Ok(())
@@ -465,9 +248,10 @@ impl TorrentEngine {
             .map(|f| f.index)
             .collect();
         // 包装路径为 None 表示尚未判重，空路径表示已确认无需包装。
-        if selected.is_empty() || task.wrapper_path.is_none() {
+        if selected.is_empty() || task.wrapper_path.pending() {
             return Err(input("BT 文件或路径未确认"));
         }
+        // SAFETY: selected 中的原始文件编号连续存放，传递实际元素数，调用期间不修改。
         checked(|err, len| unsafe {
             lib_bt_resume(
                 self.ptr(),
@@ -479,12 +263,14 @@ impl TorrentEngine {
                 len,
             )
         })
+        .inspect_err(|_| tracing::error!(operation = "bt_resume", task = %task_tag(&task.task_id), selected_files = selected.len(), "切换下载目录或恢复 BT 传输失败"))
     }
 
     /// None 表示暂时取不到位图，Some 中的列表为空表示文件进度没有变化。
     pub(crate) fn update_segments(&self, task: &mut Task) -> TaskResult<Option<Vec<u32>>> {
         let hash = native_infohash(task)?;
         let mut ranges = Batch::empty();
+        // SAFETY: ranges 独占输出批次，原生端按 FileRange 布局填充并移交所有权。
         if !checked(|err, len| unsafe {
             lib_bt_file_segments(self.ptr(), hash.as_ptr(), &mut ranges, err, len)
         })? {
@@ -501,36 +287,36 @@ impl TorrentEngine {
     /// 禁止移动网络时也要移除正在做种的已完成任务。
     pub(crate) fn pause_all(&self) -> TaskResult<()> {
         if let Some(engine) = self.engine {
+            // SAFETY: 会话在调用期间存活，checked 提供有效的错误缓冲区。
             checked(|err, len| unsafe { lib_bt_pause_all(engine.as_ptr(), err, len) })?;
         }
         Ok(())
     }
 
-    /// 删除请求提交成功即返回，不订阅文件删除通知。
-    pub(crate) fn delete(&self, task: &Task, config: &crate::manager::Config) -> TaskResult<()> {
-        let mode = if task.delete_files {
-            StopMode::DeleteFiles
-        } else {
-            StopMode::DeletePartfile
-        };
+    /// 先等待原生句柄停止和分片清理，再按用户选择删除正文，避免误删未选文件。
+    pub(crate) fn delete(&self, task: &Task, config: &crate::config::Config) -> TaskResult<()> {
         // 未判重的磁力任务没有自己的保存路径，不能把初始目录交给原生层删除。
-        let root = task
-            .wrapper_path
-            .as_ref()
-            .and_then(|_| directory(task).ok());
-        if self.stop(task, mode, root.as_ref())? {
-            return Ok(());
+        let root = (!task.wrapper_path.pending())
+            .then(|| directory(task))
+            .transpose()?;
+        if root.is_some()
+            && fs::symlink_metadata(task.directory.join(".bt")).is_ok_and(|meta| !meta.is_dir())
+        {
+            return Err(failed("BT 分片目录已被替换"));
         }
 
         // 暂停、重启或做种结束后没有句柄，无需为清理文件而重建任务。
-        if let Some(directory) = root {
+        if !self.stop(task, StopMode::DeletePartfile, root.as_ref())?
+            && let Some(directory) = root
+        {
             let archive = task
                 .torrent_path
                 .as_ref()
                 .and_then(|p| p.resolve(config))
                 .and_then(|p| CString::new(p.to_str()?).ok());
             let infohash = native_infohash(task)?;
-            if let Err((_, reason)) = checked(|err, len| unsafe {
+            // SAFETY: 目录、归档和 infohash 都由本作用域持有，原生端不会保留指针。
+            checked(|err, len| unsafe {
                 lib_bt_remove_partfile(
                     directory.as_ptr(),
                     infohash.as_ptr(),
@@ -540,14 +326,10 @@ impl TorrentEngine {
                     err,
                     len,
                 )
-            }) {
-                tracing::warn!(%reason, "BT 分片清理未完成，任务 {}", task.task_id);
-            }
+            })?;
         }
-        if task.delete_files
-            && let Err((_, reason)) = Self::delete_files(task)
-        {
-            tracing::warn!(%reason, "BT 文件清理未完成，任务 {}", task.task_id);
+        if task.delete_files {
+            Self::delete_files(task)?;
         }
         Ok(())
     }
@@ -557,6 +339,7 @@ impl TorrentEngine {
             return Ok(false);
         };
         let infohash = native_infohash(task)?;
+        // SAFETY: 会话在调用期间存活，停止模式与 C++ 的枚举值一致。
         checked(|err, len| unsafe {
             lib_bt_stop(
                 engine.as_ptr(),
@@ -573,22 +356,18 @@ impl TorrentEngine {
     pub(crate) fn poll(&self) -> TaskResult<Batch<BtEvent>> {
         let mut batch = Batch::empty();
         if let Some(engine) = self.engine {
+            // SAFETY: batch 为独占的空输出参数，成功后由 Rust 持有原生事件批次。
             checked(|err, len| unsafe { lib_bt_poll(engine.as_ptr(), &mut batch, err, len) })?;
         }
         Ok(batch)
     }
 
     /// 会话尚未创建时，首次调度会直接读取最新配置。
-    pub(crate) fn configure(&self, config: &crate::manager::Config) -> TaskResult<()> {
+    pub(crate) fn configure(&self, config: &crate::config::Config) -> TaskResult<()> {
         if let Some(engine) = self.engine {
-            checked(|err, len| unsafe {
-                lib_bt_configure(
-                    engine.as_ptr(),
-                    config.dl_rate_limit.min(i32::MAX as u64) as i32,
-                    config.seed_ratio_limit,
-                    err,
-                    len,
-                )
+            with_config(config, |settings| {
+                // SAFETY: 会话和配置在调用期间有效，原生端不会保留 Rust 指针。
+                checked(|err, len| unsafe { lib_bt_configure(engine.as_ptr(), settings, err, len) })
             })?;
         }
         Ok(())
@@ -603,8 +382,9 @@ impl TorrentEngine {
     pub fn parse_source(params: &TaskParams) -> TaskResult<(Task, Option<Vec<u8>>)> {
         match (&params.torrent_path, &params.magnet_url) {
             (Some(path), None) if path.is_absolute() => {
-                let bytes =
-                    fs::read(path).map_err(|error| (5, format!("读取torrent文件失败：{error}")))?;
+                let bytes = fs::read(path)
+                    .inspect_err(|e| io_error("read_seed", e))
+                    .map_err(|error| failed(format!("读取种子文件失败：{error}")))?;
                 Ok((Self::parse_bytes(params, &bytes, false)?, Some(bytes)))
             }
             (Some(_), None) => Err(input("种子源路径必须为绝对路径")),
@@ -615,7 +395,7 @@ impl TorrentEngine {
 
     /// 通过磁力的 infohash 查找归档，校验内容后复用元数据，保留原任务标识。
     pub(crate) fn restore_metadata(task: &mut Task, documents: &std::path::Path) {
-        use crate::manager::task::TorrentLocation;
+        use crate::task::TorrentLocation;
 
         let primary = TorrentLocation::new(&task.task_id);
         let previous = task
@@ -644,20 +424,22 @@ impl TorrentEngine {
                         task.total_size = parsed.total_size;
                     }
                     task.torrent_path = Some(location);
-                    tracing::info!("已复用归档种子，任务 {}", task.task_id);
+                    tracing::info!(operation = "bt_restore", task = %task_tag(&task.task_id), "已复用归档种子");
                     return;
                 }
-                Ok(_) => tracing::warn!("归档种子无文件，任务 {}", task.task_id),
-                Err((_, error)) => {
-                    tracing::warn!(%error, "归档种子不可用，将通过磁力解析，任务 {}", task.task_id);
+                Ok(_) => {
+                    tracing::warn!(operation = "bt_restore", task = %task_tag(&task.task_id), "归档种子不含可下载文件")
+                }
+                Err(_) => {
+                    tracing::warn!(operation = "bt_restore", task = %task_tag(&task.task_id), "归档种子不可用，尝试其他来源");
                 }
             }
             match remove_file_if_present(&path) {
                 Ok(()) => {
-                    tracing::info!(path = %path.display(), "已清理无效归档，任务 {}", task.task_id)
+                    tracing::info!(operation = "bt_remove_archive", task = %task_tag(&task.task_id), "已清理无效归档")
                 }
-                Err((_, error)) => {
-                    tracing::warn!(%error, path = %path.display(), "清理无效归档失败，任务 {}", task.task_id)
+                Err(_) => {
+                    tracing::warn!(operation = "bt_remove_archive", task = %task_tag(&task.task_id), "清理无效归档失败")
                 }
             }
         }
@@ -668,6 +450,7 @@ impl TorrentEngine {
         // 首次解析优先 v1。App 从 v2 磁力预览切换到归档文件时，仍需校验原 v2 ID。
         let restore_v2 = !magnet && params.task_id.as_ref().is_some_and(|id| id.len() == 64);
         let mut error = [0; 512];
+        // SAFETY: 输入字节在解析期间有效，传入真实长度，结果不借用输入。
         let metadata = unsafe {
             lib_torrent_parse(
                 bytes.as_ptr(),
@@ -678,49 +461,52 @@ impl TorrentEngine {
                 error.len(),
             )
         };
-        if metadata.owner.is_null() {
+        if !metadata.is_valid() {
+            tracing::warn!(
+                operation = "bt_parse",
+                magnet,
+                "libtorrent 无法解析下载来源"
+            );
             return Err(input(format!(
                 "libtorrent 解析失败：{}",
-                read_string(error.as_ptr())
+                buffer_string(&error)
             )));
         }
-        let id = read_string(metadata.id);
+        let id = metadata.id();
         if let Some(expected) = &params.task_id
             && !id.eq_ignore_ascii_case(expected)
         {
+            tracing::warn!(operation = "bt_verify", task = %task_tag(expected), magnet, "来源与预览时的 infohash 不一致");
             return Err(input("种子或磁力链接与预览时的 infohash 不一致"));
         }
-        let name = read_string(metadata.name);
+        let name = metadata.name();
         let name = if name.is_empty() { id.clone() } else { name };
         let mut task = Task::draft(params, Protocol::Torrent, id, name);
         task.files = read_files(&metadata);
         task.total_size =
             (!task.files.is_empty()).then(|| task.files.iter().filter_map(|file| file.size).sum());
-        tracing::info!(magnet, files = task.files.len(), size = ?task.total_size, "libtorrent 解析完成，任务 {}", task.task_id);
+        tracing::info!(operation = "bt_parse", task = %task_tag(&task.task_id), magnet, files = task.files.len(), size = task.total_size, "BT 来源解析完成");
         Ok(task)
     }
 
     /// 停止正文作业后，只清理任务的文件及空目录。
     fn delete_files(task: &Task) -> TaskResult<()> {
         // 未确认保存路径时，目录下的同名文件可能属于其他任务。
-        if task.wrapper_path.is_none() {
+        if task.wrapper_path.pending() {
             return Ok(());
         }
         if task.directory.as_os_str().is_empty() {
             return Err(input("BT 下载目录未解析"));
         }
-        if task
-            .wrapper_path
-            .as_ref()
-            .is_some_and(|path| !path.as_os_str().is_empty())
+        if task.wrapper_path.wrapped()
             && fs::symlink_metadata(&task.directory).is_ok_and(|metadata| !metadata.is_dir())
         {
             return Err(failed("BT 包装目录已被替换"));
         }
         for file in task.files.iter().filter(|file| file.selected) {
-            let Some(path) = task.file_path(file) else {
-                continue;
-            };
+            let path = task
+                .file_path(file)
+                .ok_or_else(|| failed("BT 文件路径无效"))?;
             // 不沿种子路径中的符号链接删除文件。
             if path
                 .ancestors()
@@ -728,7 +514,10 @@ impl TorrentEngine {
                 .take_while(|parent| *parent != task.directory)
                 .any(|parent| fs::symlink_metadata(parent).is_ok_and(|meta| !meta.is_dir()))
             {
-                continue;
+                return Err(failed("BT 文件目录已被替换"));
+            }
+            if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+                return Err(failed("BT 文件已被替换"));
             }
             remove_file_if_present(&path)?;
             // 从内向外尝试删除空目录，保留下载根目录和非空目录。
@@ -737,17 +526,33 @@ impl TorrentEngine {
                 .skip(1)
                 .take_while(|parent| *parent != task.directory)
             {
-                let _ = fs::remove_dir(parent);
+                remove_empty_dir(parent)?;
             }
         }
-        if task
-            .wrapper_path
-            .as_ref()
-            .is_some_and(|path| !path.as_os_str().is_empty())
-        {
-            let _ = fs::remove_dir(&task.directory);
+        if task.wrapper_path.wrapped() {
+            remove_empty_dir(&task.directory)?;
         }
         Ok(())
+    }
+}
+
+/// 共享目录或已移除的目录不需清理，其他 I/O 错误由调用方处理。
+fn remove_empty_dir(path: &std::path::Path) -> TaskResult<()> {
+    use std::io::ErrorKind;
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => {
+            io_error("remove_bt_directory", &error);
+            Err(failed(error))
+        }
     }
 }
 
@@ -756,13 +561,108 @@ fn remove_file_if_present(path: &std::path::Path) -> TaskResult<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(failed(error)),
+        Err(error) => {
+            io_error("remove_bt_file", &error);
+            Err(failed(error))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_partfile_cleanup_preserves_payload_and_can_be_retried() {
+        use crate::task::{TorrentLocation, WrapperPath};
+
+        let seed = b"d4:infod6:lengthi5e4:name8:test.bin12:piece lengthi16384e6:pieces20:12345678901234567890ee";
+        for active in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let config = crate::config::Config {
+                client_id: "test".into(),
+                document_path: tmp.path().into(),
+                max_concurrent_downloads: 1,
+                dl_rate_limit: 0,
+                ul_rate_limit: 0,
+                proxy: None,
+                trackers: vec![],
+                seed_ratio_limit: 0,
+                max_retries: 0,
+                network_type: 1,
+                allow_mobile_data: false,
+            };
+            let mut engine = TorrentEngine::default();
+            let mut task = TorrentEngine::parse_bytes(&TaskParams::default(), seed, false).unwrap();
+            task.wrapper_path = WrapperPath::Original;
+            task.directory = tmp.path().join("download");
+            task.delete_files = true;
+            let location = TorrentLocation::new(&task.task_id);
+            fs::create_dir_all(tmp.path().join("torrent")).unwrap();
+            fs::write(location.resolve(&config).unwrap(), seed).unwrap();
+            task.torrent_path = Some(location);
+            fs::create_dir_all(task.directory.join(".bt")).unwrap();
+            let payload = task.directory.join("test.bin");
+            fs::write(&payload, b"hello").unwrap();
+            if active {
+                engine.load(&task, &config).unwrap();
+            }
+            // 用非空目录稳定触发删除失败，不能误删其中的文件或报告成功。
+            let part = task.directory.join(format!(".bt/.{}.parts", task.task_id));
+            fs::create_dir(&part).unwrap();
+            let unrelated = part.join("other");
+            fs::write(&unrelated, b"keep").unwrap();
+            let error = engine.delete(&task, &config).unwrap_err().to_string();
+            if active {
+                assert!(error.contains("BT 删除失败"), "{error}");
+            } else {
+                assert!(error.contains("BT 分片文件已被替换"), "{error}");
+            }
+            assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+            assert_eq!(fs::read(&payload).unwrap(), b"hello");
+            fs::remove_file(unrelated).unwrap();
+            fs::remove_dir(&part).unwrap();
+            engine.delete(&task, &config).unwrap();
+            assert!(!payload.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_selected_files_rejects_replaced_parents_and_keeps_unselected_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut task = Task::draft(
+            &TaskParams::default(),
+            Protocol::Torrent,
+            "a".repeat(40),
+            "pair".into(),
+        );
+        task.wrapper_path = crate::task::WrapperPath::Original;
+        task.directory = tmp.path().join("download");
+        fs::create_dir_all(&task.directory).unwrap();
+        for (index, name) in ["pair/selected", "pair/other"].iter().enumerate() {
+            task.files.push(TaskFile {
+                index: index as u32,
+                relative_path: name.into(),
+                selected: index == 0,
+                size: None,
+                segments: None,
+            });
+        }
+        let directory = task.directory.join("pair");
+        let outside = tmp.path().join("selected");
+        fs::write(&outside, b"unrelated").unwrap();
+        std::os::unix::fs::symlink(tmp.path(), &directory).unwrap();
+        assert!(TorrentEngine::delete_files(&task).is_err());
+        assert_eq!(fs::read(outside).unwrap(), b"unrelated");
+        fs::remove_file(&directory).unwrap();
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("selected"), b"selected").unwrap();
+        fs::write(directory.join("other"), b"other").unwrap();
+        TorrentEngine::delete_files(&task).unwrap();
+        assert!(!directory.join("selected").exists());
+        assert_eq!(fs::read(directory.join("other")).unwrap(), b"other");
+    }
 
     #[test]
     fn file_array_preserves_indices_across_padding() {

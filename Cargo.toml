@@ -1,20 +1,22 @@
 [package]
-name = "download"
-version = "0.1.0"
+name = "download_engine"
+version = "0.1.2"
 edition = "2024"
 
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
 
+httparse = "1"
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在 Release 中打包、下载 Rust wrapper 所需的预编译原生依赖。"""
+"""在 Release 中打包、下载 Rust 引擎 所需的预编译原生依赖。"""
 
 import argparse
 import json
@@ -16,7 +16,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 INSTALLED = ROOT / 'vcpkg_installed'
 DIST = ROOT / 'native-dist'
-DEFAULT_REPOSITORY = 'w1036460519/download'
+DEFAULT_REPOSITORY = 'w1036460519/download_engine'
 
 
 def release_tag() -> str:
