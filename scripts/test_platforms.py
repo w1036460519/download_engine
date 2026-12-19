@@ -1,11 +1,18 @@
 """Tests for the platform selection used by workflow_dispatch."""
 import itertools
+from pathlib import Path
 import unittest
 
 from platforms import PLATFORMS, select
 
 
 class SelectionTest(unittest.TestCase):
+    def test_build_workflow_preserves_msvc_platform(self):
+        # Windows merges PLATFORM with MSVC's Platform, but Bash looks up exact case.
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/build.yml"
+        text = workflow.read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"(?im)^\s*platform\s*:|\$\{?platform\b")
+
     def test_complete_matrix(self):
         entries = select({"all": True})
         self.assertEqual(len(entries), 9)

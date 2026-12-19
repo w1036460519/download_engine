@@ -97,8 +97,9 @@ jobs:
       - name: Compile and package native library
         shell: bash
         env:
-          PLATFORM: ${{ matrix.name }}
-        run: python -B scripts/build_native.py "$PLATFORM"
+          # MSVC already exports Platform on Windows. Bash variable names are case-sensitive.
+          KERNEL_PLATFORM: ${{ matrix.name }}
+        run: python -B scripts/build_native.py "${KERNEL_PLATFORM:?missing platform in build matrix}"
       - uses: actions/upload-artifact@v7
         with:
           name: kernel-${{ matrix.name }}
