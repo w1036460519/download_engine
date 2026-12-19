@@ -1,17 +1,38 @@
 """Tests for the platform selection used by workflow_dispatch."""
 import itertools
+import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
+import build_native
 from platforms import PLATFORMS, select
 
 
 class SelectionTest(unittest.TestCase):
     def test_build_workflow_preserves_msvc_platform(self):
-        # Windows merges PLATFORM with MSVC's Platform, but Bash looks up exact case.
+        # Windows merges PLATFORM with the MSVC environment variable Platform.
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/build.yml"
         text = workflow.read_text(encoding="utf-8")
         self.assertNotRegex(text, r"(?im)^\s*platform\s*:|\$\{?platform\b")
+
+    def test_windows_rejects_git_link_before_compiling(self):
+        tools = Path("Visual Studio/VC/Tools/MSVC/14.52")
+        env = {"GITHUB_ACTIONS": "true", "VCToolsInstallDir": str(tools)}
+        with patch.dict(os.environ, env), patch.object(build_native, "build") as compile_target:
+            for p in select({"windows-x64": True, "windows-arm64": True}):
+                with self.subTest(platform=p.name), patch("shutil.which", return_value="Git/usr/bin/link.exe"):
+                    with self.assertRaisesRegex(RuntimeError, "Expected MSVC link.exe"):
+                        build_native.package(p)
+            compile_target.assert_not_called()
+
+    def test_windows_accepts_native_msvc_linkers(self):
+        tools = Path("Visual Studio/VC/Tools/MSVC/14.52")
+        with patch.dict(os.environ, {"VCToolsInstallDir": str(tools)}):
+            for arch in ("x64", "arm64"):
+                linker = tools / "bin" / ("Host" + arch) / arch / "link.exe"
+                with self.subTest(arch=arch), patch("shutil.which", return_value=str(linker)):
+                    build_native.check_msvc_linker()
 
     def test_complete_matrix(self):
         entries = select({"all": True})

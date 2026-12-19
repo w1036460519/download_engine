@@ -82,24 +82,34 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
-        with:
-          arch: ${{ matrix.msvc }}
       - name: Prepare Rust targets
-        shell: bash
-        env:
-          TARGETS: ${{ matrix.targets }}
-        run: |
-          for target in $TARGETS; do
-            rustup target add "$target"
-          done
+        # Target triples come exclusively from the allowlist in scripts/platforms.py.
+        run: rustup target add ${{ matrix.targets }}
       - name: Compile and package native library
+        if: runner.os != 'Windows'
         shell: bash
         env:
-          # MSVC already exports Platform on Windows. Bash variable names are case-sensitive.
           KERNEL_PLATFORM: ${{ matrix.name }}
         run: python -B scripts/build_native.py "${KERNEL_PLATFORM:?missing platform in build matrix}"
+      # Keep vcvarsall and Cargo in the same native shell. Git Bash prepends its own link.exe.
+      - name: Compile and package with MSVC
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          KERNEL_PLATFORM: ${{ matrix.name }}
+          KERNEL_MSVC_ARCH: ${{ matrix.msvc }}
+        run: |
+          set "KERNEL_VCVARS="
+          pushd "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer" || exit /b 1
+          for /f "delims=" %%I in ('vswhere.exe -latest -products * -find VC\Auxiliary\Build\vcvarsall.bat') do set "KERNEL_VCVARS=%%I"
+          popd
+          if not defined KERNEL_VCVARS (
+            echo ::error::Visual Studio C++ tools not found
+            exit /b 1
+          )
+          call "%KERNEL_VCVARS%" %KERNEL_MSVC_ARCH%
+          if errorlevel 1 exit /b 1
+          python -B scripts/build_native.py "%KERNEL_PLATFORM%"
       - uses: actions/upload-artifact@v7
         with:
           name: kernel-${{ matrix.name }}

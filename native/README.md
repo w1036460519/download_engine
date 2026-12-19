@@ -9,6 +9,7 @@
 - 同版本再次构建时沿用该 Release。先确认所选目标全部完成并检查包内容，临时上传并比对 SHA-256，再切换对应文件名。替换过程中遇到可处理的错误会尝试恢复旧文件。GitHub 多文件操作没有原子事务，强制中断或网络中断可能留下带运行编号的临时文件。未选平台保持原样，标签保留首次发布时指向的提交。新版本只包含已构建的平台，不复制旧包。
 - 只有发布作业具有仓库写权限。`kernel-v*` 发布不修改 Latest 标记。不可变 Release 不允许原地替换，工作流遇到此配置会明确失败。
 - 本地从仓库根目录执行 `python3 -B scripts/build_native.py macos-universal`。需先安装对应 Rust targets 和 SDK。输出在 `target/package/`。桌面包会实测动态库。iOS 包按每个目标架构链接最小 C 宿主，Android 包核对动态导出符号。移动包仍需真机或模拟器联测。
+- Windows 在对应架构的 [Visual Studio 开发人员命令提示符](https://learn.microsoft.com/zh-cn/cpp/build/building-on-the-command-line)中执行 `python -B scripts/build_native.py windows-x64` 或 `python -B scripts/build_native.py windows-arm64`。用 `where.exe link.exe` 确认首项位于 MSVC 工具目录。工作流通过 `vswhere.exe` 定位 `vcvarsall.bat`，在同一个 `cmd` 会话中初始化、检查链接器并构建，避免 Git Bash 选中 Git 自带的同名程序。
 
 ## 最小接入
 

@@ -15,6 +15,15 @@ OUT = ROOT / "target" / "package"
 LIBRARY = "download_kernel_native"
 
 
+def check_msvc_linker():
+    # Cargo's host build scripts also resolve link.exe through PATH.
+    tools = os.environ.get("VCToolsInstallDir")
+    linker = shutil.which("link.exe")
+    if not tools or not linker or not Path(linker).resolve().is_relative_to(Path(tools).resolve()):
+        raise RuntimeError(f"Expected MSVC link.exe under VCToolsInstallDir={tools!r}, found {linker!r}")
+    print(f"MSVC linker: {linker}", flush=True)
+
+
 def android_env(target, env):
     ndk = Path(env.get("ANDROID_NDK_LATEST_HOME") or env["ANDROID_NDK_HOME"])
     tools = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -69,6 +78,8 @@ def check_ios_link(library, targets):
 
 
 def package(platform):
+    if platform.msvc and os.environ.get("GITHUB_ACTIONS") == "true":
+        check_msvc_linker()
     OUT.mkdir(parents=True, exist_ok=True)
     output = OUT / platform.library
     targets = platform.targets.split()
