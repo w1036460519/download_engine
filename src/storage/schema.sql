@@ -1,44 +1,45 @@
-CREATE TABLE IF NOT EXISTS tasks (
-    id INTEGER PRIMARY KEY,
-    app_id TEXT NOT NULL,
-    protocol INTEGER NOT NULL,
-    task_id TEXT NOT NULL,
-    magnet_url TEXT,
-    torrent_path TEXT,
-    name TEXT NOT NULL,
-    save_path TEXT NOT NULL,
-    wrapper_path TEXT,
-    status TEXT NOT NULL,
-    total_size INTEGER,
-    total_done INTEGER NOT NULL,
-    supports_range INTEGER NOT NULL,
-    download_rate_history TEXT NOT NULL,
-    upload_rate_history TEXT NOT NULL,
-    max_download_rate REAL NOT NULL,
-    max_upload_rate REAL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    completed_at INTEGER NOT NULL,
-    last_error TEXT NOT NULL,
-    failure_kind TEXT,
-    http_status INTEGER,
-    delete_files INTEGER NOT NULL,
-    UNIQUE (app_id, protocol, task_id)
-);
-CREATE TABLE IF NOT EXISTS task_files (
-    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    file_index INTEGER NOT NULL,
-    relative_path TEXT NOT NULL,
-    size INTEGER,
-    selected INTEGER NOT NULL,
-    segments TEXT,
-    PRIMARY KEY (task_id, file_index)
-);
-CREATE TABLE IF NOT EXISTS task_extents (
-    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    format_version INTEGER NOT NULL,
-    http_etag BLOB,
-    http_content_length INTEGER,
-    bt_resume_blob BLOB,
-    updated_at INTEGER NOT NULL
-);
+-- application_id 和 user_version 由建库事务同时写入。自增序号在删除历史后仍不重用。
+CREATE TABLE kernel (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    namespace INTEGER NOT NULL CHECK (namespace > 0),
+    settings BLOB NOT NULL,
+    finished INTEGER NOT NULL DEFAULT 0
+) STRICT;
+
+CREATE TABLE tasks (
+    id INTEGER PRIMARY KEY CHECK (id > 0),
+    state BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE operations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    command BLOB NOT NULL,
+    outcome BLOB,
+    finished INTEGER UNIQUE,
+    CHECK ((outcome IS NULL) = (finished IS NULL))
+) STRICT;
+
+-- K6 的任务只含一个已知长度文件。文件身份和路径都必须在库内唯一。
+CREATE TABLE files (
+    task INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    path TEXT NOT NULL UNIQUE,
+    identity BLOB NOT NULL UNIQUE
+) STRICT;
+
+-- 大端固定宽度保留 u64 的完整范围，SQLite 的 BLOB 排序即为偏移顺序。
+CREATE TABLE checkpoints (
+    task INTEGER NOT NULL REFERENCES files(task) ON DELETE CASCADE,
+    start BLOB NOT NULL CHECK(length(start) = 8),
+    stop BLOB NOT NULL CHECK(length(stop) = 8 AND start < stop),
+    version INTEGER NOT NULL CHECK(version = 1),
+    digest BLOB NOT NULL CHECK(length(digest) = 32),
+    evidence BLOB NOT NULL,
+    PRIMARY KEY (task, start)
+) STRICT;
+
+-- 文件发布分为记录意图、文件系统操作和更新清单三个步骤。
+-- 保留文件的删除只涉及库内状态，由 operations 中的待执行命令恢复。
+CREATE TABLE pending_fs (
+    task INTEGER PRIMARY KEY REFERENCES files(task) ON DELETE CASCADE,
+    destination TEXT NOT NULL UNIQUE
+) STRICT;

@@ -1,0 +1,108 @@
+"""Build only the selected native library, then smoke test desktop packages."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+
+from platforms import PLATFORMS
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / "target" / "package"
+LIBRARY = "download_kernel_native"
+
+
+def android_env(target, env):
+    ndk = Path(env.get("ANDROID_NDK_LATEST_HOME") or env["ANDROID_NDK_HOME"])
+    tools = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+    cc = tools / (target + "28-clang")
+    if not cc.is_file():
+        raise FileNotFoundError(cc)
+    key = target.replace("-", "_")
+    env[f"CARGO_TARGET_{key.upper()}_LINKER"] = str(cc)
+    # Keep host build scripts on the host compiler.
+    for k, tool in [("CC", cc), ("CXX", tools / (target + "28-clang++")), ("AR", tools / "llvm-ar")]:
+        env[f"{k}_{key}"] = str(tool)
+    env["ANDROID_NDK_HOME"] = str(ndk)
+    env[f"CMAKE_TOOLCHAIN_FILE_{key}"] = str(ndk / "build/cmake/android.toolchain.cmake")
+    env["ANDROID_PLATFORM"] = "android-28"
+
+
+def build(platform, target, output):
+    env = dict(os.environ)
+    env.setdefault("MACOSX_DEPLOYMENT_TARGET", "14.0")
+    env.setdefault("IPHONEOS_DEPLOYMENT_TARGET", "16.3")
+    kind = "staticlib" if platform.extension == "a" else "cdylib"
+    args = ["cargo", "rustc", "--release", "--locked", "-p", "download-kernel-native",
+            "--target", target, "--lib", "--crate-type", kind, "--message-format=json-render-diagnostics"]
+    if target.endswith("-linux-android"):
+        android_env(target, env)
+        args.extend(["--", "-C", f"link-arg=-Wl,-soname,{output.name}"])
+    result = subprocess.run(args, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, check=True)
+    # Pick only the library emitted by this invocation, even in a reused build directory.
+    files = [Path(path) for msg in map(json.loads, result.stdout.splitlines())
+             if msg["reason"] == "compiler-artifact" and msg["target"]["name"] == LIBRARY
+             for path in msg["filenames"] if path.endswith("." + platform.extension)]
+    if len(files) != 1 or not files[0].stat().st_size:
+        raise RuntimeError(f"Expected one library for {target}, got {files}")
+    return files[0]
+
+
+def check_ios_link(library, targets):
+    for target in targets:
+        simulator = target.endswith("-sim") or target.startswith("x86_64")
+        sdk = "iphonesimulator" if simulator else "iphoneos"
+        cpu = "arm64" if target.startswith("aarch64") else "x86_64"
+        minimum = os.environ.get("IPHONEOS_DEPLOYMENT_TARGET", "16.3")
+        triple = f"{cpu}-apple-ios{minimum}" + ("-simulator" if simulator else "")
+        subprocess.run([
+            "xcrun", "--sdk", sdk, "clang", "-target", triple,
+            "-I", ROOT / "include", ROOT / "scripts/check_ios_link.c",
+            "-Wl,-dead_strip", "-Wl,-u,_engine_start", "-Wl,-u,_engine_stop",
+            "-Xlinker", "-force_load", "-Xlinker", library,
+            "-framework", "Security", "-framework", "CoreFoundation",
+            "-framework", "SystemConfiguration", "-o", OUT / f"link-{target}",
+        ], check=True)
+
+
+def package(platform):
+    OUT.mkdir(parents=True, exist_ok=True)
+    output = OUT / platform.library
+    targets = platform.targets.split()
+    files = [build(platform, target, output) for target in targets]
+    if len(files) == 1:
+        shutil.copyfile(files[0], output)
+    else:
+        subprocess.run(["xcrun", "lipo", "-create", *files, "-output", output], check=True)
+        archs = subprocess.check_output(["xcrun", "lipo", "-archs", output], text=True)
+        if set(archs.split()) != {"arm64", "x86_64"}:
+            raise RuntimeError(f"Unexpected architectures for {output.name}: {archs}")
+    if platform.extension == "dylib":
+        subprocess.run(["install_name_tool", "-id", "@rpath/" + output.name, output], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", output], check=True)
+        subprocess.run(["codesign", "--verify", output], check=True)
+    if platform.extension == "a":
+        check_ios_link(output, targets)
+    elif platform.name.startswith("android-"):
+        ndk = Path(os.environ.get("ANDROID_NDK_LATEST_HOME") or os.environ["ANDROID_NDK_HOME"])
+        nm = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+        symbols = subprocess.check_output([nm, "-D", "--defined-only", output], text=True)
+        exports = {line.split()[-1] for line in symbols.splitlines() if line.split()}
+        if not {"engine_start", "engine_stop"} <= exports:
+            raise RuntimeError("Missing Android native entry points")
+    else:
+        subprocess.run([sys.executable, ROOT / "scripts/smoke_native.py", output], check=True)
+    archive = OUT / (output.name + ".tar.gz")
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(output, arcname=output.name)
+    print(archive)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("platform", choices=[p.name for p in PLATFORMS])
+    name = parser.parse_args().platform
+    package(next(p for p in PLATFORMS if p.name == name))

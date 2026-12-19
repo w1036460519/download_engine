@@ -1,0 +1,19 @@
+[package]
+name = "download-kernel-native"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+download-kernel = { path = ".." }
+download-loopback = { path = "../loopback" }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tempfile = "3"
+

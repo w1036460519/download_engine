@@ -1,0 +1,71 @@
+//! 同一配置的任务共享端口。只在有权启动发现或传输时绑定，旧网络的句柄不能继续使用。
+use crate::{
+    EngineHandle,
+    bt::{BtError, PeerPolicy, UtpEndpoint, dht},
+};
+use std::net::{SocketAddr, SocketAddrV4};
+use tokio::sync::Mutex;
+
+pub struct BtDht {
+    local: SocketAddrV4,
+    settings: dht::Settings,
+    node: Mutex<Option<dht::Node>>,
+}
+impl BtDht {
+    pub fn new(local: SocketAddrV4, settings: dht::Settings) -> Self {
+        Self {
+            local,
+            settings,
+            node: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn peer_id(&self) -> [u8; 20] {
+        self.settings.peer_id
+    }
+
+    pub(super) async fn node(&self, h: &EngineHandle) -> Result<dht::Node, dht::Failure> {
+        let mut saved = self.node.lock().await;
+        if let Some(node) = saved.as_ref() {
+            if node.peer_id().is_ok() {
+                return Ok(node.clone());
+            }
+            node.shutdown().await;
+        }
+        let node = dht::Node::bind(h, self.local, self.settings.clone()).await?;
+        *saved = Some(node.clone());
+        Ok(node)
+    }
+}
+
+pub struct BtUtp {
+    local: SocketAddr,
+    allow: PeerPolicy,
+    port: Mutex<Option<UtpEndpoint>>,
+}
+
+impl BtUtp {
+    pub fn new(local: SocketAddr, allow: PeerPolicy) -> Self {
+        Self {
+            local,
+            allow,
+            port: Mutex::new(None),
+        }
+    }
+    pub(super) async fn endpoint(&self, h: &EngineHandle) -> Result<UtpEndpoint, BtError> {
+        let mut saved = self.port.lock().await;
+        if let Some(port) = saved.as_ref() {
+            if port.check(&h.network()).is_ok() {
+                return Ok(port.clone());
+            }
+            // 另一引擎的存活端口不会被此调用关闭。
+            if !port.is_closed() {
+                return Err(crate::Error::Conflict.into());
+            }
+            port.shutdown().await;
+        }
+        let port = UtpEndpoint::bind(h, self.local, self.allow.clone()).await?;
+        *saved = Some(port.clone());
+        Ok(port)
+    }
+}

@@ -1,0 +1,435 @@
+//! 握手只选择当前连接的协议版本。任务身份始终绑定完整的元数据摘要。
+use super::{BtError, Config, Result, Swarm, Task, UtpEndpoint, mse, session};
+pub(super) use crate::network::direct::Link;
+use crate::{
+    Bandwidth,
+    Direction::{Download, Upload},
+    network::{
+        Endpoint, Failure, Path,
+        direct::{Protocol, Stream, Target},
+    },
+};
+use std::{io, net::SocketAddr};
+use tokio::{
+    net::TcpStream,
+    time::{Instant, timeout_at},
+};
+
+const UPGRADE: u8 = 0x10;
+
+#[derive(Clone)]
+pub(super) struct Connector {
+    utp: Option<UtpEndpoint>, // 重拨继续使用已授权的传输端口
+    counters: mse::Counters,  // 已完成及中断的握手按连接分类
+    workers: mse::Workers,    // 重拨共用引擎计算上限
+    retry: bool,              // 仅初次允许协商回退
+    config: Config,           // 本端与预期对端身份
+    initial: Swarm,           // 出站使用的首个地址
+    v1: Option<[u8; 20]>,     // 仅当 v1 布局验证通过时存在
+    v2: Option<[u8; 20]>,     // 仅在握手边界截断
+    budget: Bandwidth,        // 共享控制预算
+}
+
+impl Connector {
+    pub(super) fn new(
+        h: &crate::EngineHandle,
+        initial: Swarm,
+        v1: Option<[u8; 20]>,
+        v2: Option<[u8; 32]>,
+        config: Config,
+        incoming: bool,
+    ) -> Result<Self> {
+        if config.idle_timeout.is_zero()
+            || Instant::now().checked_add(config.idle_timeout).is_none()
+        {
+            return Err(crate::Error::InvalidInput.into());
+        }
+        let v2 = v2.map(|full| {
+            let mut short = [0; 20];
+            short.copy_from_slice(&full[..20]);
+            short
+        });
+        if (initial == Swarm::V1 && v1.is_none())
+            || (initial == Swarm::V2 && v2.is_none())
+            || (v1.is_some() && v1 == v2)
+        {
+            return Err(BtError::Unsupported);
+        }
+        Ok(Self {
+            utp: None,
+            counters: h.bt.handshakes.clone(),
+            workers: mse::Workers(h.crypto.clone()),
+            retry: !incoming && config.encryption.policy == mse::Policy::Allowed,
+            initial,
+            v1,
+            v2,
+            config,
+            budget: h.bandwidth(),
+        })
+    }
+
+    pub(super) fn via(mut self, endpoint: Option<&UtpEndpoint>) -> Self {
+        self.utp = endpoint.cloned();
+        self
+    }
+
+    fn hash(&self, swarm: Swarm) -> Result<[u8; 20]> {
+        match swarm {
+            Swarm::V1 => self.v1,
+            Swarm::V2 => self.v2,
+        }
+        .ok_or(BtError::Handshake)
+    }
+
+    fn negotiate(&self, incoming: bool, remote: &[u8; 68]) -> Result<Swarm> {
+        let hash = &remote[28..48];
+        if self.v2.is_some_and(|v| hash == v) {
+            return Ok(Swarm::V2);
+        }
+        if !self.v1.is_some_and(|v| hash == v) || (!incoming && self.initial == Swarm::V2) {
+            return Err(BtError::Handshake);
+        }
+        // 入站的升级位只表示对端意愿，必须有已验证的 v2 布局。出站按应答哈希决定版本。
+        if incoming && remote[27] & UPGRADE != 0 {
+            return self.v2.map(|_| Swarm::V2).ok_or(BtError::Handshake);
+        }
+        Ok(Swarm::V1)
+    }
+}
+impl Protocol for Connector {
+    type Data = mse::Negotiated;
+    type Socket = Stream;
+    fn path(&self) -> Path {
+        if self.utp.is_some() {
+            Path::Utp
+        } else {
+            Path::Tcp
+        }
+    }
+    async fn dial(&self, address: SocketAddr) -> std::result::Result<Stream, Failure> {
+        match &self.utp {
+            Some(ep) => ep.outgoing(address).map(Stream::Utp),
+            None => TcpStream::connect(address).await.map(Stream::Tcp),
+        }
+        .map_err(|_| Failure::Refused)
+    }
+    type Error = BtError;
+    const CANCELLED: BtError = BtError::Cancelled;
+    const TIMEOUT: BtError = BtError::Timeout;
+    fn failure(e: BtError) -> Failure {
+        match e {
+            BtError::Handshake => Failure::Content,
+            BtError::Cancelled => Failure::Revoked,
+            BtError::Timeout => Failure::Timeout,
+            _ => Failure::Refused,
+        }
+    }
+    fn fallback(&self, error: &BtError) -> Option<Self> {
+        if !self.retry || *error != BtError::HandshakeInterrupted {
+            return None;
+        }
+        let mut next = self.clone();
+        next.retry = false;
+        next.config.encryption.prefer_mse = !self.config.encryption.prefer_mse;
+        Some(next)
+    }
+
+    async fn exchange(
+        &self,
+        stream: &mut Stream,
+        incoming: bool,
+        until: Instant,
+    ) -> Result<Self::Data> {
+        stream.start().await?;
+        let mut attempt = mse::Attempt {
+            counters: &self.counters,
+            incoming,
+            mode: None,
+        };
+        // 首次握手预留重试时间。策略拒绝、身份错误、无效协商字段都不能触发回落。
+        let now = Instant::now();
+        let end = if self.retry {
+            now + self
+                .config
+                .idle_timeout
+                .min(until.saturating_duration_since(now) / 2)
+        } else {
+            until.min(now + self.config.idle_timeout)
+        };
+        let mut channel = mse::Channel::new(stream, &self.budget, &self.workers);
+        let result = timeout_at(end, self.hello(&mut channel, incoming))
+            .await
+            .unwrap_or(Err(BtError::Timeout));
+        // 控制预算或本地计算慢不能触发重拨。收到有效 MSE 确认后也不再试明文。
+        if self.retry
+            && channel.waiting
+            && matches!(
+                result,
+                Err(BtError::Timeout
+                    | BtError::Io(
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                    ))
+            )
+        {
+            return Err(BtError::HandshakeInterrupted);
+        }
+        let (swarm, extended, peer_id) = result?;
+        let mut data = channel.finish(swarm);
+        data.peer_id = peer_id;
+        data.incoming = incoming;
+        data.extended = extended;
+        attempt.mode = Some(data.mode);
+        Ok(data)
+    }
+}
+
+impl Connector {
+    async fn hello(
+        &self,
+        channel: &mut mse::Channel<'_>,
+        incoming: bool,
+    ) -> Result<(Swarm, bool, [u8; 20])> {
+        let mut local = [0u8; 68];
+        local[..20].copy_from_slice(b"\x13BitTorrent protocol");
+        local[48..].copy_from_slice(&self.config.peer_id);
+        if !incoming {
+            local[25] |= super::extension::BIT;
+            local[28..48].copy_from_slice(&self.hash(self.initial)?);
+            if self.initial == Swarm::V1 && self.v2.is_some() {
+                local[27] |= UPGRADE;
+            }
+        }
+        let remote = channel
+            .exchange(&local, incoming, [self.v1, self.v2], self.config.encryption)
+            .await?;
+        if remote[..20] != local[..20]
+            || remote[48..] == self.config.peer_id
+            || self
+                .config
+                .expected_peer
+                .is_some_and(|id| id != remote[48..])
+        {
+            return Err(BtError::Handshake);
+        }
+        let selected = self.negotiate(incoming, &remote)?;
+        let extended = remote[25] & super::extension::BIT != 0;
+        if incoming {
+            if extended {
+                local[25] |= super::extension::BIT;
+            }
+            local[28..48].copy_from_slice(&self.hash(selected)?);
+            channel.reply(&mut local).await?;
+        }
+        Ok((
+            selected,
+            extended,
+            remote[48..].try_into().map_err(|_| BtError::Handshake)?,
+        ))
+    }
+}
+
+pub(super) enum Route<'a> {
+    Dial(SocketAddr, Option<&'a UtpEndpoint>),
+    Incoming(Stream, Option<&'a UtpEndpoint>),
+}
+impl Task {
+    fn default_swarm(&self) -> Swarm {
+        if self.torrent().info_hash_v1().is_some() {
+            Swarm::V1
+        } else {
+            Swarm::V2
+        }
+    }
+
+    /// 对授权的 TCP 地址发起会话，截止时间覆盖连接、握手和传输。混合种子默认从 v1 发起并通告可升级。
+    /// 完成后按分享策略继续服务，正常关闭返回成功。错误保留已提交的片，可重新连接。
+    pub async fn connect(
+        &self,
+        address: SocketAddr,
+        config: Config,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.connect_via(self.default_swarm(), address, config, deadline)
+            .await
+    }
+
+    /// 按来源指定出站握手的寻址版本。缺少对应元数据时在拨号前拒绝。
+    /// 混合种子可并发连接两套网络，各连接共用同一个任务、选片表和分享策略。
+    pub async fn connect_via(
+        &self,
+        swarm: Swarm,
+        address: SocketAddr,
+        config: Config,
+        deadline: Instant,
+    ) -> Result<()> {
+        if self.torrent().is_private() {
+            return Err(BtError::Unsupported);
+        }
+        self.drive(swarm, Route::Dial(address, None), config, deadline, None)
+            .await
+    }
+
+    /// 接管调用方筛选后的入站 TCP 套接字。先取得入站额度，再核对种子和对端。
+    /// 连接由本方法独占，返回或丢弃 future 时关闭。失败不会自动重拨。
+    pub async fn accept(&self, stream: TcpStream, config: Config, deadline: Instant) -> Result<()> {
+        if self.torrent().is_private() {
+            return Err(BtError::Unsupported);
+        }
+        self.drive(
+            self.default_swarm(),
+            Route::Incoming(Stream::Tcp(stream), None),
+            config,
+            deadline,
+            None,
+        )
+        .await
+    }
+
+    /// 从本引擎已绑定的 µTP 端口连接公开种子的指定地址。不会自动尝试 TCP。
+    pub async fn connect_utp(
+        &self,
+        endpoint: &UtpEndpoint,
+        address: SocketAddr,
+        swarm: Swarm,
+        config: Config,
+        deadline: Instant,
+    ) -> Result<()> {
+        if self.torrent().is_private() {
+            return Err(BtError::Unsupported);
+        }
+        self.drive(
+            swarm,
+            Route::Dial(address, Some(endpoint)),
+            config,
+            deadline,
+            None,
+        )
+        .await
+    }
+
+    /// 等待一条 µTP 入站连接。入口归本次调用独占一个 SYN，随后按当前任务执行完整握手。
+    /// 仅适用于公开种子，暂停、删除、换网或截止时间到达时停止等待。
+    pub async fn accept_utp(
+        &self,
+        endpoint: &UtpEndpoint,
+        config: Config,
+        deadline: Instant,
+    ) -> Result<()> {
+        if self.torrent().is_private() {
+            return Err(BtError::Unsupported);
+        }
+        endpoint.check(&self.h.network())?;
+        let stream = tokio::select! {
+            biased;
+            result=self.revoked()=>return result,
+            stream=endpoint.incoming(deadline)=>stream?,
+        };
+        self.drive(
+            self.default_swarm(),
+            Route::Incoming(Stream::Utp(stream), Some(endpoint)),
+            config,
+            deadline,
+            None,
+        )
+        .await
+    }
+
+    // 等待 SYN 以及正常关闭时没有可依赖的下载租约，单独监听管理命令。
+    pub(super) async fn revoked(&self) -> Result<()> {
+        let mut changes = self.h.network().changes();
+        loop {
+            changes.borrow_and_update();
+            let view = self.h.snapshot(self.id).await?;
+            if view.task.deleting || view.task.paused || view.global_paused || view.protocol_paused
+            {
+                return Err(BtError::Cancelled);
+            }
+            changes.changed().await.map_err(|_| BtError::Cancelled)?;
+        }
+    }
+
+    pub(super) async fn drive(
+        &self,
+        initial: Swarm,
+        route: Route<'_>,
+        config: Config,
+        deadline: Instant,
+        mut origin: Option<super::discovery::Origin<'_>>,
+    ) -> Result<()> {
+        if deadline <= Instant::now() {
+            return Err(BtError::Timeout);
+        }
+        let (address, stream, utp) = match route {
+            Route::Dial(address, utp) => (address, None, utp),
+            Route::Incoming(stream, utp) => (stream.peer_addr()?, Some(stream), utp),
+        };
+        if let Some(ep) = utp {
+            ep.check(&self.h.network())?;
+        }
+        let epoch = origin
+            .as_ref()
+            .map_or_else(|| self.h.network().epoch(), |peer| peer.epoch);
+        let protocol = Connector::new(
+            &self.h,
+            initial,
+            self.torrent().info_hash_v1(),
+            self.torrent().info_hash_v2(),
+            config,
+            stream.is_some(),
+        )?
+        .via(utp);
+        let transfer = async {
+            let direction = if self.finish_if_ready().await? {
+                Upload
+            } else {
+                Download
+            };
+
+            let target = Target {
+                address,
+                stream,
+                direction,
+                endpoint: Endpoint::Bt {
+                    swarm: self.torrent().swarm,
+                    verified: None,
+                },
+                epoch,
+                deadline,
+                idle: config.idle_timeout,
+            };
+            let opening = target.open(
+                &self.h,
+                self.id,
+                if self.torrent().is_private() {
+                    crate::controller::SourcePhase::PrivateTracker
+                } else {
+                    crate::controller::SourcePhase::Transfer
+                },
+                protocol,
+            );
+            let (link, stream, negotiated) = if let Some(auth) = origin.as_ref() {
+                tokio::select! {
+                    biased;
+                    _=auth.withdrawn()=>return Err(BtError::Cancelled),
+                    result=opening=>result?,
+                }
+            } else {
+                opening.await?
+            };
+            let running = session::run(self, config, stream, link, negotiated, deadline);
+            if let Some(auth) = origin.as_mut() {
+                auth.established();
+                tokio::select! {
+                    biased;
+                    _=auth.closed()=>Err(BtError::Cancelled),
+                    result=running=>result,
+                }
+            } else {
+                running.await
+            }
+        };
+        super::utp::run_until(utp, deadline, transfer).await
+    }
+}

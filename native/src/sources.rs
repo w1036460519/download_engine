@@ -1,0 +1,197 @@
+//! 多任务共享发现服务和端口。只有宿主给出的目标能成为文件映射。
+use crate::config::{Settings, allowed, policy};
+use download_kernel::{
+    Error,
+    bt::{self, Torrent, dht, pex, tracker},
+    ed2k::{self, kad, server},
+    runtime::{BtConfig, BtDht, BtUtp, Ed2kConfig, Ed2kKad, Ed2kServer},
+    storage::Entry,
+    transfer::DiskId,
+};
+use std::{
+    io::Read,
+    net::{Ipv4Addr, SocketAddrV4},
+    num::NonZeroU16,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+pub const DISK: DiskId = DiskId(1);
+const IDLE: Duration = Duration::from_secs(45);
+const SESSION: Duration = Duration::from_secs(180);
+
+pub struct Sources {
+    pub public: Option<Arc<BtConfig>>,
+    pub private: Option<Arc<BtConfig>>,
+    pub ed2k: Option<Arc<Ed2kConfig>>,
+}
+
+fn random<const N: usize>() -> Result<[u8; N], i32> {
+    let mut id = [0; N];
+    getrandom::fill(&mut id).map_err(|_| -1)?;
+    Ok(id)
+}
+
+fn bind(local: bool) -> SocketAddrV4 {
+    SocketAddrV4::new(
+        if local {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        },
+        0,
+    )
+}
+
+impl Sources {
+    pub fn new(s: &Settings) -> Result<Self, i32> {
+        let mut sources = Self {
+            public: None,
+            private: None,
+            ed2k: None,
+        };
+        if let Some(port) = s.bt_port {
+            let mut peer_id = random::<20>()?;
+            peer_id[..8].copy_from_slice(b"-DK0100-");
+            let local = s.loopback_only;
+            let peer: bt::PeerPolicy = Arc::new(move |addr| allowed(local, addr));
+            let tracker = tracker::Client::new(tracker::Settings {
+                peer_id,
+                port,
+                tracker: policy(local),
+                peer: peer.clone(),
+            })
+            .map_err(|_| -3)?;
+            let utp = Arc::new(BtUtp::new(bind(local).into(), peer.clone()));
+            let config = |private: bool| {
+                Arc::new(BtConfig {
+                    connection: bt::Config {
+                        peer_id,
+                        expected_peer: None,
+                        idle_timeout: IDLE,
+                        disk: DISK,
+                        encryption: Default::default(),
+                    },
+                    tracker: Some(tracker.clone()),
+                    dht: (!private && !s.bt_bootstrap.is_empty()).then(|| {
+                        Arc::new(BtDht::new(
+                            bind(local),
+                            dht::Settings {
+                                bootstrap: s.bt_bootstrap.clone(),
+                                node: peer.clone(),
+                                peer: peer.clone(),
+                                peer_id,
+                                port,
+                            },
+                        ))
+                    }),
+                    pex: (!private).then(|| pex::Settings {
+                        peer_id,
+                        port: None,
+                        peer: peer.clone(),
+                        forward: Arc::new(|_, _| false),
+                    }),
+                    utp: Some(utp.clone()),
+                    session_timeout: SESSION,
+                })
+            };
+            sources.public = Some(config(false));
+            sources.private = Some(config(true));
+        }
+        if let Some(port) = s.ed2k_port {
+            sources.ed2k = Some(Arc::new(ed_config(s, port)?));
+        }
+        Ok(sources)
+    }
+}
+
+fn ed_config(s: &Settings, port: NonZeroU16) -> Result<Ed2kConfig, i32> {
+    let local = s.loopback_only;
+    let allow: ed2k::PeerPolicy = Arc::new(move |a| allowed(local, a.into()));
+    let mut user_hash = random::<16>()?;
+    user_hash[5] = 14;
+    user_hash[14] = 111;
+    let id = random()?;
+    let server = (!s.ed2k_servers.is_empty()).then(|| {
+        Arc::new(Ed2kServer {
+            settings: server::Settings {
+                user_hash,
+                port,
+                servers: s.ed2k_servers.clone(),
+                allow: allow.clone(),
+                keep_alive: None,
+            },
+            policy: server::Policy::default(),
+        })
+    });
+    let kad = (!s.kad_bootstrap.is_empty()).then(|| {
+        Arc::new(Ed2kKad {
+            local: bind(local),
+            settings: kad::Settings {
+                id,
+                tcp_port: port,
+                bootstrap: s.kad_bootstrap.clone(),
+                allow: allow.clone(),
+            },
+        })
+    });
+    Ok(Ed2kConfig {
+        connection: ed2k::Config {
+            user_hash,
+            expected_user: None,
+            port,
+            idle_timeout: IDLE,
+            disk: DISK,
+            crypt: Default::default(),
+            compression: true,
+        },
+        allow,
+        direct: s.ed2k_peers.clone(),
+        server,
+        kad,
+        exchange: true,
+        udp_reask: false,
+        incoming: None,
+        session_timeout: SESSION,
+    })
+}
+
+pub async fn torrent(path: PathBuf) -> Result<Torrent, Error> {
+    const MAX: u64 = 16 * 1024 * 1024;
+    tokio::task::spawn_blocking(move || {
+        if !path.is_absolute() || !path.is_file() {
+            return Err(Error::InvalidInput);
+        }
+        let mut data = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(MAX + 1).read_to_end(&mut data))
+            .map_err(|_| Error::Storage)?;
+        Torrent::parse(&data).map_err(|_| Error::InvalidInput)
+    })
+    .await
+    .map_err(|_| Error::Closed)?
+}
+
+pub fn entries(meta: &Torrent, outputs: Vec<PathBuf>) -> Result<Vec<Entry>, Error> {
+    if outputs.len() != meta.files().iter().filter(|f| !f.padding).count()
+        || outputs.iter().any(|p| !p.is_absolute())
+    {
+        return Err(Error::InvalidInput);
+    }
+    let mut paths = outputs.into_iter();
+    meta.files()
+        .iter()
+        .map(|file| {
+            Ok(if file.padding {
+                Entry::Padding(file.length)
+            } else {
+                Entry::Selected {
+                    path: paths.next().ok_or(Error::InvalidInput)?,
+                    length: file.length,
+                    share: true,
+                }
+            })
+        })
+        .collect()
+}

@@ -1,0 +1,160 @@
+//! 等待单写者事务时仍可查询稳定状态。不得在此处理修改任务、申请许可或读写磁盘的请求。
+use super::super::management::Observation;
+use super::{Query, Target, TaskId, TaskView, Worker};
+use crate::{
+    Direction, Error, Scope,
+    controller::{Reply, SessionView},
+    storage::Database,
+};
+use tokio::sync::watch;
+
+/// 只有已经修改内存、尚未提交的范围需要延迟发布。
+#[derive(Clone, Copy)]
+pub(super) enum Change {
+    Stable,             // 等待受理、读取数据库或落盘后才改变内存
+    State(Target),      // 一项任务或一组暂停开关正在提交
+    Membership(TaskId), // 任务集合也将改变
+}
+
+fn respond<T>(
+    reply: Reply<Observation<T>>,
+    needs_commit: bool,
+    wait: impl FnOnce() -> watch::Receiver<()>,
+    read: impl FnOnce() -> Result<T, Error>,
+) {
+    if !reply.is_closed() {
+        let result = if needs_commit {
+            Ok(Observation::Retry(wait()))
+        } else {
+            read().map(Observation::Current)
+        };
+        let _ = reply.send(result);
+    }
+}
+
+impl Worker {
+    fn task_view(&self, id: TaskId) -> Result<TaskView, Error> {
+        let task = self.engine.snapshot(id)?;
+        Ok(TaskView {
+            task,
+            global_paused: self.scheduler.gates.all,
+            protocol_paused: self.scheduler.gates.protocols.contains(&task.protocol),
+            priority: self
+                .scheduler
+                .priority
+                .get(&id)
+                .copied()
+                .unwrap_or_default(),
+        })
+    }
+
+    fn session_view(&self) -> SessionView {
+        let bw = self.engine.bandwidth();
+        SessionView {
+            online: self.online,
+            global_paused: self.scheduler.gates.all,
+            paused_protocols: self.scheduler.gates.protocols.clone(),
+            slots: self.scheduler.slots,
+            active: self.scheduler.usage(),
+            windows: self.scheduler.pool.usage(),
+            network: self.network.usage(),
+            control_download: bw.control_usage(Direction::Download),
+            control_upload: bw.control_usage(Direction::Upload),
+        }
+    }
+
+    pub(super) fn answer(&self, query: Query) {
+        self.observe(query, Change::Stable, &mut None);
+    }
+
+    fn observe(&self, query: Query, change: Change, barrier: &mut Option<watch::Sender<()>>) {
+        let wait = || {
+            barrier
+                .get_or_insert_with(|| watch::Sender::new(()))
+                .subscribe()
+        };
+        let membership = |id| matches!(change, Change::Membership(task) if task == id);
+        match query {
+            Query::Ids(reply) => {
+                respond(reply, matches!(change, Change::Membership(_)), wait, || {
+                    Ok(self.engine.ids())
+                });
+            }
+            Query::List(reply) => {
+                respond(reply, !matches!(change, Change::Stable), wait, || {
+                    self.engine
+                        .ids()
+                        .into_iter()
+                        .map(|id| Ok((id, self.task_view(id)?)))
+                        .collect()
+                });
+            }
+            Query::Session(reply) => {
+                respond(
+                    reply,
+                    matches!(change, Change::State(Target::All | Target::Protocol(_))),
+                    wait,
+                    || Ok(self.session_view()),
+                );
+            }
+            Query::Connections(id, reply) => {
+                respond(reply, membership(id), wait, || {
+                    self.engine.snapshot(id)?;
+                    Ok(self.network.connections(id))
+                });
+            }
+            Query::Limit(scope, reply) => {
+                respond(
+                    reply,
+                    matches!(scope, Scope::Task(id, _) if membership(id)),
+                    wait,
+                    || self.limit_view(scope),
+                );
+            }
+            Query::Traffic(id, direction, connection, reply) => {
+                respond(reply, membership(id), wait, || {
+                    self.traffic_view(id, direction, connection)
+                });
+            }
+            Query::Lookup(id, expected, reply) => {
+                let _ = reply.send(self.journal.lookup(id, expected.as_deref()));
+            }
+            Query::Read(id, reply) => {
+                if reply.is_closed() {
+                    return;
+                }
+                let snapshot = self.task_view(id);
+                let pending = membership(id)
+                    || matches!(change, Change::State(target)
+                    if snapshot.is_ok_and(|s| target.matches(id, s.task.protocol)));
+                respond(reply, pending, wait, || snapshot);
+            }
+            Query::Usage(reply) => {
+                let _ = reply.send(Ok(self.scheduler.usage()));
+            }
+        }
+    }
+
+    // 保持数据库调用顺序。事务完成优先，持续查询不能推迟命令提交。
+    pub(super) async fn database<T: Send + 'static>(
+        &mut self,
+        change: Change,
+        job: impl FnOnce(&mut Database) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let store = self.store.as_ref().ok_or(Error::Unsupported)?;
+        let call = store.call(job);
+        tokio::pin!(call);
+        // 首个冲突读才建立屏障。成功、失败及控制器异常退出都会释放发送端。
+        let mut barrier = None;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut call => return result,
+                Some(query) = self.queries.recv() => self.observe(query,change,&mut barrier),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

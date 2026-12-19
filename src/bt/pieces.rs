@@ -1,0 +1,404 @@
+//! 同一内核内的相同任务共用选片状态。一个对端独占整片，块请求仍逐次申请共享资源。
+use super::{BtError, Result, Torrent, wire::Bits};
+use crate::{
+    Download, EngineHandle, Error, Protocol, TaskId, TaskKey,
+    controller::{Command, Outcome},
+    integrity::ProofKind,
+    storage::{Entry, Layout, Unit},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, Mutex, Weak},
+};
+use tokio::sync::watch;
+
+#[derive(Clone, Default)]
+pub(crate) struct Registry {
+    pub(super) trackers: super::tracker::Registry, // 同一实例只保留一套通告时序和来源授权
+    pub(super) metadata: super::magnet::Budget,    // 每引擎并行解析数量，独立于正文名额
+    tasks: Arc<Mutex<HashMap<TaskId, Weak<Shared>>>>, // 当前引擎内同一任务共用选片表
+    pub(super) handshakes: super::mse::Counters,   // 按引擎统计握手结果，释放任务不会重复计算
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum State {
+    #[default]
+    Skip,
+    Missing,
+    Busy,
+    Verified,
+}
+#[derive(Default, Clone, Copy)]
+struct Slot {
+    state: State,
+    denied: bool,
+    bytes: u32, // 本片实际文件字节数，包含未选文件，排除虚拟填充
+}
+
+struct Book {
+    slots: Vec<Slot>,
+    published: Vec<u32>,
+    remaining: usize,
+    left: u64, // Tracker 所需的整份种子尚未验证的真实字节
+    cursor: usize,
+}
+
+struct Shared {
+    pex: super::pex::Slot,                 // 同一任务只允许一个公开交换范围
+    received: std::sync::atomic::AtomicU8, // 当前任务会话中贡献过已验证片的握手类型
+    meta: Torrent,
+    proof_cache: tokio::sync::Mutex<Option<super::merkle::Layers>>, // 所有对端共用最近一片的已认证哈希
+    book: Mutex<Book>,
+    changes: watch::Sender<()>,
+}
+
+/// 持有任务及当前引擎的引用。每个 TCP 会话使用一个克隆，关闭引擎前释放所有会话。
+#[derive(Clone)]
+pub struct Task {
+    pub(super) h: EngineHandle,
+    pub(super) id: TaskId,
+    shared: Arc<Shared>,
+}
+
+pub(super) enum Install {
+    Add(bool),
+    Restore(TaskId),
+    Magnet(TaskId, TaskKey),
+}
+
+impl Install {
+    async fn apply(self, h: &EngineHandle, key: TaskKey, layout: Layout) -> Result<TaskId> {
+        let command = match self {
+            Self::Restore(id) => {
+                h.check_p2p_source(id, key, Some(layout)).await?;
+                return Ok(id);
+            }
+            Self::Magnet(task, source) => Command::BindMagnet {
+                task,
+                key: source,
+                fingerprint: key.fingerprint,
+                layout,
+            },
+            Self::Add(paused) => Command::AddLayout {
+                key,
+                layout,
+                paused,
+            },
+        };
+        let Outcome::Added(id) = h.submit(command).await?.wait().await? else {
+            return Err(Error::InvalidStore.into());
+        };
+        Ok(id)
+    }
+}
+
+impl Torrent {
+    /// 按种子文件顺序绑定已授权的存储条目，返回新建或恢复的任务。调用方显式指定每个绝对路径。
+    /// 纯 v2 和混合种子仅映射真实文件，空隙由内核自动补入。混合种子的 v1 哈希包含声明的填充。
+    /// 未选文件须使用专用 Private 暂存路径。长度、填充类型或重复添加时的授权不一致都会拒绝。
+    pub async fn add(self, h: &EngineHandle, entries: Vec<Entry>, paused: bool) -> Result<Task> {
+        self.install(h, entries, Install::Add(paused)).await
+    }
+
+    pub(crate) async fn restore(
+        self,
+        h: &EngineHandle,
+        id: TaskId,
+        entries: Vec<Entry>,
+    ) -> Result<Task> {
+        self.install(h, entries, Install::Restore(id)).await
+    }
+
+    pub(super) async fn install(
+        self,
+        h: &EngineHandle,
+        entries: Vec<Entry>,
+        target: Install,
+    ) -> Result<Task> {
+        if entries.len() != self.files.len() {
+            return Err(BtError::Layout);
+        }
+        let mut destination = None;
+        let mut slots = vec![Slot::default(); self.hashes.len()];
+        for (f, entry) in self.files.iter().zip(&entries) {
+            let (selected, share) = match entry {
+                Entry::Padding(n) if f.padding && *n == f.length => continue,
+                Entry::Selected {
+                    length,
+                    path,
+                    share,
+                } if !f.padding && *length == f.length => {
+                    destination.get_or_insert(path.to_str().ok_or(BtError::Layout)?.to_owned());
+                    (true, *share)
+                }
+                Entry::Private { length, .. } if !f.padding && *length == f.length => {
+                    (false, false)
+                }
+                _ => return Err(BtError::Layout),
+            };
+            if f.length == 0 {
+                continue;
+            }
+            let first = f.span.start / u64::from(self.size);
+            let end = f.span.end.div_ceil(u64::from(self.size));
+            for (delta, slot) in slots[first as usize..end as usize].iter_mut().enumerate() {
+                let start = (first + delta as u64) * u64::from(self.size);
+                slot.bytes +=
+                    (f.span.end.min(start + u64::from(self.size)) - f.span.start.max(start)) as u32;
+                if selected {
+                    slot.state = State::Missing;
+                }
+                slot.denied |= !share;
+            }
+        }
+        let version = match &self.hashes {
+            super::meta::Hashes::V1(_) => ProofKind::V1_KEY,
+            super::meta::Hashes::V2(_) => ProofKind::V2_KEY,
+            super::meta::Hashes::Hybrid { .. } => ProofKind::HYBRID_KEY,
+        };
+        let mut layout = Vec::with_capacity(entries.len());
+        let mut end = 0;
+        for (file, entry) in self.files.iter().zip(entries) {
+            if file.span.start > end {
+                layout.push(Entry::Padding(file.span.start - end));
+            }
+            layout.push(entry);
+            end = file.span.end;
+        }
+        let key = TaskKey {
+            protocol: Protocol::Bt,
+            fingerprint: format!("{version}:{}", hex::encode(self.swarm)),
+            destination: destination.ok_or(BtError::Layout)?,
+        };
+        let id = target.apply(h, key, Layout::Files(layout)).await?;
+        if self.is_private() {
+            h.network().protect_private(id)?;
+        }
+        let remaining = slots.iter().filter(|s| s.state == State::Missing).count();
+        let shared = {
+            let mut map = h.bt.tasks.lock().unwrap();
+            map.retain(|_, w| w.strong_count() > 0);
+            if let Some(active) = map.get(&id).and_then(Weak::upgrade) {
+                active
+            } else {
+                let shared = Arc::new(Shared {
+                    pex: Default::default(),
+                    received: Default::default(),
+                    meta: self,
+                    proof_cache: Default::default(),
+                    book: Mutex::new(Book {
+                        left: slots.iter().map(|s| u64::from(s.bytes)).sum(),
+                        slots,
+                        published: Vec::new(),
+                        remaining,
+                        cursor: 0,
+                    }),
+                    changes: watch::channel(()).0,
+                });
+                map.insert(id, Arc::downgrade(&shared));
+                shared
+            }
+        };
+        let task = Task {
+            h: h.clone(),
+            id,
+            shared,
+        };
+        task.restore().await?;
+        Ok(task)
+    }
+}
+
+impl Task {
+    pub(super) fn pex(&self) -> &super::pex::Slot {
+        &self.shared.pex
+    }
+
+    pub(super) fn record_verified(&self, mse: bool) {
+        self.shared.received.fetch_or(
+            if mse { 2 } else { 1 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// 当前任务句柄存活期间是否仅有 MSE 连接贡献过新验证片。无新片和仅恢复断点均返回 false。
+    pub fn received_only_via_mse(&self) -> bool {
+        self.shared
+            .received
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 2
+    }
+
+    /// 供控制器暂停、继续、删除和设置分享策略使用。删除后该编号永久失效。
+    pub fn id(&self) -> TaskId {
+        self.id
+    }
+
+    /// 返回该任务绑定的种子元数据。
+    pub fn torrent(&self) -> &Torrent {
+        &self.shared.meta
+    }
+
+    pub(super) async fn proof_cache(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, Option<super::merkle::Layers>> {
+        self.shared.proof_cache.lock().await
+    }
+
+    async fn restore(&self) -> Result<()> {
+        let meta = self.torrent();
+        let units = self.h.units(self.id).await?;
+        {
+            let mut b = self.shared.book.lock().unwrap();
+            for unit in units {
+                let index = u32::try_from(unit.range.start / u64::from(meta.size))
+                    .map_err(|_| Error::InvalidStore)?;
+                if meta.span(index).ok().as_ref() != Some(&unit.range)
+                    || unit.evidence != meta.evidence(index)?
+                    || b.slots[index as usize].state == State::Skip
+                {
+                    return Err(Error::InvalidStore.into());
+                }
+                b.mark(index);
+            }
+        }
+        self.shared.changes.send_replace(());
+        Ok(())
+    }
+
+    /// 零长选择或最后一个断点已提交但完成事务尚未落库时，可通过本方法原地完成。
+    /// 缺片时返回 false，暂停及删除等状态由控制器拒绝。
+    pub async fn finish_if_ready(&self) -> Result<bool> {
+        if self.shared.book.lock().unwrap().remaining != 0 {
+            return Ok(false);
+        }
+        if self.h.snapshot(self.id).await?.task.download != Download::Completed {
+            let lease = self.h.download_ready(self.id).await?;
+            self.h.complete(&lease).await?;
+        }
+        Ok(true)
+    }
+
+    pub(super) fn left(&self) -> u64 {
+        self.shared.book.lock().unwrap().left
+    }
+    pub(super) fn changes(&self) -> watch::Receiver<()> {
+        self.shared.changes.subscribe()
+    }
+    pub(super) fn publications(&self, from: usize) -> Vec<u32> {
+        self.shared.book.lock().unwrap().published[from..].to_vec()
+    }
+    pub(super) fn shareable(&self, index: u32) -> bool {
+        self.shared
+            .book
+            .lock()
+            .unwrap()
+            .slots
+            .get(index as usize)
+            .is_some_and(|s| !s.denied && s.state == State::Verified)
+    }
+    pub(super) fn interested(&self, remote: &Bits) -> bool {
+        self.shared.book.lock().unwrap().next(remote).is_some()
+    }
+    pub(super) fn claim(&self, remote: &Bits) -> Option<Piece> {
+        let mut b = self.shared.book.lock().unwrap();
+        let index = b.next(remote)?;
+        b.slots[index].state = State::Busy;
+        b.cursor = (index + 1) % b.slots.len();
+        Some(Piece {
+            shared: self.shared.clone(),
+            index: index as u32,
+            digest: Sha256::new(),
+            offset: 0,
+            proof: Default::default(),
+        })
+    }
+}
+
+impl Book {
+    fn next(&self, remote: &Bits) -> Option<usize> {
+        if self.remaining == 0 {
+            return None;
+        }
+        (self.cursor..self.slots.len())
+            .chain(0..self.cursor)
+            .find(|&i| self.slots[i].state == State::Missing && remote.has(i as u32))
+    }
+    fn mark(&mut self, index: u32) {
+        let slot = &mut self.slots[index as usize];
+        if slot.state != State::Verified {
+            slot.state = State::Verified;
+            self.remaining -= 1;
+            self.left -= u64::from(slot.bytes);
+            if !slot.denied {
+                self.published.push(index);
+            }
+        }
+    }
+}
+
+pub(super) struct Piece {
+    shared: Arc<Shared>,
+    pub index: u32,
+    digest: Sha256,
+    offset: u32,
+    pub proof: super::proof::Check, // 只对当前片的已认证叶块提前检查
+}
+impl Piece {
+    // 逻辑填充只参与哈希。真实请求绝不跨入填充区域。
+    pub fn next(&mut self, limit: usize) -> Result<Option<Range<u64>>> {
+        let meta = &self.shared.meta;
+        let span = meta.span(self.index)?;
+        let mut start = span.start + u64::from(self.offset);
+        while start < span.end {
+            let i = meta.files.partition_point(|f| f.span.end <= start);
+            let f = meta.files.get(i).ok_or(BtError::Layout)?;
+            let end = span.end.min(f.span.end);
+            if !f.padding {
+                let limit = if meta.v2().is_some() {
+                    limit.min(super::BLOCK - self.offset as usize % super::BLOCK)
+                } else {
+                    limit
+                };
+                return Ok(Some(start..end.min(start + limit as u64)));
+            }
+            let end = end.min(start + super::BLOCK as u64);
+            let n = (end - start) as usize;
+            static ZERO: [u8; super::BLOCK] = [0; super::BLOCK];
+            self.digest.update(&ZERO[..n]);
+            self.offset += n as u32;
+            start = end;
+        }
+        Ok(None)
+    }
+    pub fn received(&mut self, bytes: &[u8]) {
+        self.digest.update(bytes);
+        self.offset += bytes.len() as u32;
+    }
+    pub fn unit(&self) -> Result<Unit> {
+        let meta = &self.shared.meta;
+        Ok(Unit {
+            range: meta.span(self.index)?,
+            sha256: self.digest.clone().finalize().into(),
+            evidence: meta.evidence(self.index)?,
+        })
+    }
+    pub fn verified(self) -> bool {
+        let mut b = self.shared.book.lock().unwrap();
+        b.mark(self.index);
+        b.remaining == 0
+    }
+}
+impl Drop for Piece {
+    fn drop(&mut self) {
+        let mut b = self.shared.book.lock().unwrap();
+        let slot = &mut b.slots[self.index as usize];
+        if slot.state == State::Busy {
+            slot.state = State::Missing;
+        }
+        drop(b);
+        self.shared.changes.send_replace(());
+    }
+}

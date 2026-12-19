@@ -1,0 +1,338 @@
+//! Tracker、DHT 和 PEX 共用候选的实例、网络版本、有效期和撤销检查。
+mod session;
+use super::{BtError, Config, MagnetTask, Metadata, Swarm, Task, UtpEndpoint, connect::Route};
+use crate::{EngineHandle, TaskId, controller::SourcePhase};
+use futures_util::future::join_all;
+pub(crate) use session::Live;
+pub use session::{Failure, Report, Session};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// 发现的对端进入候选集和建立实际连接前都要检查的地址策略。
+pub type PeerPolicy = crate::network::utp::AddressPolicy;
+
+/// 来源的独立开关。混合种子分别管理两套寻址版本，PEX 的引荐跟随握手版本。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Source {
+    Tracker(Swarm),
+    Dht(Swarm),
+    Pex,
+}
+
+#[derive(Clone)]
+pub(super) struct Grant {
+    pub source: Source,             // 单个会话的授权，不在不同任务和版本之间合并
+    pub remote: Option<[u8; 20]>,   // Tracker 普通列表中的预期握手标识
+    pub until: Instant,             // 只限制新拨号
+    pub session: CancellationToken, // 关闭发现会话同时撤销关联连接
+    pub referral: Option<CancellationToken>, // PEX 最后一个引荐方离开时撤销尚未完成的握手
+    pub allow: PeerPolicy,          // 实际拨号前复查对应来源的地址策略
+}
+
+impl Grant {
+    fn live(&self) -> bool {
+        !self.session.is_cancelled()
+            && !self
+                .referral
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+    async fn withdrawn(&self) {
+        if let Some(referral) = &self.referral {
+            tokio::select! {_=self.session.cancelled()=>{},_=referral.cancelled()=>{}}
+        } else {
+            self.session.cancelled().await
+        }
+    }
+}
+
+// 同一任务、网络、阶段和寻址版本下，同一地址只能有一个候选在拨号或服务。
+type Key = (u64, bool, Swarm, SocketAddr);
+type Active = Arc<Mutex<HashSet<Key>>>;
+struct Reservation<'a>(&'a Active, Key);
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// 绑定任务和网络的候选快照。每条来源独立检查权限和时限，拨号后不自动扩大授权范围。
+#[derive(Clone)]
+pub struct Peer {
+    owner: Owner,           // 只允许访问原任务实例
+    swarm: Swarm,           // 不能把 v1 和 v2 的相同地址视为同一授权
+    address: SocketAddr,    // 仅合并完全相同的数字地址和端口
+    epoch: u64,             // 旧网络上的候选禁止复用
+    local: [u8; 20],        // 本机身份必须与发现时相同
+    grants: Vec<Grant>,     // 同一候选最多各有一条 Tracker、DHT 和 PEX 授权
+    active: Option<Active>, // 联合发现的所有快照共用，单来源 API 继续独立工作
+}
+
+pub(super) struct Origin<'a> {
+    pub epoch: u64,                        // 拨号绑定的网络版本
+    grants: Vec<&'a Grant>,                // 本次通过检查的授权
+    _reservation: Option<Reservation<'a>>, // 成功、失败、暂停和丢弃 future 均释放占位
+}
+
+impl Origin<'_> {
+    pub(super) async fn withdrawn(&self) {
+        join_all(self.grants.iter().map(|g| g.withdrawn())).await;
+    }
+    // 已独立核验握手后只受发现会话的撤销约束，早于握手撤回的 PEX 不能成为保活理由。
+    pub(super) fn established(&mut self) {
+        self.grants.retain(|g| g.live());
+    }
+    pub(super) async fn closed(&self) {
+        join_all(self.grants.iter().map(|g| g.session.cancelled())).await;
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Owner {
+    Task(Task),
+    Magnet(MagnetTask),
+}
+impl Owner {
+    // 绑定时只提升仍在原网络、原授权期内的候选，两种发现方式遵循相同约束。
+    pub(super) async fn bind(
+        &mut self,
+        candidates: &mut Vec<Peer>,
+        metadata: Metadata,
+        entries: Vec<crate::storage::Entry>,
+    ) -> super::Result<(Task, Vec<Peer>)> {
+        let task = self.bind_task(metadata, entries).await?;
+        self.promote(&task, candidates);
+        Ok((task, std::mem::take(candidates)))
+    }
+
+    // 只提升同一实例当前网络内仍有有效授权的候选，所有来源共用这条绑定边界。
+    pub(super) fn promote(&mut self, task: &Task, peers: &mut Vec<Peer>) {
+        debug_assert_eq!(self.id(), task.id());
+        *self = Owner::Task(task.clone());
+        let epoch = task.h.network().epoch();
+        peers.retain(|p| {
+            p.epoch == epoch
+                && p.grants
+                    .iter()
+                    .any(|g| g.live() && g.until > Instant::now())
+        });
+        for peer in peers {
+            peer.owner = self.clone();
+        }
+    }
+
+    async fn bind_task(
+        &mut self,
+        metadata: Metadata,
+        entries: Vec<crate::storage::Entry>,
+    ) -> super::Result<Task> {
+        let Owner::Magnet(pending) = self else {
+            return Err(BtError::Unsupported);
+        };
+        if metadata.torrent().is_private() {
+            return Err(BtError::Private);
+        }
+        let task = pending.bind(metadata.into_torrent(), entries).await?;
+        *self = Owner::Task(task.clone());
+        Ok(task)
+    }
+
+    pub(super) fn handle(&self) -> &EngineHandle {
+        match self {
+            Self::Task(t) => &t.h,
+            Self::Magnet(m) => &m.h,
+        }
+    }
+    pub(super) fn id(&self) -> TaskId {
+        match self {
+            Self::Task(t) => t.id(),
+            Self::Magnet(m) => m.id(),
+        }
+    }
+    pub(super) fn private(&self) -> bool {
+        matches!(self,Self::Task(t) if t.torrent().is_private())
+    }
+    pub(super) fn phase(&self) -> SourcePhase {
+        match self {
+            Self::Task(_) => SourcePhase::Transfer,
+            Self::Magnet(_) => SourcePhase::Magnet,
+        }
+    }
+}
+
+impl Peer {
+    /// 获取候选所属的寻址版本。混合任务按该版本发起握手。
+    pub fn swarm(&self) -> Swarm {
+        self.swarm
+    }
+
+    /// 仅用于显示及地址筛选，私有对端的授权随此对象携带。
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub(super) fn new(
+        owner: Owner,
+        swarm: Swarm,
+        address: SocketAddr,
+        epoch: u64,
+        local: [u8; 20],
+        grant: Grant,
+    ) -> Self {
+        Self {
+            owner,
+            swarm,
+            address,
+            epoch,
+            local,
+            grants: vec![grant],
+            active: None,
+        }
+    }
+
+    fn key(&self) -> Key {
+        (
+            self.epoch,
+            matches!(self.owner, Owner::Magnet(_)),
+            self.swarm,
+            self.address,
+        )
+    }
+
+    /// 返回此快照中仍可用的发现来源。暂停、删除和连接容量由控制器在拨号时另行复核。
+    pub fn sources(&self) -> Vec<Source> {
+        if self.epoch != self.owner.handle().network().epoch() {
+            return Vec::new();
+        }
+        let mut sources: Vec<_> = self
+            .grants
+            .iter()
+            .filter(|g| g.live() && g.until > Instant::now() && (g.allow)(self.address))
+            .map(|g| g.source)
+            .collect();
+        sources.sort_unstable();
+        sources
+    }
+
+    fn authorize(&self, mut config: Config) -> super::Result<(Config, Origin<'_>)> {
+        if self.epoch != self.owner.handle().network().epoch() {
+            return Err(BtError::Cancelled);
+        }
+        let mut grants = Vec::new();
+        let mut denied = false;
+        for g in &self.grants {
+            if !g.live() || Instant::now() >= g.until {
+                continue;
+            }
+            if !(g.allow)(self.address) {
+                denied = true;
+                continue;
+            }
+            if self.local != config.peer_id
+                || g.remote
+                    .zip(config.expected_peer)
+                    .is_some_and(|(a, b)| a != b)
+            {
+                return Err(BtError::Handshake);
+            }
+            config.expected_peer = config.expected_peer.or(g.remote);
+            grants.push(g);
+        }
+        if grants.is_empty() {
+            return Err(if denied {
+                BtError::Handshake
+            } else {
+                BtError::Cancelled
+            });
+        }
+        let reservation = if let Some(active) = &self.active {
+            let key = self.key();
+            if !active.lock().unwrap().insert(key) {
+                return Err(crate::Error::Busy.into());
+            }
+            Some(Reservation(active, key))
+        } else {
+            None
+        };
+        Ok((
+            config,
+            Origin {
+                epoch: self.epoch,
+                grants,
+                _reservation: reservation,
+            },
+        ))
+    }
+
+    /// 对已绑定的文件任务启动一条受控 TCP 会话。必须使用通告时的本机标识。
+    pub async fn connect(&self, config: Config, deadline: Instant) -> super::Result<()> {
+        self.connect_with(None, config, deadline).await
+    }
+
+    /// 从指定 µTP 端口连接此候选。沿用原发现会话的地址授权、版本和撤销条件。
+    pub async fn connect_utp(
+        &self,
+        endpoint: &UtpEndpoint,
+        config: Config,
+        deadline: Instant,
+    ) -> super::Result<()> {
+        self.connect_with(Some(endpoint), config, deadline).await
+    }
+
+    async fn connect_with(
+        &self,
+        utp: Option<&UtpEndpoint>,
+        config: Config,
+        deadline: Instant,
+    ) -> super::Result<()> {
+        let Owner::Task(task) = &self.owner else {
+            return Err(BtError::Unsupported);
+        };
+        let (config, origin) = self.authorize(config)?;
+        task.drive(
+            self.swarm,
+            Route::Dial(self.address, utp),
+            config,
+            deadline,
+            Some(origin),
+        )
+        .await
+    }
+
+    /// 为已明确允许公开发现的磁力任务取回元数据。解析出私有标志会拒绝继续。
+    pub async fn fetch(&self, config: Config, deadline: Instant) -> super::Result<Metadata> {
+        self.fetch_with(None, config, deadline).await
+    }
+
+    /// 使用 µTP 获取候选元数据，沿用同一发现会话的授权。
+    pub async fn fetch_utp(
+        &self,
+        endpoint: &UtpEndpoint,
+        config: Config,
+        deadline: Instant,
+    ) -> super::Result<Metadata> {
+        self.fetch_with(Some(endpoint), config, deadline).await
+    }
+
+    async fn fetch_with(
+        &self,
+        utp: Option<&UtpEndpoint>,
+        config: Config,
+        deadline: Instant,
+    ) -> super::Result<Metadata> {
+        let Owner::Magnet(task) = &self.owner else {
+            return Err(BtError::Unsupported);
+        };
+        let (config, origin) = self.authorize(config)?;
+        tokio::select! {
+            biased;
+            _=origin.closed()=>Err(BtError::Cancelled),
+            result=task.fetch_at(self.address,self.swarm,config,deadline,self.epoch,utp)=>result,
+        }
+    }
+}

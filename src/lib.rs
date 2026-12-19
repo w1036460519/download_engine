@@ -1,16 +1,22 @@
-//! 轻取下载核心。各下载协议由独立引擎实现。
+//! 轻取自研下载内核。每个引擎独立管理任务和带宽。
+#![forbid(unsafe_code)]
 
+mod bandwidth;
+pub mod bt;
+pub mod controller;
+pub mod ed2k;
 pub mod http;
-
-mod api;
-mod config;
-mod error;
-mod ffi;
-mod listener;
-mod logging;
-mod manager;
-mod service;
-mod storage;
+mod integrity;
+mod model;
+pub mod network;
+pub mod runtime;
+pub mod storage;
 mod task;
-mod torrent;
-mod transfer;
+pub mod transfer;
+
+pub use bandwidth::{Bandwidth, ControlBudget, ControlUsage, Limit, PeerId, Scope, Usage};
+pub use controller::{EngineHandle, Management};
+pub use model::{
+    Direction, Download, Error, Protocol, Share, SharePolicy, Snapshot, TaskId, TaskKey,
+};
+pub use task::{Engine, Run};

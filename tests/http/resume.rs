@@ -1,0 +1,269 @@
+use super::*;
+
+pub(super) const PARTIAL: &str =
+    "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nETag: \"v1\"\r\n\r\nabcdefgh";
+pub(super) const REST: &str = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-11/12\r\nContent-Length: 4\r\nETag: \"v1\"\r\n\r\nijkl";
+
+async fn run(c: &Client, f: &Fixture, id: TaskId, url: &str) -> Result<(), HttpError> {
+    c.run(&f.h, id, url, DISK, Instant::now() + TIME).await
+}
+async fn pause(f: &Fixture, id: TaskId) {
+    f.h.submit(Command::Pause(Target::Task(id)))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+}
+async fn resume(f: &Fixture, id: TaskId) {
+    f.h.submit(Command::Resume(Target::Task(id)))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+}
+async fn prefix(f: &Fixture, id: TaskId, expected: u64) {
+    timeout(TIME, async {
+        loop {
+            if f.h.snapshot(id).await.unwrap().task.recoverable == expected {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_drains_socket_and_restart_resumes_from_verified_prefix() {
+    let f = Fixture::new().await;
+    let c = client();
+    let (listener, addr) = listen().await;
+    let url = format!("http://{addr}/data");
+    let id = f.add(&c, &url).await;
+    let job = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let first = exchange(&mut s, PARTIAL).await;
+        assert!(!first.contains("Range:"));
+        assert_eq!(s.read(&mut [0u8; 1]).await.unwrap(), 0);
+        let (s, _) = listener.accept().await.unwrap();
+        exchange(s, REST).await
+    });
+    let client = c.clone();
+    let h = f.h.clone();
+    let addr = url.clone();
+    let transfer =
+        tokio::spawn(async move { client.run(&h, id, &addr, DISK, Instant::now() + TIME).await });
+    prefix(&f, id, 8).await;
+    assert_eq!(
+        run(&c, &f, id, &url).await,
+        Err(HttpError::Kernel(Error::Busy))
+    );
+    pause(&f, id).await;
+    assert_eq!(transfer.await.unwrap(), Err(HttpError::Cancelled));
+    assert_eq!(f.bytes(), b"abcdefgh");
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.selected_size, Some(12));
+    let f = Fixture::open(f.close().await).await;
+    let state = f.h.snapshot(id).await.unwrap().task;
+    assert_eq!(
+        (state.paused, state.recoverable, state.written),
+        (true, 8, 8)
+    );
+    assert_eq!(
+        run(&c, &f, id, &url).await,
+        Err(HttpError::Kernel(Error::Paused))
+    );
+    resume(&f, id).await;
+    run(&c, &f, id, &url).await.unwrap();
+    let r = job.await.unwrap();
+    assert!(r.contains("\r\nRange: bytes=8-\r\nIf-Range: \"v1\"\r\n"));
+    assert_eq!(f.bytes(), b"abcdefghijkl");
+    assert_eq!(f.h.bandwidth().usage(Scope::Direction(Down)).transferred, 4);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn ignored_range_commits_revocation_before_replacing_shorter_representation() {
+    let f = Fixture::new().await;
+    let (url, job) = server(vec![
+        PARTIAL,
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nETag: \"v2\"\r\n\r\n12345",
+    ])
+    .await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
+    assert_eq!(f.h.units(id).await.unwrap().len(), 2);
+    run(&c, &f, id, &url).await.unwrap();
+    assert!(job.await.unwrap()[1].contains("Range: bytes=8-"));
+    assert_eq!(f.bytes(), b"12345");
+    let blocks = f.h.units(id).await.unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert!(
+        matches!(&blocks[0].evidence,download_kernel::storage::Evidence::Http{strong_etag,..} if strong_etag=="\"v2\"")
+    );
+    let f = Fixture::open(f.close().await).await;
+    let state = f.h.snapshot(id).await.unwrap().task;
+    assert_eq!(
+        (state.selected_size, state.recoverable, state.download),
+        (Some(5), 5, Download::Completed)
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn changed_validator_wrong_interval_or_length_never_append_to_old_bytes() {
+    let mut replies = vec![PARTIAL];
+    replies.extend([
+        "HTTP/1.1 206 OK\r\nContent-Range: bytes 8-11/12\r\nContent-Length: 4\r\nETag: \"v2\"\r\n\r\nxxxx",
+        "HTTP/1.1 206 OK\r\nContent-Range: bytes 7-11/12\r\nContent-Length: 5\r\nETag: \"v1\"\r\n\r\nxxxxx",
+        "HTTP/1.1 206 OK\r\nContent-Range: bytes 8-12/13\r\nContent-Length: 5\r\nETag: \"v1\"\r\n\r\nxxxxx",
+        "HTTP/1.1 206 OK\r\nContent-Range: bytes 8-11/12\r\nContent-Length: 3\r\nETag: \"v1\"\r\n\r\nxxx",
+        "HTTP/1.1 206 OK\r\nContent-Range: bytes 8-11/12\r\nContent-Length: 4\r\n\r\nxxxx",
+        REST,
+    ]);
+    let (url, job) = server(replies).await;
+    let f = Fixture::new().await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
+    for _ in 0..5 {
+        assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Range));
+        assert_eq!(f.bytes(), b"abcdefgh");
+        assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 8);
+    }
+    run(&c, &f, id, &url).await.unwrap();
+    assert_eq!(f.bytes(), b"abcdefghijkl");
+    job.await.unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn weak_etag_allows_full_retry_only() {
+    let (url, job) = server(vec![
+        "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nETag: W/\"weak\"\r\n\r\nabcdefgh",
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew",
+    ])
+    .await;
+    let f = Fixture::new().await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
+    let state = f.h.snapshot(id).await.unwrap().task;
+    assert_eq!((state.written, state.recoverable), (8, 0));
+    run(&c, &f, id, &url).await.unwrap();
+    assert!(!job.await.unwrap()[1].contains("Range:"));
+    assert_eq!(f.bytes(), b"new");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn unsatisfied_range_retries_once_without_conditions() {
+    let (url,job)=server(vec![PARTIAL,
+        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */3\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew",
+    ]).await;
+    let f = Fixture::new().await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
+    run(&c, &f, id, &url).await.unwrap();
+    let requests = job.await.unwrap();
+    assert!(requests[1].contains("If-Range:"));
+    assert!(!requests[2].contains("Range:"));
+    assert_eq!(f.bytes(), b"new");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn modified_prefix_is_rehashed_and_recovery_discards_the_suffix() {
+    let (url, job) = server(vec![
+        PARTIAL,
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew",
+    ])
+    .await;
+    let f = Fixture::new().await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
+    let dir = f.close().await;
+    fs::write(dir.path().join("output"), b"xxxxefgh").unwrap();
+    let f = Fixture::open(dir).await;
+    assert!(f.h.units(id).await.unwrap().is_empty());
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 0);
+    run(&c, &f, id, &url).await.unwrap();
+    assert!(!job.await.unwrap()[1].contains("Range:"));
+    assert_eq!(f.bytes(), b"new");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn reset_transaction_failure_preserves_verified_data_and_old_checkpoint() {
+    let (url, job) = server(vec![
+        PARTIAL,
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nETag: \"v2\"\r\n\r\nnew",
+        REST,
+    ])
+    .await;
+    let f = Fixture::new().await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
+    let dir = f.close().await;
+    let path = dir.path().join("kernel.db");
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "CREATE TRIGGER fail_reset BEFORE DELETE ON units BEGIN SELECT RAISE(ABORT, 'failed reset'); END;"
+    ).unwrap();
+    let f = Fixture::open(dir).await;
+    assert_eq!(
+        run(&c, &f, id, &url).await,
+        Err(HttpError::Kernel(Error::Storage))
+    );
+    assert_eq!(f.bytes(), b"abcdefgh");
+    timeout(TIME, f.w).await.unwrap().unwrap();
+    drop(f.h);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_reset")
+        .unwrap();
+    let f = Fixture::open(f.dir).await;
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 8);
+    run(&c, &f, id, &url).await.unwrap();
+    assert!(job.await.unwrap()[2].contains("Range: bytes=8-"));
+    assert_eq!(f.bytes(), b"abcdefghijkl");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_redirect_to_another_representation_never_gets_the_old_range_or_etag() {
+    let (url, job) = server(vec![
+        "HTTP/1.1 302 Found\r\nLocation: /first\r\n\r\n",
+        PARTIAL,
+        "HTTP/1.1 302 Found\r\nLocation: /second\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nETag: \"v1\"\r\n\r\nnew",
+    ])
+    .await;
+    let f = Fixture::new().await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
+    let oversized = Client::new(HttpConfig {
+        block_size: 65.try_into().unwrap(),
+        ..config()
+    })
+    .unwrap();
+    assert_eq!(
+        run(&oversized, &f, id, &url).await,
+        Err(HttpError::Kernel(Error::InvalidInput))
+    );
+    assert_eq!(f.bytes(), b"abcdefgh");
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 8);
+    run(&c, &f, id, &url).await.unwrap();
+    let requests = job.await.unwrap();
+    assert!(requests[3].starts_with("GET /second "));
+    assert!(requests.iter().all(|r| !r.contains("Range:")));
+    assert_eq!(f.bytes(), b"new");
+    f.close().await;
+}

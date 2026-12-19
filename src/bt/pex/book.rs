@@ -1,0 +1,159 @@
+//! 按连接记录真实邻居和引荐关系。引荐列表与已验证的邻居分开，永远不直接转发引荐。
+use super::{Swarm, reachable, wire::Delta};
+use crate::network::ConnectionId;
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy)]
+pub(super) struct Contact {
+    pub swarm: Swarm,          // 握手最终协商的寻址版本
+    pub remote: SocketAddr,    // 套接字实际对端
+    pub local: SocketAddr,     // 本机接口与端口，用于排除自连接
+    pub identity: [u8; 20],    // 仅用于避免向同一对端回送地址
+    pub incoming: bool,        // 入站的临时源端口不可转发
+    pub port: Option<u16>,     // 入站对端在扩展握手中声明的监听端口
+    pub extension: Option<u8>, // 对端指定的发送编号
+    pub reset: bool,           // 禁用后重新协商需要新的初始快照
+    pub utp: bool,             // 仅标注亲自建立的 µTP 连接
+    pub encrypted: bool,       // 仅转发对端的偏好
+}
+impl Contact {
+    fn endpoint(&self) -> Option<SocketAddr> {
+        if self.incoming {
+            Some(SocketAddr::new(self.remote.ip(), self.port?))
+        } else {
+            Some(self.remote)
+        }
+    }
+}
+struct Lead {
+    reporters: HashSet<ConnectionId>, // 保留每个独立来源，一方退出不撤销其他来源
+    grant: CancellationToken,         // 最后一个引荐方离开时撤销在途拨号
+}
+
+pub(super) struct Outbound {
+    pub code: u8,                     // 收件方指定的扩展编号
+    pub remote: SocketAddr,           // 转发策略检查的收件方
+    pub items: Vec<(SocketAddr, u8)>, // 地址及协议提示位
+}
+
+#[derive(Default)]
+pub(super) struct Book {
+    pub live: HashMap<ConnectionId, Contact>, // 完成握手且尚未退出的连接
+    leads: HashMap<(Swarm, SocketAddr), Lead>, // 已筛选且未撤回的地址
+}
+
+impl Book {
+    pub fn withdraw(&mut self, id: ConnectionId) {
+        self.leads.retain(|_, lead| {
+            lead.reporters.remove(&id);
+            if lead.reporters.is_empty() {
+                lead.grant.cancel();
+                return false;
+            }
+            true
+        });
+    }
+
+    pub fn apply(&mut self, id: ConnectionId, delta: Delta, limit: usize) {
+        let Some(sender) = self.live.get(&id).copied() else {
+            return;
+        };
+        let swarm = sender.swarm;
+        for addr in delta.dropped {
+            let key = (swarm, addr);
+            if let Some(lead) = self.leads.get_mut(&key) {
+                lead.reporters.remove(&id);
+                if lead.reporters.is_empty() {
+                    lead.grant.cancel();
+                    self.leads.remove(&key);
+                }
+            }
+        }
+        let mut used = self
+            .leads
+            .values()
+            .filter(|r| r.reporters.contains(&id))
+            .count();
+        // 为其他引荐方保留空间。同一公网 IP 的不同端口不重复占位。
+        for addr in delta.added {
+            if used >= limit.div_ceil(2).min(50) {
+                break;
+            }
+            if addr == sender.remote
+                || Some(addr) == sender.endpoint()
+                || self.live.values().any(|c| c.local == addr)
+            {
+                continue;
+            }
+            let key = (swarm, addr);
+            if !self.leads.contains_key(&key)
+                && (self.leads.len() >= limit
+                    || !addr.ip().is_loopback()
+                        && self
+                            .leads
+                            .keys()
+                            .any(|(s, a)| *s == swarm && a.ip() == addr.ip()))
+            {
+                continue;
+            }
+            let lead = self.leads.entry(key).or_insert_with(|| Lead {
+                reporters: HashSet::new(),
+                grant: CancellationToken::new(),
+            });
+            if lead.reporters.insert(id) {
+                used += 1;
+            }
+        }
+    }
+
+    pub fn candidates(&self) -> Vec<(Swarm, SocketAddr, CancellationToken)> {
+        let active: HashSet<_> = self
+            .live
+            .values()
+            .filter_map(|c| Some((c.swarm, c.endpoint()?)))
+            .collect();
+        let mut result: Vec<_> = self
+            .leads
+            .iter()
+            .filter(|(key, _)| !active.contains(key))
+            .map(|(&(swarm, address), lead)| (swarm, address, lead.grant.clone()))
+            .collect();
+        result.sort_unstable_by_key(|(swarm, address, _)| (*swarm == Swarm::V2, *address));
+        result
+    }
+
+    pub fn outbound(&self, id: ConnectionId) -> Option<Outbound> {
+        let to = self.live.get(&id)?;
+        let extension = to.extension?;
+        let mut list = Vec::new();
+        for peer in self.live.values() {
+            if peer.swarm != to.swarm || peer.identity == to.identity {
+                continue;
+            }
+            let Some(addr) = peer.endpoint() else {
+                continue;
+            };
+            if Some(addr) == to.endpoint()
+                || addr == to.remote
+                || addr == to.local
+                || addr == peer.local
+                || !reachable(to.remote, addr)
+            {
+                continue;
+            }
+            let flags = u8::from(peer.encrypted)
+                | (u8::from(peer.utp) << 2)
+                | if peer.incoming { 0 } else { 0x10 };
+            list.push((addr, flags));
+        }
+        Some(Outbound {
+            code: extension,
+            remote: to.remote,
+            items: list,
+        })
+    }
+}

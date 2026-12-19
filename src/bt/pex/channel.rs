@@ -1,0 +1,242 @@
+//! 每条连接独立维护扩展编号、接收限频和已发送快照。与正文收发共用写锁和控制预算。
+use super::{Core, Settings, book::Contact, reachable, wire};
+use crate::{
+    bt::{BtError, Config, Result, Task, extension::Extensions, mse::Negotiated},
+    network::{
+        ConnectionId,
+        direct::{Link, Writer},
+    },
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::time::{Instant, sleep_until};
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+pub(in crate::bt) struct Channel {
+    core: Arc<Core>,       // 保留注册表，关闭会话时由撤销信号终止交换
+    id: ConnectionId,      // 唯一的物理连接
+    last: Option<Instant>, // 接收窗口起点，重复握手不重置
+    strikes: u8,           // 短时间连续发送时拒绝该对端
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        let mut book = self.core.book.lock().unwrap();
+        book.live.remove(&self.id);
+        book.withdraw(self.id);
+        drop(book);
+        self.core.topology.send_replace(());
+        self.core.changed.send_replace(());
+    }
+}
+
+impl Channel {
+    pub(in crate::bt) fn attach(
+        task: &Task,
+        config: &Config,
+        link: &Link,
+        socket: &crate::network::direct::Stream,
+        info: &Negotiated,
+    ) -> Option<Self> {
+        if task.torrent().is_private() {
+            return None;
+        }
+        let core = task.pex().0.lock().unwrap().upgrade()?;
+        if config.peer_id != core.settings.peer_id || core.capacity().ok()? == 0 {
+            return None;
+        }
+        let id = link.main.connection()?;
+        let contact = Contact {
+            swarm: info.swarm,
+            remote: socket.peer_addr().ok()?,
+            local: socket.local_addr().ok()?,
+            identity: info.peer_id,
+            incoming: info.incoming,
+            port: None,
+            extension: None,
+            reset: false,
+            encrypted: false,
+            utp: socket.utp().is_some(),
+        };
+        core.book.lock().unwrap().live.insert(id, contact);
+        core.topology.send_replace(());
+        core.changed.send_replace(());
+        Some(Self {
+            core,
+            id,
+            last: None,
+            strikes: 0,
+        })
+    }
+    pub(in crate::bt) fn settings(&self) -> Option<&Settings> {
+        (!self.core.stop.is_cancelled()).then_some(&self.core.settings)
+    }
+    pub(in crate::bt) fn negotiate(&self, ext: &Extensions) {
+        if self.core.stop.is_cancelled() {
+            return;
+        }
+        let mut book = self.core.book.lock().unwrap();
+        let Some(contact) = book.live.get_mut(&self.id) else {
+            return;
+        };
+        let disabled = contact.extension.is_some() && ext.pex.is_none();
+        if (contact.extension, contact.port, contact.encrypted)
+            == (ext.pex, ext.port, ext.encrypted)
+        {
+            return;
+        }
+        contact.extension = ext.pex;
+        contact.port = ext.port;
+        contact.encrypted = ext.encrypted;
+        if disabled {
+            contact.reset = true;
+            book.withdraw(self.id);
+        }
+        drop(book);
+        self.core.topology.send_replace(());
+        self.core.changed.send_replace(());
+    }
+
+    pub(in crate::bt) fn receive(&mut self, body: &[u8]) -> Result<()> {
+        if self.core.stop.is_cancelled() {
+            return Ok(());
+        }
+        let sender = self.core.book.lock().unwrap().live[&self.id];
+        if sender.extension.is_none() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        // 容忍跨分钟的网络抖动。过早的批次不解析，连续洪泛则结束连接。
+        if self
+            .last
+            .is_some_and(|at| now - at < Duration::from_secs(55))
+        {
+            self.strikes += 1;
+            return if self.strikes >= 3 {
+                Err(BtError::Wire)
+            } else {
+                Ok(())
+            };
+        }
+        let mut delta = wire::parse(body, self.last.is_none())?;
+        self.last = Some(now);
+        self.strikes = 0;
+        let limit = self.core.capacity()?;
+        let settings = &self.core.settings;
+        delta.added.retain(|&addr| {
+            reachable(sender.remote, addr)
+                && !(sender.local.ip() == addr.ip()
+                    && settings.port.is_some_and(|p| p.get() == addr.port()))
+                && (settings.peer)(addr)
+        });
+        self.core.book.lock().unwrap().apply(self.id, delta, limit);
+        self.core.changed.send_replace(());
+        Ok(())
+    }
+
+    pub(in crate::bt) fn sender(&self) -> Sender {
+        Sender {
+            core: self.core.clone(),
+            id: self.id,
+        }
+    }
+}
+
+pub(in crate::bt) struct Sender {
+    core: Arc<Core>,  // 只读连接快照，不持有 TCP 会话
+    id: ConnectionId, // 当前接收者
+}
+
+impl Sender {
+    fn current(&self) -> Option<(u8, BTreeMap<SocketAddr, u8>)> {
+        if self.core.capacity().ok()? == 0 {
+            return None;
+        }
+        let snapshot = self.core.book.lock().unwrap().outbound(self.id)?;
+        let mut live = BTreeMap::new();
+        for (addr, flags) in snapshot.items {
+            if (self.core.settings.forward)(snapshot.remote, addr) {
+                live.entry(addr)
+                    .and_modify(|f| *f |= flags)
+                    .or_insert(flags);
+            }
+        }
+        Some((snapshot.code, live))
+    }
+
+    async fn run(&self, writer: &Writer) -> Result<()> {
+        let mut changes = self.core.topology.subscribe();
+        let mut sent = BTreeSet::new();
+        let mut due = Instant::now();
+        loop {
+            tokio::select! {
+                biased;
+                _=self.core.stop.cancelled()=>return Ok(()),
+                _=sleep_until(due)=>{}
+            }
+            changes.borrow_and_update();
+            // 对端关闭再开启时从空快照重新公告，仍然沿用上一条成功消息的限频时间。
+            if self
+                .core
+                .book
+                .lock()
+                .unwrap()
+                .live
+                .get_mut(&self.id)
+                .is_some_and(|c| std::mem::take(&mut c.reset))
+            {
+                sent.clear();
+            }
+            let batch = self
+                .current()
+                .and_then(|(code, live)| wire::diff(code, &sent, &live));
+            let Some(batch) = batch else {
+                // 即使拓扑没有变化也要定期复核用户策略，但不发送空帧。
+                tokio::select! {
+                    _=self.core.stop.cancelled()=>return Ok(()),
+                    _=changes.changed()=>{},
+                    _=tokio::time::sleep(MINUTE)=>{}
+                }
+                continue;
+            };
+            // 握手编号、邻居或策略可能在等待写锁期间改变。旧批次整体废弃，重新计算增量。
+            let result = writer
+                .optional_control(
+                    &batch.packet,
+                    &self.core.stop,
+                    async {
+                        let _ = changes.changed().await;
+                    },
+                    || {
+                        self.current()
+                            .and_then(|(id, live)| wire::diff(id, &sent, &live))
+                            .is_some_and(|new| new.packet == batch.packet)
+                    },
+                )
+                .await;
+            match result {
+                Ok(true) => sent = batch.next,
+                Ok(false) if self.core.stop.is_cancelled() => break,
+                Ok(false) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+            due = Instant::now() + MINUTE;
+        }
+        Ok(())
+    }
+}
+
+// 可选扩展停用只结束交换，不能抢先结束正文会话。
+pub(in crate::bt) async fn serve(sender: Option<Sender>, writer: Writer) -> Result<()> {
+    if let Some(sender) = sender {
+        sender.run(&writer).await?;
+    }
+    std::future::pending().await
+}

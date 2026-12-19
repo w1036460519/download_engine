@@ -1,0 +1,209 @@
+use super::*;
+use crate::runtime as app;
+use download_kernel::runtime::{Ed2kCallback, Ed2kConfig, Ed2kServer, Ed2kState};
+
+fn enabled(server: &TcpListener) -> Ed2kConfig {
+    Ed2kConfig {
+        server: Some(Arc::new(Ed2kServer {
+            settings: settings(server),
+            policy: Default::default(),
+        })),
+        ..app::settings()
+    }
+}
+
+async fn assign(s: &mut TcpStream) {
+    s.write_all(&packet(BASE, 0x40, &[127, 0, 0, 1]))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn runtime_shares_login_rejects_conflicting_service_and_reauthorizes_on_network_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = app::open(&dir).await;
+    let (server, peer) = (listen().await, listen().await);
+    let cfg = Arc::new(enabled(&server));
+    let data = b"from server";
+    let hash = digest(data);
+    let mut a = rt
+        .add_ed2k(app::link(data), dir.path().join("a"), cfg.clone(), false)
+        .await
+        .unwrap();
+    let mut s = login(&server).await;
+    assign(&mut s).await;
+    query(&mut s, hash, data.len() as u32).await;
+    let other = dir.path().join("b");
+    assert!(matches!(
+        rt.add_ed2k(
+            app::link(b"other"),
+            other.clone(),
+            Arc::new(enabled(&server)),
+            false
+        )
+        .await,
+        Err(Ed2kError::Kernel(Error::Conflict))
+    ));
+    assert!(!other.exists());
+    s.write_all(&found(hash, &[])).await.unwrap();
+    let mut b = rt
+        .add_ed2k(app::link(b"other"), other, cfg, false)
+        .await
+        .unwrap();
+    query(&mut s, digest(b"other"), 5).await;
+    assert!(
+        timeout(Duration::from_millis(60), server.accept())
+            .await
+            .is_err()
+    );
+    rt.set_online(false).await.unwrap();
+    app::wait(&mut a, Ed2kState::Offline).await;
+    app::wait(&mut b, Ed2kState::Offline).await;
+    eof(&mut s).await;
+    rt.management()
+        .submit(Command::Pause(Target::Task(b.id())))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    rt.set_online(true).await.unwrap();
+    let mut s = login(&server).await;
+    assign(&mut s).await;
+    query(&mut s, hash, data.len() as u32).await;
+    s.write_all(&found(hash, &[([127, 0, 0, 1], address(&peer).port())]))
+        .await
+        .unwrap();
+    app::serve(&peer, data).await;
+    app::wait(&mut a, Ed2kState::Sharing).await;
+    let (tag, op, bytes) = read(&mut s).await;
+    assert_eq!((tag, op), (BASE, 0x15));
+    assert_eq!(&bytes[4..20], &hash);
+    app::wait(&mut b, Ed2kState::Paused).await;
+    rt.shutdown().await.unwrap();
+    eof(&mut s).await;
+}
+
+#[tokio::test]
+async fn runtime_bad_low_id_callback_does_not_suppress_next_authorized_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = app::open(&dir).await;
+    let server = listen().await;
+    let listener = Arc::new(listen().await);
+    let mut cfg = enabled(&server);
+    cfg.connection.port = address(&listener).port().try_into().unwrap();
+    Arc::get_mut(cfg.server.as_mut().unwrap())
+        .unwrap()
+        .settings
+        .port = cfg.connection.port;
+    let incoming = listener.clone();
+    cfg.incoming = Some(Arc::new(move |target| {
+        assert!(matches!(target, Ed2kCallback::Server(_)));
+        let incoming = incoming.clone();
+        Box::pin(async move { incoming.accept().await.map(|(s, _)| s) })
+    }));
+    let data = b"callback";
+    let hash = digest(data);
+    let mut task = rt
+        .add_ed2k(
+            app::link(data),
+            dir.path().join("out"),
+            Arc::new(cfg),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut s = login_at(&server, address(&listener).port()).await;
+    assign(&mut s).await;
+    query(&mut s, hash, data.len() as u32).await;
+    let first = 0x00345678u32;
+    let second = first + 1;
+    s.write_all(&found(
+        hash,
+        &[(first.to_le_bytes(), 4662), (second.to_le_bytes(), 4662)],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        read(&mut s).await,
+        (BASE, 0x1c, first.to_le_bytes().to_vec())
+    );
+    let mut bad = TcpStream::connect(address(&listener)).await.unwrap();
+    bad.write_all(&callback::low_hello(&server, first + 2))
+        .await
+        .unwrap();
+    eof(&mut bad).await;
+    assert_eq!(
+        read(&mut s).await,
+        (BASE, 0x1c, second.to_le_bytes().to_vec())
+    );
+    let mut good = TcpStream::connect(address(&listener)).await.unwrap();
+    good.write_all(&callback::low_hello(&server, second))
+        .await
+        .unwrap();
+    assert_eq!(read(&mut good).await.1, 0x4c);
+    app::send(&mut good, data).await;
+    app::wait(&mut task, Ed2kState::Sharing).await;
+    assert_eq!(task.last_error(), Some(Ed2kError::Handshake));
+    rt.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn runtime_restarts_completed_file_and_only_responds_to_explicitly_awaited_upload() {
+    use download_kernel::network::Path;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = app::open(&dir).await;
+    let (server, peer) = (listen().await, listen().await);
+    let data = b"restored callback";
+    let out = dir.path().join("out");
+    let cfg = Ed2kConfig {
+        direct: vec![address(&peer)],
+        ..app::settings()
+    };
+    let mut task = rt
+        .add_ed2k(app::link(data), out.clone(), Arc::new(cfg), false)
+        .await
+        .unwrap();
+    app::serve(&peer, data).await;
+    app::wait(&mut task, Ed2kState::Sharing).await;
+    let id = task.id();
+    rt.shutdown().await.unwrap();
+
+    let rt = app::open(&dir).await;
+    let mut task = rt
+        .restore_ed2k(id, app::link(data), out, Arc::new(enabled(&server)))
+        .await
+        .unwrap();
+    let mut s = login(&server).await;
+    s.write_all(&packet(BASE, 0x40, &42u32.to_le_bytes()))
+        .await
+        .unwrap();
+    assert_eq!(read(&mut s).await.1, 0x15);
+    app::wait(&mut task, Ed2kState::Sharing).await;
+    assert!(matches!(task.server_state(),Some(State::Online(session)) if session.low_id()));
+    let invite = async {
+        s.write_all(&callback::invitation(&peer, Some([2; 16])))
+            .await
+            .unwrap();
+        let (mut conn, _) = timeout(common::TIME, peer.accept()).await.unwrap().unwrap();
+        assert_eq!(read(&mut conn).await.1, 1);
+        conn.write_all(&hello(true)).await.unwrap();
+        let hash = digest(data);
+        conn.write_all(&packet(BASE, 0x54, &hash)).await.unwrap();
+        assert_eq!(read(&mut conn).await.1, 0x60);
+        assert_eq!(read(&mut conn).await.1, 0x55);
+        conn.write_all(&packet(BASE, 0x47, &ranges(hash, 0, data.len() as u32)))
+            .await
+            .unwrap();
+        let (tag, op, body) = read(&mut conn).await;
+        assert_eq!(packet(tag, op, &body), response(hash, 0, data));
+        conn.write_all(&packet(BASE, 0x56, &[])).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(biased;task.serve_callback(Path::ServerCallback),invite);
+    result.unwrap();
+    assert_eq!(
+        rt.management().snapshot(id).await.unwrap().task.uploaded,
+        data.len() as u128
+    );
+    rt.shutdown().await.unwrap();
+}

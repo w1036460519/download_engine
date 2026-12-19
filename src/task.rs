@@ -1,419 +1,458 @@
-//! HTTP 和 BT 共用的任务模型。管理器维护运行状态，存储层按检查点保存进度，
-//! 对外查询时再由 transfer 模块生成列表摘要或详情。
-mod file;
-mod history;
-mod status;
-pub(crate) use file::{Segment, SegmentStatus, TaskExtents, TaskFile, cover};
-pub(crate) use status::Status;
-
-use crate::{config::Config, http::Checkpoint};
-use serde::{Deserialize, Serialize};
-use std::{
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+//! 单写者任务控制器。运行句柄代表工作仍未退出，取消后须释放所有副本。
+mod run;
+use crate::{
+    Bandwidth, Direction, Protocol,
+    model::{Download, Error, Share, SharePolicy, Snapshot, TaskId, TaskKey},
 };
+pub use run::Run;
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+};
+use tokio_util::sync::CancellationToken;
 
-/// 同步停止作业后要执行的操作。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StopAction {
-    Pause,
-    Delete,
+#[derive(Default)]
+struct Progress {
+    policy: SharePolicy,
+    uploaded: u128,
+    upload_dirty: bool,
+    reserved: u128,
+    completed_size: Option<u64>,
+    served: std::time::Duration,
+    since: Option<tokio::time::Instant>,
 }
 
-/// 列表只读取摘要，详情附带文件、区间和速率历史。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SnapshotKind {
-    List,
-    Detail,
-}
-
-/// SQLite 使用固定编号，HTTP 接口使用 `http` 和 `torrent` 字符串。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u8)]
-pub(crate) enum Protocol {
-    #[default]
-    Http = 0,
-    Torrent = 1,
-}
-
-/// 解析、添加和控制任务共用的请求参数，按具体操作校验必填字段。
-#[derive(Clone, Default, Deserialize)]
-pub(crate) struct TaskParams {
-    /// 对应配置中的 client_id。只有本机任务允许修改。
-    pub app_id: String,
-    /// 省略时，管理器根据种子路径、磁力链接或任务标识推断协议。
-    pub protocol: Option<Protocol>,
-    /// 控制任务时用列表返回的原始 ID。BT 预解析时可省略，由种子或磁力链接生成。
-    pub task_id: Option<String>,
-    /// 添加任务时由 App 指定的绝对保存目录，解析和控制操作无需提供。
-    pub save_path: Option<PathBuf>,
-    /// BT 原始文件索引。重新添加时 None 保留原选择，空集合表示全选。
-    pub file_selection: Option<Vec<u32>>,
-    /// 删除任务时是否一并清理下载文件，默认保留文件。
-    #[serde(default)]
-    pub delete_files: bool,
-    /// 解析或添加 BT 任务时，磁力链接与本地种子路径二选一。
-    pub magnet_url: Option<String>,
-    /// 导入种子的绝对路径。添加成功后由引擎维护归档副本。
-    pub torrent_path: Option<PathBuf>,
-}
-
-/// 数据库唯一键和事件队列的去重键。同一地址在不同客户端下是独立任务。
-/// 新任务使用规范化的 HTTP 原始 URL 或小写 BT info hash，重定向不会改变任务标识。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-pub(crate) struct TaskKey {
-    #[serde(rename = "app_id")]
-    pub client_id: String,
-    pub protocol: Protocol,
-    pub task_id: String,
-}
-
-impl TaskKey {
-    pub fn new(client_id: &str, protocol: Protocol, id: &str) -> Self {
-        let task_id = match protocol {
-            Protocol::Torrent => id.to_ascii_lowercase(),
-            Protocol::Http => reqwest::Url::parse(id)
-                .map(String::from)
-                .unwrap_or_else(|_| id.into()),
-        };
-        Self {
-            client_id: client_id.into(),
-            protocol,
-            task_id,
-        }
-    }
-}
-
-/// 已入库的任务保留原键，避免旧库中两个等价 URL 规范化后指向同一条记录。
-pub(crate) fn task_key(task: &Task) -> TaskKey {
-    TaskKey {
-        client_id: task.client_id.clone(),
-        protocol: task.protocol,
-        task_id: task.task_id.clone(),
-    }
-}
-/// BT v1 和 v2 的十六进制 info hash 分别为 40 和 64 个字符。
-pub(crate) fn is_infohash(id: &str) -> bool {
-    matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-/// 验证存储的子路径只含普通路径分量。
-pub(crate) fn valid_relative(path: &Path) -> bool {
-    !path.as_os_str().is_empty()
-        && path
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-}
-
-/// 返回当前 Unix 时间戳，单位为毫秒。
-pub(crate) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-/// SQLite 只保存种子归档的相对位置，沙盒目录变化后可用当前 Documents 重新定位。
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct TorrentLocation {
-    /// 已归档种子固定使用 document，沿用已有数据库格式。
-    sandbox_torrent_path: String,
-    /// 固定种子目录 torrent。
-    wrapper_path: String,
-    /// 归档的种子文件名，格式为 `<infohash>.torrent`。
-    file_path: String,
-}
-
-impl TorrentLocation {
-    pub(crate) fn new(infohash: &str) -> Self {
-        Self {
-            sandbox_torrent_path: "document".into(),
-            wrapper_path: "torrent".into(),
-            file_path: format!("{infohash}.torrent"),
+impl Progress {
+    fn remaining(&self) -> Option<u128> {
+        let size = self.completed_size?;
+        match self.policy {
+            SharePolicy::Seconds(seconds) => {
+                (self.elapsed() >= std::time::Duration::from_secs(seconds.get())).then_some(0)
+            }
+            SharePolicy::Unlimited => None,
+            SharePolicy::StopOnCompletion => Some(0),
+            SharePolicy::Ratio(ratio) if size != 0 => {
+                Some((u128::from(size) * u128::from(ratio.get())).saturating_sub(self.uploaded))
+            }
+            SharePolicy::Ratio(_) => None,
         }
     }
 
-    /// 把持久化路径定位到当前 Documents，拒绝不合法的组合。
-    pub(crate) fn resolve(&self, config: &Config) -> Option<PathBuf> {
-        self.resolve_in_documents(config.documents_dir()?)
+    fn reached(&self) -> bool {
+        self.remaining() == Some(0)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Ranges {
+    // 仅记录存储层确认的可分享完整单元。相邻和重复回执合并。
+    spans: BTreeMap<u64, u64>,
+    pub(crate) bytes: u64,
+}
+
+impl Ranges {
+    pub(crate) fn contains(&self, range: &Range<u64>) -> bool {
+        self.spans
+            .range(..=range.start)
+            .next_back()
+            .is_some_and(|(_, &end)| range.end <= end)
     }
 
-    pub(crate) fn resolve_in_documents(&self, documents: &std::path::Path) -> Option<PathBuf> {
-        if self.sandbox_torrent_path != "document"
-            || self.wrapper_path != "torrent"
-            || !self
-                .file_path
-                .strip_suffix(".torrent")
-                .is_some_and(is_infohash)
+    pub(crate) fn insert(&mut self, mut range: Range<u64>) {
+        if let Some((&start, &end)) = self.spans.range(..=range.start).next_back()
+            && end >= range.start
         {
-            return None;
+            range.start = start;
         }
-        Some(documents.join(&self.wrapper_path).join(&self.file_path))
+        while let Some((&start, &end)) = self.spans.range(range.start..=range.end).next() {
+            self.spans.remove(&start);
+            self.bytes -= end - start;
+            range.end = range.end.max(end);
+        }
+        self.bytes += range.end - range.start;
+        self.spans.insert(range.start, range.end);
     }
 }
 
-/// 取得 BT 元数据后检查目标路径冲突。再次调度时沿用数据库中的分配结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum WrapperPath {
-    /// 数据库为 NULL，尚未分配路径。
-    Pending,
-    /// 数据库为空串，可在保存目录下直接使用种子内的相对路径。
-    Original,
-    /// 目标重名时额外创建的子目录，数据库只存相对目录名。
-    Wrapped(PathBuf),
-}
+#[derive(Default)]
+struct Generation(Option<Arc<CancellationToken>>);
 
-impl WrapperPath {
-    pub fn from_db(path: Option<String>) -> Self {
-        match path {
-            None => Self::Pending,
-            Some(name) if name.is_empty() => Self::Original,
-            Some(name) => Self::Wrapped(name.into()),
+impl Generation {
+    fn stop(&self) {
+        if let Some(token) = &self.0 {
+            token.cancel();
         }
     }
-
-    pub fn as_db(&self) -> Option<&Path> {
-        match self {
-            Self::Pending => None,
-            Self::Original => Some(Path::new("")),
-            Self::Wrapped(path) => Some(path),
+    fn busy(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|token| Arc::strong_count(token) > 1)
+    }
+    fn draining(&self) -> bool {
+        self.busy() && self.0.as_ref().is_some_and(|token| token.is_cancelled())
+    }
+    fn open(&mut self) -> Result<Arc<CancellationToken>, Error> {
+        if self.draining() {
+            return Err(Error::Draining);
         }
-    }
-
-    pub fn pending(&self) -> bool {
-        matches!(self, Self::Pending)
-    }
-
-    pub fn wrapped(&self) -> bool {
-        matches!(self, Self::Wrapped(_))
+        if !self.busy() {
+            self.0 = Some(Arc::new(CancellationToken::new()));
+        }
+        Ok(self.0.as_ref().unwrap().clone())
     }
 }
 
-/// 内存任务。加载时将保存目录与可选的包装目录组合。
-#[derive(Clone)]
-pub(crate) struct Task {
-    /// 对外任务标识，HTTP 为解析后的 URL，BT 为 info hash。
-    pub(crate) task_id: String,
-    /// 下载协议。
-    pub(crate) protocol: Protocol,
-    /// BT 原始磁力链接。
-    pub(crate) magnet_url: Option<String>,
-    /// 种子副本的持久化位置。
-    pub(crate) torrent_path: Option<TorrentLocation>,
-    /// 添加任务时指定的绝对保存目录，不含 BT 包装目录。
-    pub(crate) save_path: PathBuf,
-    /// BT 目录分配结果。与 save_path 分开存储，以便恢复实际下载目录。
-    pub(crate) wrapper_path: WrapperPath,
-    /// 按原始文件索引保存的任务文件。
-    pub(crate) files: Vec<TaskFile>,
-    /// 协议专用恢复数据，与文件检查点同一事务保存。
-    pub(crate) extents: TaskExtents,
-    /// 下载和上传速率历史随任务保存，单位为字节每秒。采样布局见 sample_history。
-    pub(crate) download_rate_history: Vec<f64>,
-    pub(crate) upload_rate_history: Vec<f64>,
-    /// BT 上传峰值，单位为字节每秒。尚无样本时为 None。
-    pub(crate) max_upload_rate: Option<f64>,
-    /// 当前 BT 上传速率，单位为字节每秒。仅在内存中维护，None 表示无实时值。
-    pub(crate) upload_rate: Option<f64>,
-    /// HTTP 运行时展示数据，暂停和启动时从已同步的文件区间恢复。
-    pub(crate) http_parts: crate::http::parts::Parts,
-    /// 创建任务的客户端标识，用于隔离任务和调度。
-    pub(crate) client_id: String,
-    /// 解析后的任务目录，含重名包装目录。
-    pub(crate) directory: PathBuf,
-    /// 展示名称，目标路径确定后使用实际文件名。
-    pub(crate) name: String,
-    /// 当前任务状态，供调度和 App 展示。
-    pub(crate) status: Status,
-    /// 创建时间，Unix 毫秒时间戳，用于排队排序。
-    pub(crate) created_at: u64,
-    /// 最近一次对外更新时间，单位为 Unix 毫秒。
-    pub(crate) modified_at: u64,
-    /// 完成时间，单位为 Unix 毫秒，初始值为 0。
-    pub(crate) completed_at: u64,
-    /// HTTP 资源或 BT 已选文件的总字节数。None 表示未知，Some(0) 表示已知为空。
-    pub(crate) total_size: Option<u64>,
-    /// 列表展示的已下载字节数，可能领先于落库区间。HTTP 重启时按检查点恢复。
-    pub(crate) total_done: u64,
-    /// 上次采集文件区间时 libtorrent 报告的 piece 字节数。piece 可跨文件，
-    /// 因此这一采样基准可能大于已选文件的进度，重新选择文件后清空。
-    pub(super) bt_piece_bytes: Option<u64>,
-    /// 探测到的 HTTP Range 支持情况。
-    pub(crate) supports_range: bool,
-    /// 最近一次错误的提示文字。
-    pub(crate) message: String,
-    /// 供客户端选择本地化提示，避免解析可能包含敏感信息的诊断文本。
-    pub(crate) failure_kind: Option<String>,
-    /// 下载源返回的状态码，与本机控制接口的业务码无关。
-    pub(crate) http_status: Option<u16>,
-    /// 已采样到的最高下载速率，单位为字节每秒。
-    pub(crate) max_rate: f64,
-    /// 删除任务时是否同时删除目标文件。
-    pub(crate) delete_files: bool,
-    /// 内存中的实时下载速率，单位为字节每秒。-1 表示无实时值，0 表示尚未测得流量。
-    pub(crate) rate: f64,
+struct Task {
+    managed: Option<Arc<crate::storage::Managed>>,
+    stream_end: Option<crate::storage::StreamEnd>,
+    http_length: Option<u64>,
+    purging: bool,
+    key: TaskKey,
+    size: u64,
+    paused: bool,
+    deleting: bool,
+    manual_stop: bool,
+    progress: Arc<Mutex<Progress>>,
+    verified: Ranges,
+    authorized: Ranges,
+    offline: bool,
+    clock_blocked: bool, // 禁止上传期间不累计服务时长，不撤销仍有效的在途请求
+    durable: Ranges,
+    finalizing: bool,
+    down: Generation,
+    up: Generation,
 }
 
 impl Task {
-    /// 引擎返回尚未注册的任务。保存路径由管理器分配。
-    pub(crate) fn draft(params: &TaskParams, protocol: Protocol, id: String, name: String) -> Self {
-        let created_at = now();
-        Self {
-            task_id: id,
-            protocol,
-            magnet_url: params.magnet_url.clone(),
-            torrent_path: None,
-            save_path: PathBuf::new(),
-            wrapper_path: WrapperPath::Pending,
-            files: Vec::new(),
-
-            extents: TaskExtents::default(),
-            download_rate_history: Vec::new(),
-            upload_rate_history: Vec::new(),
-            max_upload_rate: None,
-            upload_rate: None,
-            http_parts: Default::default(),
-            client_id: params.app_id.clone(),
-            directory: PathBuf::new(),
-            name,
-            status: Status::Queued,
-            created_at,
-            modified_at: created_at,
-            completed_at: 0,
-            total_size: None,
-            total_done: 0,
-            bt_piece_bytes: None,
-            supports_range: false,
-            message: String::new(),
-            failure_kind: None,
-            http_status: None,
-            max_rate: 0.0,
-            rate: -1.0,
-            delete_files: false,
-        }
+    fn stop(&self) {
+        self.down.stop();
+        self.up.stop();
     }
 
-    /// 未迁移的目录标识或无效包装路径不得用于文件操作。
-    pub(crate) fn restore_directory(&mut self) {
-        if !self.save_path.is_absolute() {
-            return;
-        }
-        self.directory = match &self.wrapper_path {
-            WrapperPath::Wrapped(path) if !valid_relative(path) => PathBuf::new(),
-            WrapperPath::Wrapped(path) => self.save_path.join(path),
-            WrapperPath::Pending | WrapperPath::Original => self.save_path.clone(),
-        };
-    }
-
-    /// 续传要求已知资源大小、强 ETag 和已下载区间。引擎发起请求时还要复核资源与本地文件。
-    pub(crate) fn http_checkpoint(&self) -> Option<Checkpoint> {
-        if self.protocol != Protocol::Http {
-            return None;
-        }
-        let file = self.files.first()?;
-        let path = self.file_path(file)?;
-        let segments = file.segments.as_ref()?;
-        let size = self.extents.http_content_length?;
-        let etag = self.extents.http_etag.clone()?;
-        let ranges: Vec<_> = segments
-            .iter()
-            .filter(|s| s.status == SegmentStatus::Downloaded)
-            .map(|s| s.start..s.end)
-            .collect();
-        let url = reqwest::Url::parse(&self.task_id).ok()?.into();
-        (!ranges.is_empty()).then_some(Checkpoint {
-            path,
-            url,
-            size,
-            etag,
-            ranges,
-        })
-    }
-
-    /// 将已同步的 HTTP 检查点转成文件覆盖区间。没有检查点时清除旧校验信息，
-    /// 仅已完成任务可将整个文件标为已下载，其他任务从头开始。
-    pub(crate) fn update_http_segments(&mut self, checkpoint: Option<&Checkpoint>) {
-        if self.protocol != Protocol::Http {
-            return;
-        }
-        let Some(file) = self.files.iter_mut().find(|file| file.index == 0) else {
-            return;
-        };
-        if let Some(checkpoint) = checkpoint {
-            self.total_size = Some(checkpoint.size);
-            self.supports_range = true;
-        }
-        file.size = self.total_size;
-        if let Some(checkpoint) = checkpoint {
-            self.extents.http_etag = Some(checkpoint.etag.clone());
-            self.extents.http_content_length = Some(checkpoint.size);
-            file.segments = Some(cover(checkpoint.size, checkpoint.ranges.clone()));
+    fn snapshot(&self) -> Snapshot {
+        let p = self.progress.lock().unwrap();
+        let download = if p.completed_size.is_some() {
+            Download::Completed
+        } else if self.down.draining() {
+            Download::Stopping
+        } else if self.paused || self.deleting {
+            Download::Paused
+        } else if self.down.busy() {
+            Download::Active
         } else {
-            self.extents.http_etag = None;
-            self.extents.http_content_length = None;
-            file.segments = if self.status == Status::Completed {
-                self.total_size
-                    .map(|size| cover(size, std::iter::once(0..size).collect()))
-            } else {
-                self.total_size.map(|size| cover(size, Vec::new()))
-            };
+            Download::Queued
+        };
+        let share = if self.key.protocol == Protocol::Http {
+            Share::Unsupported
+        } else if self.up.draining() {
+            Share::Stopping
+        } else if self.deleting || self.manual_stop {
+            Share::Stopped
+        } else if p.reached() {
+            Share::TargetReached
+        } else if self.paused {
+            Share::Paused
+        } else if self.authorized.bytes == 0 || self.offline {
+            Share::Waiting
+        } else if self.up.busy() {
+            Share::Serving
+        } else {
+            Share::Available
+        };
+        Snapshot {
+            protocol: self.key.protocol,
+            download,
+            share,
+            policy: p.policy,
+            manual_stop: self.manual_stop,
+            paused: self.paused,
+            deleting: self.deleting,
+            size: self
+                .stream_end
+                .map_or(self.http_length.unwrap_or(self.size), |end| end.length),
+            selected_size: self.selected_size(),
+            written: self
+                .managed
+                .as_ref()
+                .map_or(self.verified.bytes, |disk| disk.written()),
+            verified: self.verified.bytes,
+            recoverable: self.durable.bytes,
+            uploaded: p.uploaded,
+            served: p.elapsed(),
+            shareable: self.authorized.bytes,
         }
-    }
-
-    /// 从文件区间重建进度条的逻辑分片，实际续传请求可使用不同的分片边界。
-    pub(crate) fn restore_parts(&self) {
-        if self.protocol != Protocol::Http || !self.supports_range {
-            return;
-        }
-        let ranges = self
-            .files
-            .first()
-            .and_then(|f| f.segments.as_ref())
-            .into_iter()
-            .flatten()
-            .filter(|s| s.status == SegmentStatus::Downloaded)
-            .map(|s| s.start..s.end);
-        self.http_parts
-            .reset(self.total_size.unwrap_or_default(), ranges);
-    }
-
-    /// 汇总已持久化的文件覆盖区间。临时写入量不计入重启后的进度。
-    pub(crate) fn http_total_done(&self) -> u64 {
-        self.files
-            .first()
-            .and_then(TaskFile::downloaded_bytes)
-            .unwrap_or_default()
-    }
-
-    /// 重加保留历史速度和峰值。文件区间按阈值采集，旧区间需要随本轮进度一起重置。
-    pub(crate) fn reset_torrent_progress(&mut self) {
-        self.transition(Status::Queued);
-        self.touch();
-        self.total_done = 0;
-        self.bt_piece_bytes = None;
-
-        for file in &mut self.files {
-            file.segments = None;
-        }
-    }
-
-    /// 只汇总当前选中文件的已校验字节，已完成文件可从持久化区间恢复。
-    pub(crate) fn refresh_selected_progress(&mut self) {
-        self.total_done = self.selected_bytes();
-    }
-
-    pub(crate) fn selected_bytes(&self) -> u64 {
-        self.files
-            .iter()
-            .filter(|file| file.selected)
-            .filter_map(TaskFile::downloaded_bytes)
-            .sum()
-    }
-
-    /// 根据任务目录和已登记的相对文件路径构造实际路径。
-    pub(crate) fn file_path(&self, file: &TaskFile) -> Option<PathBuf> {
-        (!self.directory.as_os_str().is_empty() && valid_relative(&file.relative_path))
-            .then(|| self.directory.join(&file.relative_path))
     }
 }
+
+pub struct Engine {
+    tasks: HashMap<TaskId, Task>,
+    keys: HashMap<TaskKey, TaskId>,
+    bandwidth: Bandwidth,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self {
+            tasks: HashMap::new(),
+            keys: HashMap::new(),
+            bandwidth: Bandwidth::new(),
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for task in self.tasks.values() {
+            task.stop();
+        }
+    }
+}
+
+impl Engine {
+    pub fn bandwidth(&self) -> Bandwidth {
+        self.bandwidth.clone()
+    }
+
+    /// 接收已解析的对象。重复添加不改变原任务的暂停和分享意图。
+    pub fn add(&mut self, key: TaskKey, size: u64, paused: bool) -> Result<TaskId, Error> {
+        self.add_with_id(key, size, paused, None)
+    }
+
+    pub(crate) fn add_with_id(
+        &mut self,
+        key: TaskKey,
+        size: u64,
+        paused: bool,
+        assigned: Option<TaskId>,
+    ) -> Result<TaskId, Error> {
+        if key.fingerprint.is_empty() || key.destination.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        if let Some(&id) = self.keys.get(&key) {
+            let task = self.task_mut(id)?;
+            return if task.size == size {
+                Ok(id)
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        static NEXT: AtomicI64 = AtomicI64::new(1);
+        let id = if let Some(id) = assigned {
+            if self.tasks.contains_key(&id) {
+                return Err(Error::Conflict);
+            }
+            id
+        } else {
+            TaskId(
+                0,
+                NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .map_err(|_| Error::IdExhausted)?,
+            )
+        };
+        self.keys.insert(key.clone(), id);
+        self.tasks.insert(
+            id,
+            Task {
+                managed: None,
+                stream_end: None,
+                http_length: None,
+                purging: false,
+                key,
+                size,
+                paused,
+                deleting: false,
+                manual_stop: false,
+                progress: Arc::default(),
+                verified: Ranges::default(),
+                authorized: Ranges::default(),
+                offline: false,
+                clock_blocked: false,
+                durable: Ranges::default(),
+                finalizing: false,
+                down: Generation::default(),
+                up: Generation::default(),
+            },
+        );
+        Ok(id)
+    }
+
+    fn task_mut(&mut self, id: TaskId) -> Result<&mut Task, Error> {
+        let task = self.tasks.get_mut(&id).ok_or(Error::Missing)?;
+        if task.deleting {
+            return Err(Error::Deleting);
+        }
+        Ok(task)
+    }
+
+    pub fn snapshot(&self, id: TaskId) -> Result<Snapshot, Error> {
+        Ok(self.tasks.get(&id).ok_or(Error::Missing)?.snapshot())
+    }
+
+    /// 策略暂停只取消现有工作，保留用户对单个任务的意图。
+    pub(crate) fn interrupt(&self, protocol: Option<Protocol>) {
+        for task in self.tasks.values() {
+            if protocol.is_none_or(|p| task.key.protocol == p) {
+                task.stop();
+            }
+        }
+    }
+
+    /// 入队前以及获得名额时都要检查，排队期间策略和校验范围可能改变。
+    pub(crate) fn check_work(&self, id: TaskId, upload: Option<&Range<u64>>) -> Result<(), Error> {
+        let task = self.tasks.get(&id).ok_or(Error::Missing)?;
+        if task.deleting {
+            return Err(Error::Deleting);
+        }
+        if task.finalizing {
+            return Err(Error::Draining);
+        }
+        if task.managed.as_ref().is_some_and(|disk| disk.revoked()) {
+            return Err(Error::FileChanged);
+        }
+        if task.paused {
+            return Err(Error::Paused);
+        }
+        if let Some(range) = upload {
+            if task.key.protocol == Protocol::Http {
+                return Err(Error::Unsupported);
+            }
+            if task.manual_stop || task.offline || task.progress.lock().unwrap().reached() {
+                return Err(Error::SharingStopped);
+            }
+            if range.is_empty()
+                || !task.authorized.contains(range)
+                || !task.verified.contains(range)
+            {
+                return Err(Error::NotVerified);
+            }
+        } else if task.progress.lock().unwrap().completed_size.is_some() {
+            return Err(Error::Completed);
+        }
+        Ok(())
+    }
+
+    pub fn pause(&mut self, id: TaskId) -> Result<(), Error> {
+        let task = self.task_mut(id)?;
+        task.paused = true;
+        task.update_service(false);
+        task.stop();
+        Ok(())
+    }
+
+    pub fn resume(&mut self, id: TaskId) -> Result<(), Error> {
+        let task = self.task_mut(id)?;
+        if task.paused && (task.up.draining() || task.down.draining()) {
+            return Err(Error::Draining);
+        }
+        task.paused = false;
+        task.update_service(true);
+        Ok(())
+    }
+
+    pub(crate) fn begin_remove(&mut self, id: TaskId) -> Result<(), Error> {
+        let task = self.tasks.get_mut(&id).ok_or(Error::Missing)?;
+        task.deleting = true;
+        task.stop();
+        Ok(())
+    }
+
+    /// 仅移除内存记录。正在执行的作业释放所有句柄后再次调用即可完成。
+    pub fn remove(&mut self, id: TaskId) -> Result<(), Error> {
+        self.begin_remove(id)?;
+        let task = self.tasks.get(&id).ok_or(Error::Missing)?;
+        if task.down.busy() || task.up.busy() {
+            return Err(Error::Draining);
+        }
+        self.keys.remove(&task.key);
+        self.tasks.remove(&id);
+        self.bandwidth.forget(id);
+        Ok(())
+    }
+
+    pub fn set_sharing(&mut self, id: TaskId, enabled: bool) -> Result<(), Error> {
+        let task = self.task_mut(id)?;
+        if task.key.protocol == Protocol::Http {
+            return Err(Error::Unsupported);
+        }
+        task.manual_stop = !enabled;
+        task.update_service(true);
+        if !enabled {
+            task.up.stop();
+        }
+        self.bandwidth.sharing_changed();
+        Ok(())
+    }
+
+    pub fn set_policy(&mut self, id: TaskId, policy: SharePolicy) -> Result<(), Error> {
+        let task = self.task_mut(id)?;
+        if task.key.protocol == Protocol::Http {
+            return Err(Error::Unsupported);
+        }
+        let reached = {
+            let mut p = task.progress.lock().unwrap();
+            p.service(false);
+            p.policy = policy;
+            p.reached()
+        };
+        task.update_service(true);
+        if reached {
+            task.up.stop();
+        }
+        self.bandwidth.sharing_changed();
+        Ok(())
+    }
+
+    pub fn download(&mut self, id: TaskId) -> Result<Run, Error> {
+        self.open(id, None)
+    }
+
+    pub fn upload(&mut self, id: TaskId, range: Range<u64>) -> Result<Run, Error> {
+        self.open(id, Some(range))
+    }
+
+    /// 由受信任的校验层提交已验证且已授权的范围。网络收包本身不得调用。
+    pub fn verified(&mut self, run: &Run, range: Range<u64>) -> Result<(), Error> {
+        let t = self.current_download(run)?;
+        if t.managed.is_some() {
+            return Err(Error::Unsupported);
+        }
+        if range.is_empty() || range.end > t.size {
+            return Err(Error::InvalidInput);
+        }
+        if t.key.protocol != Protocol::Http {
+            t.authorized.insert(range.clone());
+        }
+        t.verified.insert(range);
+        Ok(())
+    }
+
+    pub fn complete(&mut self, run: &Run) -> Result<(), Error> {
+        let t = self.current_download(run)?;
+        if Some(t.verified.bytes) != t.selected_size() {
+            return Err(Error::NotVerified);
+        }
+        Self::mark_complete(t);
+        Ok(())
+    }
+
+    fn mark_complete(t: &Task) {
+        t.down.stop();
+        let reached = {
+            let mut p = t.progress.lock().unwrap();
+            p.completed_size = t.selected_size();
+            p.reached()
+        };
+        t.update_service(true);
+        if reached {
+            t.up.stop();
+        }
+    }
+}
+
+mod content;
+mod recovery;
+mod service;

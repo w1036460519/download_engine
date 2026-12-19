@@ -1,311 +1,196 @@
-use std::{
-    fs,
-    io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Duration,
+//! 在本机回环地址运行真实 HTTP/1.1 和 HTTP/2 服务，每项测试独占任务库和输出目录。
+#[path = "http/framing.rs"]
+mod framing;
+#[path = "http/multiplex.rs"]
+mod multiplex;
+#[path = "http/names.rs"]
+mod names;
+#[path = "http/ranges.rs"]
+mod ranges;
+#[path = "http/resume.rs"]
+mod resume;
+#[path = "http/runtime.rs"]
+mod runtime;
+#[path = "http/wire.rs"]
+mod wire;
+
+mod common;
+#[path = "common/http.rs"]
+mod peer;
+use common::{TIME, limits};
+use download_kernel::{
+    Direction::{Download as Down, Upload},
+    Download, EngineHandle, Error, Scope, Share, TaskId,
+    controller::{Command, Target},
+    http::{Client, Config as HttpConfig, HttpError},
+    network::Policy,
+    transfer::{DiskId, WindowConfig},
 };
+use peer::*;
+use std::{fs, sync::Arc, time::Duration};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    task::JoinHandle,
+    time::{Instant, timeout},
+};
+#[path = "common/tls.rs"]
+mod tls;
+use tls::{CERT, tls_server};
+use tokio_rustls::TlsAcceptor;
 
-use download_engine::http::{CancellationToken, Download, HttpEngine, Outcome};
+const DISK: DiskId = DiskId(1);
 
-fn respond(mut socket: TcpStream, data: &[u8], ranges: &Mutex<Vec<u64>>) -> std::io::Result<()> {
-    let mut reader = BufReader::new(socket.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let use_ranges = line.starts_with("GET /range ");
-    let mut range = None;
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" {
-            break;
-        }
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-            let (start, end) = value.trim().split_once('-').unwrap();
-            range = Some((
-                start.parse::<usize>().unwrap(),
-                end.parse::<usize>().unwrap(),
-            ));
-        }
+struct Fixture {
+    dir: TempDir,
+    h: EngineHandle,
+    w: JoinHandle<()>,
+}
+impl Fixture {
+    async fn new() -> Self {
+        Self::open(tempfile::tempdir().unwrap()).await
     }
-    if let Some((start, end)) = range.filter(|_| use_ranges) {
-        ranges.lock().unwrap().push(start as u64);
-        write!(
-            socket,
-            "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nETag: \"fixture\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n\r\n",
-            data.len(),
-            end - start + 1
-        )?;
-        socket.write_all(&data[start..=end])?;
-    } else {
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-            data.len()
-        )?;
-        socket.write_all(data)?;
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn sequential_and_ranged_pause_resume() {
-    let bytes: Arc<Vec<u8>> = Arc::new(
-        (0usize..9 * 1024 * 1024)
-            .map(|i| ((i ^ (i >> 12)) % 251) as u8)
-            .collect(),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let ranges = Arc::new(Mutex::new(Vec::new()));
-    let served = bytes.clone();
-    let observed = ranges.clone();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let stop = shutdown.clone();
-    let server = thread::spawn(move || {
-        let mut workers = Vec::new();
-        for socket in listener.incoming().map_while(Result::ok) {
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            let data = served.clone();
-            let ranges = observed.clone();
-            workers.push(thread::spawn(move || {
-                let _ = respond(socket, &data, &ranges);
-            }));
-        }
-        for worker in workers {
-            worker.join().unwrap();
-        }
-    });
-
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path();
-    let sequential = path.join("sequential");
-    let ranged = path.join("ranged");
-    let engine = HttpEngine::new(4).unwrap();
-    let plain = format!("http://{address}/plain").parse().unwrap();
-    assert!(matches!(
-        engine
-            .download(
-                Download {
-                    url: plain,
-                    path: sequential.clone(),
-                    checkpoint: None
-                },
-                CancellationToken::new()
-            )
-            .await
-            .unwrap(),
-        Outcome::Completed { .. }
-    ));
-    assert_eq!(fs::read(sequential).unwrap(), *bytes);
-
-    let url: reqwest::Url = format!("http://{address}/range").parse().unwrap();
-    let token = CancellationToken::new();
-    engine.set_rate(256 * 1024);
-    let running = tokio::spawn({
-        let (engine, url, path, token) =
-            (engine.clone(), url.clone(), ranged.clone(), token.clone());
-        async move {
-            engine
-                .download(
-                    Download {
-                        url,
-                        path,
-                        checkpoint: None,
-                    },
-                    token,
-                )
-                .await
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if fs::metadata(&ranged).is_ok_and(|f| f.len() > 0) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    token.cancel();
-    let Outcome::Paused {
-        checkpoint: Some(checkpoint),
-    } = running.await.unwrap().unwrap()
-    else {
-        panic!("缺少续传点");
-    };
-    let prior = ranges.lock().unwrap().len();
-    engine.set_rate(0);
-    assert!(matches!(
-        engine
-            .download(
-                Download {
-                    url,
-                    path: ranged.clone(),
-                    checkpoint: Some(checkpoint)
-                },
-                CancellationToken::new()
-            )
-            .await
-            .unwrap(),
-        Outcome::Completed { .. }
-    ));
-    assert_eq!(fs::read(ranged).unwrap(), *bytes);
-    assert!(
-        ranges.lock().unwrap()[prior..]
-            .iter()
-            .any(|offset| offset % (4 * 1024 * 1024) != 0)
-    );
-    // 唤醒阻塞在 accept 的测试服务，回收所有本地连接线程。
-    shutdown.store(true, Ordering::Release);
-    TcpStream::connect(address).unwrap();
-    server.join().unwrap();
-}
-
-/// 在 RustRover 中单独运行这个测试。更换链接时只需修改下面的 url。
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "手动测试，需要连接外部下载服务器"]
-async fn download_from_url() {
-    let url = "https://plugins.jetbrains.com/plugin/download?rel=true&updateId=1232230";
-    let dir = std::path::Path::new("/Users/wanglianjiang/Downloads/download");
-    let engine = HttpEngine::new(10).expect("初始化 HTTP 引擎");
-    let url = url.parse::<reqwest::Url>().expect("下载地址格式错误");
-    let cancel = CancellationToken::new();
-    let metadata = engine.probe(url.clone(), &cancel).await.expect("探测失败");
-    fs::create_dir_all(dir).expect("创建测试下载目录");
-    let path = dir.join(metadata.file_name);
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .expect("创建目标文件失败，检查同名文件是否已存在");
-    let job = Download {
-        url,
-        path: path.clone(),
-        checkpoint: None,
-    };
-
-    let result = engine.download(job, cancel).await.expect("下载失败");
-    let Outcome::Completed { bytes } = result else {
-        panic!("下载未完成: {result:?}");
-    };
-    assert!(bytes > 0, "文件内容为空");
-    assert_eq!(fs::metadata(&path).expect("读取下载文件大小").len(), bytes);
-    println!("下载完成 {}（{bytes} 字节）", path.display());
-}
-
-/// 服务端探测支持 Range，实际分片请求却返回 200。回退时暂停不能复用旧区间。
-#[tokio::test]
-async fn pause_during_fallback_discards_old_ranges() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("fallback");
-    fs::write(&path, b"a").unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url: reqwest::Url = format!("http://{}/range", listener.local_addr().unwrap())
-        .parse()
-        .unwrap();
-    let checkpoint = serde_json::from_value(serde_json::json!({
-        "path": path, "url": url.as_str(), "etag": b"\"fixture\"",
-        "size": 3, "ranges": [{"start": 0, "end": 1}]
-    }))
-    .unwrap();
-    let cancel = CancellationToken::new();
-    let stop = cancel.clone();
-    let server = thread::spawn(move || {
-        let (probe, _) = listener.accept().unwrap();
-        respond(probe, b"abc", &Mutex::default()).unwrap();
-        for expected in [Some("range: bytes=1-2"), None] {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let headers: Vec<_> = BufReader::new(&socket)
-                .lines()
-                .map_while(Result::ok)
-                .take_while(|line| !line.is_empty())
-                .map(|line| line.to_lowercase())
-                .collect();
-            assert_eq!(
-                headers
-                    .iter()
-                    .find(|line| line.starts_with("range:"))
-                    .map(String::as_str),
-                expected
-            );
-            if expected.is_some() {
-                socket
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
-                    )
-                    .unwrap();
-            } else {
-                stop.cancel();
-            }
-        }
-    });
-    let engine = HttpEngine::new(1).unwrap();
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        engine.download(
-            Download {
-                url,
-                path,
-                checkpoint: Some(checkpoint),
+    async fn open(dir: TempDir) -> Self {
+        let (h, w) = common::open(
+            &dir,
+            limits(),
+            WindowConfig {
+                requests: 8,
+                task_requests: 4,
+                bytes: 128,
+                disk_jobs: 4,
+                disk_high: 64,
+                disk_low: 32,
             },
-            cancel,
-        ),
+        )
+        .await;
+        Self { dir, h, w }
+    }
+    async fn add(&self, c: &Client, url: &str) -> TaskId {
+        c.add(&self.h, url, self.dir.path().join("output"), false)
+            .await
+            .unwrap()
+    }
+    fn bytes(&self) -> Vec<u8> {
+        fs::read(self.dir.path().join("output")).unwrap()
+    }
+    async fn close(self) -> TempDir {
+        assert_eq!(self.h.window_usage().bytes, 0);
+        assert_eq!(self.h.active().await.unwrap().downloads, 0);
+        let net = self.h.network().usage();
+        assert_eq!((net.connected, net.streams, net.dialing), (0, 0, 0));
+        self.h.shutdown().await.unwrap();
+        self.w.await.unwrap();
+        self.dir
+    }
+}
+fn client() -> Client {
+    Client::new(config()).unwrap()
+}
+
+fn run_job(f: &Fixture, c: &Client, id: TaskId, url: &str) -> JoinHandle<Result<(), HttpError>> {
+    let h = f.h.clone();
+    let c = c.clone();
+    let url = url.to_owned();
+    tokio::spawn(async move { c.run(&h, id, &url, DISK, Instant::now() + TIME).await })
+}
+
+async fn server(replies: Vec<&'static str>) -> (String, JoinHandle<Vec<String>>) {
+    let (listener, addr) = listen().await;
+    let job = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for reply in replies {
+            let (socket, _) = timeout(TIME, listener.accept()).await.unwrap().unwrap();
+            requests.push(exchange(socket, reply).await);
+        }
+        requests
+    });
+    (
+        format!("http://{addr}/path/data?token=local-secret#fragment"),
+        job,
     )
-    .await
-    .unwrap()
-    .unwrap();
-    server.join().unwrap();
-    assert!(matches!(result, Outcome::Paused { checkpoint: None }));
 }
 
 #[tokio::test]
-async fn pause_after_last_write_keeps_completed_file() {
-    for route in ["plain", "range"] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(route);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/{route}", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let server = thread::spawn(move || {
-            for _ in 0..if route == "range" { 2 } else { 1 } {
-                let (socket, _) = listener.accept().unwrap();
-                respond(socket, b"abc", &Mutex::default()).unwrap();
-            }
-        });
-        let engine = HttpEngine::new(1).unwrap();
-        engine.set_rate(1);
-        let cancel = CancellationToken::new();
-        let stop = cancel.clone();
-        let job = Download {
-            url,
-            path: path.clone(),
-            checkpoint: None,
-        };
-        let result = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(engine.download(job, cancel), async {
-                while !fs::metadata(&path).is_ok_and(|file| file.len() == 3) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                stop.cancel();
-            })
-            .0
-        })
+async fn single_get_counts_payload_and_keeps_url_out_of_storage() {
+    let f = Fixture::new().await;
+    let (url, job) = server(vec![
+        "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nETag: \"test\"\r\n\r\nhello world",
+    ])
+    .await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    c.run(&f.h, id, &url, DISK, Instant::now() + TIME)
         .await
-        .unwrap()
         .unwrap();
-        server.join().unwrap();
-        assert!(matches!(result, Outcome::Completed { bytes: 3 }));
-        assert_eq!(fs::read(path).unwrap(), b"abc");
-    }
+    let req = &job.await.unwrap()[0];
+    assert!(req.starts_with("GET /path/data?token=local-secret HTTP/1.1\r\nHost: 127.0.0.1:"));
+    assert!(!req.contains("#fragment"));
+    assert_eq!(f.bytes(), b"hello world");
+    let t = f.h.snapshot(id).await.unwrap().task;
+    assert_eq!(
+        (
+            t.selected_size,
+            t.written,
+            t.recoverable,
+            t.download,
+            t.share
+        ),
+        (Some(11), 11, 11, Download::Completed, Share::Unsupported)
+    );
+    let bw = f.h.bandwidth();
+    assert_eq!(bw.usage(Scope::Direction(Down)).transferred, 11);
+    assert_eq!(bw.usage(Scope::Direction(Upload)).transferred, 0);
+    assert_eq!(bw.control_usage(Upload).messages.transferred, 1);
+    let dir = f.close().await;
+    let db = fs::read(dir.path().join("kernel.db")).unwrap();
+    assert!(!String::from_utf8_lossy(&db).contains("local-secret"));
+    let f = Fixture::open(dir).await;
+    assert_eq!(
+        f.h.snapshot(id).await.unwrap().task.download,
+        Download::Completed
+    );
+    f.close().await;
+}
+
+fn acceptor() -> TlsAcceptor {
+    tls_server(Vec::new())
+}
+
+#[tokio::test]
+async fn https_requires_valid_chain_then_transfers_through_tls() {
+    let f = Fixture::new().await;
+    let (listener, addr) = listen().await;
+    let url = format!("https://{addr}/file");
+    let tls = acceptor();
+    let job = tokio::spawn(async move {
+        assert!(
+            tls.accept(listener.accept().await.unwrap().0)
+                .await
+                .is_err()
+        );
+        let stream = tls
+            .accept(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        exchange(stream, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure").await
+    });
+    let c = client();
+    let id = f.add(&c, &url).await;
+    assert_eq!(
+        c.run(&f.h, id, &url, DISK, Instant::now() + TIME).await,
+        Err(HttpError::Network(
+            download_kernel::network::NetworkError::Failed(
+                download_kernel::network::Failure::Credentials
+            )
+        ))
+    );
+    assert!(f.bytes().is_empty());
+    let c = Client::with_trusted_roots(config(), vec![CERT.to_vec()]).unwrap();
+    c.run(&f.h, id, &url, DISK, Instant::now() + TIME)
+        .await
+        .unwrap();
+    assert!(job.await.unwrap().starts_with("GET /file HTTP/1.1"));
+    assert_eq!(f.bytes(), b"secure");
+    f.close().await;
 }

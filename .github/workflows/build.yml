@@ -1,0 +1,128 @@
+name: Build Download Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      all:
+        description: 全部平台（单独勾选），或在下方选择一个或多个平台
+        type: boolean
+        default: false
+      macos-universal:
+        description: macOS · ARM64 + x64
+        type: boolean
+        default: false
+      ios-arm64:
+        description: iOS · ARM64 真机
+        type: boolean
+        default: false
+      ios-simulator-universal:
+        description: iOS 模拟器 · ARM64 + x64
+        type: boolean
+        default: false
+      android-arm64:
+        description: Android · ARM64
+        type: boolean
+        default: false
+      android-x64:
+        description: Android · x64
+        type: boolean
+        default: false
+      linux-x64:
+        description: Linux · x64
+        type: boolean
+        default: false
+      linux-arm64:
+        description: Linux · ARM64
+        type: boolean
+        default: false
+      windows-x64:
+        description: Windows · x64
+        type: boolean
+        default: false
+      windows-arm64:
+        description: Windows · ARM64
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# 排队整个构建，避免先触发的慢任务在后一次发布后覆盖文件。
+concurrency:
+  group: download-kernel-release
+  queue: max
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          SELECTION: ${{ toJSON(inputs) }}
+        run: python3 -B scripts/platforms.py
+
+  build:
+    needs: select
+    name: Build / ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: ${{ matrix.msvc }}
+      - name: Prepare Rust targets
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          for target in $TARGETS; do
+            rustup target add "$target"
+          done
+      - name: Compile and package native library
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.name }}
+        run: python -B scripts/build_native.py "$PLATFORM"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kernel-${{ matrix.name }}
+          path: target/package/${{ matrix.library }}.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: [select, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: kernel-*
+          path: artifacts
+      - name: Publish selected platforms
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELECTION: ${{ toJSON(inputs) }}
+          RELEASE_TAG: ${{ needs.select.outputs.tag }}
+        run: python3 -B scripts/publish.py

@@ -1,0 +1,13 @@
+[package]
+name = "download-loopback"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+httparse = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros"] }
