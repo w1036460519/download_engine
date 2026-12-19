@@ -9,13 +9,14 @@ pub(crate) async fn trial_database(root: PathBuf) -> Result<PathBuf, Error> {
     tokio::task::spawn_blocking(move || {
         let root = root.canonicalize().map_err(|_| Error::Storage)?;
         let dir = root.join("kernel-trial");
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let created = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&dir) {
+            fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&dir);
+        match created {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err(Error::Storage),

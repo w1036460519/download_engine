@@ -4,7 +4,6 @@
 
 ## Actions
 
-- **Check Download Kernel** 在每次推送到分支时检查该次推送的最新提交，也支持 PR 和手动运行。不会发布。一次推送包含多个提交时只检查分支的新端点。
 - **Build Download Kernel** 只手动触发。勾选“全部平台”或任选一个至九个目标，两种选择互斥。空选直接报错。Linux、Windows、Android 各分 ARM64 和 x64。macOS 与 iOS 模拟器分别为双架构通用库，iOS 真机为 ARM64。
 - 版本只改 [Cargo.toml](../Cargo.toml) 的 `workspace.package.version`，同时用 Cargo 更新并提交 `Cargo.lock`。工作流从这里生成 `kernel-v0.1.0` 一类标签。压缩包示例为 `kernel-v0.1.0-macos-universal.tar.gz`，里面只有 `download-kernel-macos-universal.dylib`。九个平台都使用 `download-kernel-` 前缀，避免解压时覆盖旧库。
 - 同版本再次构建时沿用该 Release。先确认所选目标全部完成并检查包内容，临时上传并比对 SHA-256，再切换对应文件名。替换过程中遇到可处理的错误会尝试恢复旧文件。GitHub 多文件操作没有原子事务，强制中断或网络中断可能留下带运行编号的临时文件。未选平台保持原样，标签保留首次发布时指向的提交。新版本只包含已构建的平台，不复制旧包。

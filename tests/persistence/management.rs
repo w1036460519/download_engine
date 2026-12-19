@@ -32,6 +32,12 @@ async fn trial_never_imports_legacy_preferences_or_reuses_legacy_database() {
     fs::write(&prefs, old_settings).unwrap();
     fs::write(&old_db, b"legacy").unwrap();
     let (h, worker) = EngineHandle::open_trial(config(), root).await.unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = fs::metadata(root.join("kernel-trial")).unwrap().mode();
+        assert_eq!(mode & 0o077, 0);
+    }
     assert!(matches!(
         EngineHandle::open_trial(config(), root).await,
         Err(Error::Busy)

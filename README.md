@@ -17,7 +17,7 @@ cargo test --locked
 | `download-kernel-native` | [native/](native/src/lib.rs) | `engine_start`、`engine_stop` 和 `/v1` 管理接口 |
 | `download-loopback` | [loopback/](loopback/src/lib.rs) | 回环 HTTP 传输、认证与连接生命周期 |
 
-[Flutter 接入说明](native/README.md)包含启动参数、命令回执和本地打包方法。[自动检查](.github/workflows/check.yml)在推送和 PR 时运行。[手动构建](.github/workflows/build.yml)可选择全部或指定平台，同版本只替换所选平台的 `kernel-v*` 产物。
+[Flutter 接入说明](native/README.md)包含启动参数、命令回执和本地打包方法。GitHub Actions 仅保留[手动构建并发布到 Release](.github/workflows/build.yml)。可选择全部或指定平台，同版本只替换所选平台的 `kernel-v*` 产物。
 
 ## 已确认的产品行为
 
@@ -709,9 +709,7 @@ settings.user_hash = user;
 
 K8 的管理与持久化回归已通过。M1、H2、B2–B5、E2.1–E2.8、A1.1 和 A1.2 的本机验收已完成。下一步由 A1.3 接入 Flutter 独立试用入口。发布前的跨平台、独立客户端和长时间混跑验收见 T2。
 
-[内核检查流程](.github/workflows/check.yml)在每次分支推送、PR 和手动触发时运行。Linux、macOS 和 Windows 均检查工作区、文档、Debug 与 Release 测试，并加载 Release 库验证原生接口。Linux 另检查格式、平台选择及替换操作，并上传内核覆盖率。常规检查跳过 6 个依赖本机独立 libtorrent 的互通用例。手动构建、发布规则和联调示例见[原生宿主说明](native/README.md)。
-
-在仓库根目录执行以下检查。
+推送和 PR 不触发工作流。手动发布时，所选平台全部构建并通过[产物验证](native/README.md#actions)后才会发布。需要检查格式、Clippy、文档或运行回归测试时，在仓库根目录执行以下命令。常规测试默认跳过 6 个依赖本机独立 libtorrent 的互通用例。
 
 ```sh
 cargo fmt --all --check

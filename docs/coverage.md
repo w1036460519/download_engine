@@ -25,7 +25,7 @@ python3 scripts/coverage.py
 python3 scripts/coverage.py --include-ignored
 ```
 
-[脚本](../scripts/coverage.py)根据 Cargo 返回的可执行文件路径收集本次测试数据。每轮使用独立临时目录，合并后清除原始计数，避免把已删除的测试和旧二进制文件混入统计。脚本生成 `target/coverage/default/` 和 `target/coverage/full/` 两类报告，分别包含可逐行查看的 `index.html`、每个文件的 `summary.json` 和总览 `summary.md`。默认套件已接入[内核检查流程](../.github/workflows/check.yml)，在任务摘要显示覆盖率。Linux 运行结果须在实际 CI 中核对。
+[脚本](../scripts/coverage.py)根据 Cargo 返回的可执行文件路径收集本次测试数据。每轮使用独立临时目录，合并后清除原始计数，避免把已删除的测试和旧二进制文件混入统计。脚本生成 `target/coverage/default/` 和 `target/coverage/full/` 两类报告，分别包含可逐行查看的 `index.html`、每个文件的 `summary.json` 和总览 `summary.md`。覆盖率按需在本地测量，发布工作流不生成或上传报告。
 
 ## 新增的 91 项
 
