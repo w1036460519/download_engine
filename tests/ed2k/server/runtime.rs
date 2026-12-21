@@ -207,3 +207,60 @@ async fn runtime_restarts_completed_file_and_only_responds_to_explicitly_awaited
     );
     rt.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn shared_listener_routes_low_id_without_consuming_unrelated_hello() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = app::open(&dir).await;
+    let server = listen().await;
+    let listener = listen().await;
+    let local = address(&listener);
+    let mut cfg = enabled(&server);
+    cfg.connection.port = local.port().try_into().unwrap();
+    Arc::get_mut(cfg.server.as_mut().unwrap())
+        .unwrap()
+        .settings
+        .port = cfg.connection.port;
+    let cfg = Arc::new(cfg);
+    rt.listen_ed2k(listener, cfg.clone()).await.unwrap();
+    let data = b"callback";
+    let hash = digest(data);
+    let mut task = rt
+        .add_ed2k(app::link(data), dir.path().join("out"), cfg, false)
+        .await
+        .unwrap();
+    let mut s = login_at(&server, local.port()).await;
+    assign(&mut s).await;
+    query(&mut s, hash, data.len() as u32).await;
+    let id = 0x00345678u32;
+    s.write_all(&found(hash, &[(id.to_le_bytes(), 4662)]))
+        .await
+        .unwrap();
+    assert_eq!(read(&mut s).await, (BASE, 0x1c, id.to_le_bytes().to_vec()));
+    // 5 个入站名额中有 1 个仅供在途回调。普通连接不能挤掉它，也不能占用它来分享。
+    let mut others = Vec::new();
+    for i in 1..=4 {
+        let mut other = TcpStream::connect(local).await.unwrap();
+        other
+            .write_all(&callback::low_hello(&server, id + i))
+            .await
+            .unwrap();
+        assert_eq!(read(&mut other).await.1, 0x4c);
+        others.push(other);
+    }
+    let mut wrong = TcpStream::connect(local).await.unwrap();
+    let _ = wrong.write_all(&callback::low_hello(&server, id + 5)).await;
+    rejected(&mut wrong).await;
+    let mut good = TcpStream::connect(local).await.unwrap();
+    good.write_all(&callback::low_hello(&server, id))
+        .await
+        .unwrap();
+    assert_eq!(read(&mut good).await.1, 0x4c);
+    app::send(&mut good, data).await;
+    app::wait(&mut task, Ed2kState::Sharing).await;
+    rt.shutdown().await.unwrap();
+    for mut other in others {
+        eof(&mut other).await;
+    }
+    let _bound = TcpListener::bind(local).await.unwrap();
+}

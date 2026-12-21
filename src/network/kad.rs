@@ -97,7 +97,10 @@ impl State {
 
     // 暂停回执等待所有收发退出，包括未取得令牌的等待者。引擎退出还等待实际绑定的套接字关闭。
     pub(super) fn stop_ed2k(&mut self) -> bool {
-        self.ed2k_paused = true;
+        if !self.ed2k_paused {
+            self.revoke_handshakes(crate::Protocol::Ed2k);
+            self.ed2k_paused = true;
+        }
         if let Some(link) = &self.server_link {
             link.cancel.cancel();
         }

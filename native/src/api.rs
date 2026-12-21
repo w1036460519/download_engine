@@ -15,6 +15,7 @@ pub struct Service {
     pub settings: Settings,
     pub kernel: Runtime,
     sources: Sources,
+    inbound: Value,
     magnets: Mutex<HashMap<TaskId, BtTask>>,
 }
 
@@ -46,10 +47,12 @@ fn receipt(r: Receipt) -> Result<Value, Error> {
 impl Service {
     pub async fn open(settings: Settings) -> Result<Self, i32> {
         let sources = Sources::new(&settings)?;
-        let kernel = Runtime::open_trial(settings.runtime()?, &settings.document_path)
+        let mut kernel = Runtime::open_trial(settings.runtime()?, &settings.document_path)
             .await
             .map_err(|_| -5)?;
+        let inbound = sources.listen(&settings, &mut kernel).await;
         Ok(Self {
+            inbound,
             settings,
             kernel,
             sources,
@@ -69,7 +72,27 @@ impl Service {
     async fn route(&self, method: &str, path: &str, body: &[u8]) -> Result<Value, Error> {
         let m = self.kernel.management();
         match (method, path) {
-            ("GET", "/v1/session") => value(m.session().await?),
+            ("GET", "/v1/session") => {
+                let view = m.session().await?;
+                let utp = if !self.settings.bt_inbound {
+                    "disabled"
+                } else if !view.online
+                    || view.global_paused
+                    || view
+                        .paused_protocols
+                        .contains(&download_kernel::Protocol::Bt)
+                {
+                    "waiting"
+                } else if self.kernel.bt_utp_addr().await.is_some() {
+                    "listening"
+                } else {
+                    "unavailable"
+                };
+                let mut session = value(view)?;
+                session["inbound"] = self.inbound.clone();
+                session["inbound"]["bt_utp"] = json!(utp);
+                Ok(session)
+            }
             ("GET", "/v1/tasks") => {
                 let list = m.list().await?;
                 let mut items = Vec::with_capacity(list.len());
@@ -90,12 +113,18 @@ impl Service {
                 Ok(Value::Null)
             }
             ("POST", "/v1/bt/files") => self.files(body).await,
+            ("POST", "/v1/bt/trackers") => value(
+                self.kernel
+                    .bt_trackers(decode::<Task>(body)?.task_id)
+                    .await?,
+            ),
             ("POST", "/v1/bt/bind") => self.bind(body).await,
             ("POST", "/v1/commands") => {
                 let a: Action = decode(body)?;
                 if !matches!(
                     a.command,
                     Command::Pause(_)
+                        | Command::SelectBt { .. }
                         | Command::Resume(_)
                         | Command::Remove(_)
                         | Command::Purge(_)

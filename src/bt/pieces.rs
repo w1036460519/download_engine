@@ -38,6 +38,7 @@ struct Slot {
 }
 
 struct Book {
+    generation: u64,
     slots: Vec<Slot>,
     published: Vec<u32>,
     remaining: usize,
@@ -97,7 +98,7 @@ impl Install {
 impl Torrent {
     /// 按种子文件顺序绑定已授权的存储条目，返回新建或恢复的任务。调用方显式指定每个绝对路径。
     /// 纯 v2 和混合种子仅映射真实文件，空隙由内核自动补入。混合种子的 v1 哈希包含声明的填充。
-    /// 未选文件须使用专用 Private 暂存路径。长度、填充类型或重复添加时的授权不一致都会拒绝。
+    /// 未选文件用 Skip 保留逻辑位置，跨文件整片由存储层统一管理。长度、填充类型或重复添加时的授权不一致都会拒绝。
     pub async fn add(self, h: &EngineHandle, entries: Vec<Entry>, paused: bool) -> Result<Task> {
         self.install(h, entries, Install::Add(paused)).await
     }
@@ -133,25 +134,10 @@ impl Torrent {
                     destination.get_or_insert(path.to_str().ok_or(BtError::Layout)?.to_owned());
                     (true, *share)
                 }
-                Entry::Private { length, .. } if !f.padding && *length == f.length => {
-                    (false, false)
-                }
+                Entry::Skip(length) if !f.padding && *length == f.length => (false, false),
                 _ => return Err(BtError::Layout),
             };
-            if f.length == 0 {
-                continue;
-            }
-            let first = f.span.start / u64::from(self.size);
-            let end = f.span.end.div_ceil(u64::from(self.size));
-            for (delta, slot) in slots[first as usize..end as usize].iter_mut().enumerate() {
-                let start = (first + delta as u64) * u64::from(self.size);
-                slot.bytes +=
-                    (f.span.end.min(start + u64::from(self.size)) - f.span.start.max(start)) as u32;
-                if selected {
-                    slot.state = State::Missing;
-                }
-                slot.denied |= !share;
-            }
+            include_file(&mut slots, self.size, &f.span, selected, share);
         }
         let version = match &self.hashes {
             super::meta::Hashes::V1(_) => ProofKind::V1_KEY,
@@ -172,11 +158,20 @@ impl Torrent {
             fingerprint: format!("{version}:{}", hex::encode(self.swarm)),
             destination: destination.ok_or(BtError::Layout)?,
         };
-        let id = target.apply(h, key, Layout::Files(layout)).await?;
+        let id = target
+            .apply(
+                h,
+                key,
+                Layout::Torrent {
+                    piece_length: self.size,
+                    entries: layout,
+                },
+            )
+            .await?;
         if self.is_private() {
             h.network().protect_private(id)?;
         }
-        let remaining = slots.iter().filter(|s| s.state == State::Missing).count();
+
         let shared = {
             let mut map = h.bt.tasks.lock().unwrap();
             map.retain(|_, w| w.strong_count() > 0);
@@ -188,13 +183,7 @@ impl Torrent {
                     received: Default::default(),
                     meta: self,
                     proof_cache: Default::default(),
-                    book: Mutex::new(Book {
-                        left: slots.iter().map(|s| u64::from(s.bytes)).sum(),
-                        slots,
-                        published: Vec::new(),
-                        remaining,
-                        cursor: 0,
-                    }),
+                    book: Mutex::new(Book::new(slots)),
                     changes: watch::channel(()).0,
                 });
                 map.insert(id, Arc::downgrade(&shared));
@@ -212,15 +201,27 @@ impl Torrent {
 }
 
 impl Task {
+    pub(super) fn current(h: &EngineHandle, id: TaskId) -> Option<Self> {
+        let shared = h.bt.tasks.lock().unwrap().get(&id)?.upgrade()?;
+        (!shared.meta.is_private()).then(|| Self {
+            h: h.clone(),
+            id,
+            shared,
+        })
+    }
+
     pub(super) fn pex(&self) -> &super::pex::Slot {
         &self.shared.pex
     }
 
     pub(super) fn record_verified(&self, mse: bool) {
-        self.shared.received.fetch_or(
+        let previous = self.shared.received.fetch_or(
             if mse { 2 } else { 1 },
             std::sync::atomic::Ordering::Relaxed,
         );
+        if previous == 0 {
+            super::bt_log!("piece.first_verified task={} mse={mse}", self.id.1);
+        }
     }
 
     /// 当前任务句柄存活期间是否仅有 MSE 连接贡献过新验证片。无新片和仅恢复断点均返回 false。
@@ -249,9 +250,13 @@ impl Task {
 
     async fn restore(&self) -> Result<()> {
         let meta = self.torrent();
+        let generation = self.shared.book.lock().unwrap().generation;
         let units = self.h.units(self.id).await?;
         {
             let mut b = self.shared.book.lock().unwrap();
+            if b.generation != generation {
+                return Err(Error::Stale.into());
+            }
             for unit in units {
                 let index = u32::try_from(unit.range.start / u64::from(meta.size))
                     .map_err(|_| Error::InvalidStore)?;
@@ -288,7 +293,14 @@ impl Task {
         self.shared.changes.subscribe()
     }
     pub(super) fn publications(&self, from: usize) -> Vec<u32> {
-        self.shared.book.lock().unwrap().published[from..].to_vec()
+        self.shared
+            .book
+            .lock()
+            .unwrap()
+            .published
+            .get(from..)
+            .unwrap_or_default()
+            .to_vec()
     }
     pub(super) fn shareable(&self, index: u32) -> bool {
         self.shared
@@ -308,6 +320,7 @@ impl Task {
         b.slots[index].state = State::Busy;
         b.cursor = (index + 1) % b.slots.len();
         Some(Piece {
+            generation: b.generation,
             shared: self.shared.clone(),
             index: index as u32,
             digest: Sha256::new(),
@@ -317,7 +330,64 @@ impl Task {
     }
 }
 
+fn include_file(slots: &mut [Slot], size: u32, span: &Range<u64>, selected: bool, share: bool) {
+    if span.is_empty() {
+        return;
+    }
+    let size = u64::from(size);
+    let first = span.start / size;
+    let end = span.end.div_ceil(size);
+    for (delta, slot) in slots[first as usize..end as usize].iter_mut().enumerate() {
+        let start = (first + delta as u64) * size;
+        slot.bytes += (span.end.min(start + size) - span.start.max(start)) as u32;
+        if selected {
+            slot.state = State::Missing;
+        }
+        slot.denied |= !share;
+    }
+}
+
+impl Registry {
+    // 控制器已经排空旧连接。仍被 Runtime 持有的 Task 共享同一本选片账。
+    pub(crate) fn reselect(
+        &self,
+        id: TaskId,
+        manifest: &crate::storage::Manifest,
+        ranges: &[Range<u64>],
+    ) {
+        let Some(shared) = self.tasks.lock().unwrap().get(&id).and_then(Weak::upgrade) else {
+            return;
+        };
+        let size = shared.meta.size;
+        let mut slots = vec![Slot::default(); shared.meta.hashes.len()];
+        for part in &manifest.parts {
+            if part.selected || part.skipped {
+                include_file(&mut slots, size, &part.span, part.selected, part.share);
+            }
+        }
+        let mut book = Book::new(slots);
+        for range in ranges {
+            book.mark((range.start / u64::from(size)) as u32);
+        }
+        let mut current = shared.book.lock().unwrap();
+        book.generation = current.generation.wrapping_add(1);
+        *current = book;
+        drop(current);
+        shared.changes.send_replace(());
+    }
+}
+
 impl Book {
+    fn new(slots: Vec<Slot>) -> Self {
+        Self {
+            generation: 0,
+            left: slots.iter().map(|s| u64::from(s.bytes)).sum(),
+            remaining: slots.iter().filter(|s| s.state == State::Missing).count(),
+            slots,
+            published: Vec::new(),
+            cursor: 0,
+        }
+    }
     fn next(&self, remote: &Bits) -> Option<usize> {
         if self.remaining == 0 {
             return None;
@@ -340,6 +410,7 @@ impl Book {
 }
 
 pub(super) struct Piece {
+    generation: u64,
     shared: Arc<Shared>,
     pub index: u32,
     digest: Sha256,
@@ -387,6 +458,9 @@ impl Piece {
     }
     pub fn verified(self) -> bool {
         let mut b = self.shared.book.lock().unwrap();
+        if self.generation != b.generation {
+            return false;
+        }
         b.mark(self.index);
         b.remaining == 0
     }
@@ -394,6 +468,9 @@ impl Piece {
 impl Drop for Piece {
     fn drop(&mut self) {
         let mut b = self.shared.book.lock().unwrap();
+        if self.generation != b.generation {
+            return;
+        }
         let slot = &mut b.slots[self.index as usize];
         if slot.state == State::Busy {
             slot.state = State::Missing;

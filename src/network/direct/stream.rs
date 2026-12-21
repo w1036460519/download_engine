@@ -1,5 +1,5 @@
 //! 两种可靠字节流共用 BT 握手和短写边界。只有传输层知道如何等待可读、可写。
-use crate::network::utp;
+use crate::{Bandwidth, bandwidth::Counted, network::utp};
 use std::{
     io::{self, IoSlice},
     net::SocketAddr,
@@ -15,33 +15,37 @@ use tokio::{
 };
 
 pub(crate) enum Stream {
-    Tcp(TcpStream),
+    Tcp(Counted<TcpStream>),
     Utp(utp::Stream),
 }
 pub(crate) enum ReadHalf {
-    Tcp(OwnedReadHalf),
+    Tcp(Counted<OwnedReadHalf>),
     Utp(utp::Stream),
 }
 pub(crate) enum WriteHalf {
-    Tcp(OwnedWriteHalf),
+    Tcp(Counted<OwnedWriteHalf>),
     Utp(utp::Stream),
 }
 impl Stream {
+    pub(crate) fn bt_tcp(stream: TcpStream, budget: &Bandwidth) -> Self {
+        Self::Tcp(Counted::new(stream, &budget.sockets.peer_tcp))
+    }
+
     pub(crate) async fn start(&self) -> io::Result<()> {
         match self {
-            Self::Tcp(s) => s.set_nodelay(true),
+            Self::Tcp(s) => s.inner.set_nodelay(true),
             Self::Utp(s) => s.start().await,
         }
     }
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
-            Self::Tcp(s) => s.local_addr(),
+            Self::Tcp(s) => s.inner.local_addr(),
             Self::Utp(s) => s.local(),
         }
     }
     pub(crate) fn peer_addr(&self) -> io::Result<SocketAddr> {
         match self {
-            Self::Tcp(s) => s.peer_addr(),
+            Self::Tcp(s) => s.inner.peer_addr(),
             Self::Utp(s) => Ok(s.remote()),
         }
     }
@@ -66,8 +70,17 @@ impl Stream {
     pub(crate) fn into_split(self) -> (ReadHalf, WriteHalf) {
         match self {
             Self::Tcp(s) => {
-                let (r, w) = s.into_split();
-                (ReadHalf::Tcp(r), WriteHalf::Tcp(w))
+                let (r, w) = s.inner.into_split();
+                (
+                    ReadHalf::Tcp(Counted {
+                        inner: r,
+                        meter: s.meter.clone(),
+                    }),
+                    WriteHalf::Tcp(Counted {
+                        inner: w,
+                        meter: s.meter,
+                    }),
+                )
             }
             Self::Utp(s) => (ReadHalf::Utp(s.clone()), WriteHalf::Utp(s)),
         }
@@ -76,13 +89,13 @@ impl Stream {
 impl ReadHalf {
     pub(crate) async fn readable(&self) -> io::Result<()> {
         match self {
-            Self::Tcp(s) => s.readable().await,
+            Self::Tcp(s) => s.inner.readable().await,
             Self::Utp(s) => s.readable().await,
         }
     }
     pub(crate) fn try_read(&self, b: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Tcp(s) => s.try_read(b),
+            Self::Tcp(s) => s.inner.try_read(b).inspect(|&n| s.record_read(n)),
             Self::Utp(s) => s.try_read(b),
         }
     }
@@ -102,7 +115,7 @@ impl AsyncRead for ReadHalf {
 impl WriteHalf {
     pub(crate) async fn writable(&self) -> io::Result<()> {
         match self {
-            Self::Tcp(s) => s.writable().await,
+            Self::Tcp(s) => s.inner.writable().await,
             Self::Utp(s) => s.writable().await,
         }
     }
@@ -114,13 +127,16 @@ impl WriteHalf {
     }
     pub(crate) fn try_write(&self, b: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Tcp(s) => s.try_write(b),
+            Self::Tcp(s) => s.inner.try_write(b).inspect(|&n| s.record_write(n)),
             Self::Utp(s) => s.try_write(&[], b),
         }
     }
     pub(crate) fn pair(&self, header: &[u8], data: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Tcp(s) => s.try_write_vectored(&[IoSlice::new(header), IoSlice::new(data)]),
+            Self::Tcp(s) => s
+                .inner
+                .try_write_vectored(&[IoSlice::new(header), IoSlice::new(data)])
+                .inspect(|&n| s.record_write(n)),
             Self::Utp(s) => s.try_write(header, data),
         }
     }

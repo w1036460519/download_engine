@@ -91,7 +91,9 @@ impl Router {
                             return Err(io::ErrorKind::Interrupted.into());
                         }
                         bytes[4..8].copy_from_slice(&self.stamp(Instant::now()).to_be_bytes());
-                        self.socket.try_send_to(&bytes, key.0).map(|_| ())
+                        self.socket
+                            .try_send_to(&bytes, key.0)
+                            .map(|n| self.budget.sockets.peer_utp.sent(n))
                     },
                 )
                 .await;

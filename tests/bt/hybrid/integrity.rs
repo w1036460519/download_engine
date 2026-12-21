@@ -182,10 +182,7 @@ async fn selection_ignores_padding_but_preserves_the_empty_file_slot() {
         .add(
             &f.h,
             vec![
-                Entry::Private {
-                    path: f.dir.path().join("hidden"),
-                    length: 3,
-                },
+                Entry::Skip(3),
                 f.selected("empty", 0),
                 f.selected("selected", sample.data.len() as u64),
             ],
@@ -209,9 +206,8 @@ async fn selection_ignores_padding_but_preserves_the_empty_file_slot() {
             sample.data.len() as u64
         )
     );
-    for name in ["empty", "hidden"] {
-        assert_eq!(fs::metadata(f.dir.path().join(name)).unwrap().len(), 0);
-    }
+    assert_eq!(fs::metadata(f.dir.path().join("empty")).unwrap().len(), 0);
+    assert!(!f.dir.path().join("hidden").exists());
     assert_eq!(
         fs::read(f.dir.path().join("selected")).unwrap(),
         sample.data

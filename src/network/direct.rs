@@ -139,6 +139,75 @@ pub(crate) struct Target<S> {
     pub idle: Duration,
 }
 
+async fn register<'a>(
+    h: &EngineHandle,
+    network: &'a Network,
+    id: TaskId,
+    phase: crate::controller::SourcePhase,
+    direction: Direction,
+    spec: SourceSpec,
+) -> Result<(ChannelLease, IncomingSource<'a>), NetworkError> {
+    let incoming = spec.scope & 1 != 0;
+    let source = h.register_at(id, phase, spec).await?;
+    let provisional = IncomingSource(network, incoming.then_some(source));
+    Ok((h.channel(source, direction).await?, provisional))
+}
+
+/// 共享监听先取得入站许可，协议识别任务后再申请该任务的通道，转交同一个连接编号。
+pub(crate) struct Admission {
+    pub permit: super::Incoming,
+    pub epoch: u64,
+    pub address: SocketAddr,
+    pub deadline: Instant,
+}
+
+fn direct_scope(incoming: bool, path: Path) -> u64 {
+    u64::from(incoming) | (u64::from(path == Path::Utp) << 1)
+}
+
+impl Admission {
+    pub async fn attach(
+        self,
+        h: &EngineHandle,
+        id: TaskId,
+        direction: Direction,
+        endpoint: Endpoint,
+        path: Path,
+    ) -> Result<Link, NetworkError> {
+        let net = h.network();
+        let (main, _provisional) = register(
+            h,
+            &net,
+            id,
+            crate::controller::SourcePhase::Transfer,
+            direction,
+            SourceSpec {
+                epoch: self.epoch,
+                endpoint: endpoint.clone(),
+                scope: direct_scope(true, path),
+                routes: vec![Route {
+                    path,
+                    address: self.address,
+                }],
+                expires: self.deadline,
+                private: false,
+                invitation: None,
+            },
+        )
+        .await?;
+        let expected = self.permit.id();
+        if self.permit.accept_path(&main, handshake(endpoint), path)? != expected {
+            return Err(NetworkError::Stale);
+        }
+        Ok(Link {
+            source: main.0.source,
+            main,
+            direction,
+            up: None,
+        })
+    }
+}
+
 impl<S> Target<S> {
     pub async fn open<P: Protocol<Socket = S>>(
         self,
@@ -161,24 +230,24 @@ impl<S> Target<S> {
         let incoming = stream
             .map(|s| net.inbound(address, None).map(|p| (s, p)))
             .transpose()?;
-        let source = h
-            .register_at(
-                id,
-                phase,
-                SourceSpec {
-                    epoch,
-                    endpoint: endpoint.clone(),
-                    scope: u64::from(incoming.is_some()) | (u64::from(path == Path::Utp) << 1),
-                    routes: vec![Route { path, address }],
-                    expires: deadline,
-                    private: phase == crate::controller::SourcePhase::PrivateTracker,
-                    invitation: None,
-                },
-            )
-            .await?;
-        // 失败时立即清理，成功时由最后一个通道接管清理责任。BT 和 ED2K 共用此路径。
-        let _provisional = IncomingSource(&net, incoming.is_some().then_some(source));
-        let main = h.channel(source, direction).await?;
+        let (main, _provisional) = register(
+            h,
+            &net,
+            id,
+            phase,
+            direction,
+            SourceSpec {
+                epoch,
+                endpoint: endpoint.clone(),
+                scope: direct_scope(incoming.is_some(), path),
+                routes: vec![Route { path, address }],
+                expires: deadline,
+                private: phase == crate::controller::SourcePhase::PrivateTracker,
+                invitation: None,
+            },
+        )
+        .await?;
+        let source = main.0.source;
         let (stream, data) = if let Some((mut stream, permit)) = incoming {
             let revoked = permit.cancellation();
             let until = permit.deadline().min(Instant::now() + idle);

@@ -60,7 +60,7 @@ pub(super) fn identity(out: &mut Vec<u8>, user: [u8; 16], id: u32, port: u16, ta
     out.extend(name);
     number(out, 0x11, 0x3c);
 }
-fn hello(
+pub(super) fn hello(
     config: Config,
     answer: bool,
     kad: Option<(u16, u8)>,
@@ -283,7 +283,7 @@ pub(super) async fn exchange(
     Ok(caps)
 }
 
-async fn receive(
+pub(super) async fn receive(
     socket: &mut Socket,
     bw: &Bandwidth,
     config: Config,
@@ -331,16 +331,27 @@ pub(super) enum Callback {
 
 // 用户哈希只核对预期值。答复前重新检查授权，避免慢速 Hello 跨过撤权边界。
 pub(super) async fn accept_callback(
-    socket: &mut Socket,
+    pending: &mut super::inbound::Pending,
     bw: &Bandwidth,
     config: Config,
     expected: Callback,
     features: Features,
     authorize: impl Fn() -> Result<()>,
 ) -> Result<Capabilities> {
-    socket.accept(bw, config).await?;
-    authorize()?;
-    let mut caps = receive(socket, bw, config, true, features).await?;
+    let socket = &mut pending.socket;
+    let mut caps = if let Some(caps) = pending.caps.take() {
+        // 共享监听器已读过 Hello，回调的身份和混淆要求仍需单独核对。
+        if config.expected_user.is_some_and(|user| user != caps.user)
+            || (config.crypt == super::PeerCrypt::Required && !socket.active())
+        {
+            return Err(Ed2kError::Handshake);
+        }
+        caps
+    } else {
+        socket.accept(bw, config).await?;
+        authorize()?;
+        receive(socket, bw, config, true, features).await?
+    };
     let (session, kad) = match expected {
         Callback::Server(session, Endpoint::LowId { server, id, port })
             if caps.client_id == id && caps.server == Some(server) && caps.tcp_port == port =>

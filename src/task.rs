@@ -189,6 +189,7 @@ impl Task {
 }
 
 pub struct Engine {
+    pub(crate) bt: crate::bt::Registry,
     tasks: HashMap<TaskId, Task>,
     keys: HashMap<TaskKey, TaskId>,
     bandwidth: Bandwidth,
@@ -197,6 +198,7 @@ pub struct Engine {
 impl Default for Engine {
     fn default() -> Self {
         Self {
+            bt: Default::default(),
             tasks: HashMap::new(),
             keys: HashMap::new(),
             bandwidth: Bandwidth::new(),

@@ -58,6 +58,7 @@ impl Database {
     pub fn create_layout(
         &mut self,
         op: OperationId,
+        id: TaskId,
         layout: Layout,
         key: &crate::TaskKey,
         binding: Option<String>,
@@ -89,7 +90,7 @@ impl Database {
             }
             manifest
         } else {
-            let mut manifest = Manifest::create(layout, protocol, |path| self.free_path(path))?;
+            let mut manifest = Manifest::create(layout, protocol, id, |path| self.free_path(path))?;
             manifest.bt_binding = binding;
             let staged = self.conn.execute(
                 "INSERT INTO staged_layouts(operation,manifest) VALUES(?1,?2)",
@@ -156,7 +157,7 @@ impl Database {
     }
 
     // 任务清单和独立的文件归属索引须一致，不能凭一方的路径发放分享权或清理文件。
-    fn validate_claims(&self, id: TaskId, manifest: &Manifest) -> Result<(), Error> {
+    pub(super) fn validate_claims(&self, id: TaskId, manifest: &Manifest) -> Result<(), Error> {
         if let Some(file) = manifest.single() {
             let (path, identity) = self.file(id)?.ok_or(Error::InvalidStore)?;
             if file.path != path || file.identity != identity {
@@ -171,7 +172,7 @@ impl Database {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
             })?
             .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
-        for file in manifest.files() {
+        for file in manifest.claims() {
             let path = file.path.to_str().ok_or(Error::InvalidStore)?;
             if claims.remove(path).as_ref() != Some(&encode(&file.identity)?) {
                 return Err(Error::InvalidStore);
@@ -183,12 +184,105 @@ impl Database {
         Ok(())
     }
 
-    pub(super) fn restore_layout(
+    // 只有原布局和独立归属索引均已复核，才允许修复整片文件或缺失的输出。
+    fn restore_parts(
+        &mut self,
+        state: &mut TaskState,
+        manifest: &mut Manifest,
+    ) -> Result<(), Error> {
+        let id = state.id;
+        let index = super::parts::Parts::new(manifest);
+        let file = manifest.cross_file.as_ref().ok_or(Error::InvalidStore)?;
+        let replace = match file.check() {
+            Ok(present) => !present,
+            Err(Error::FileChanged) => true,
+            Err(e) => return Err(e),
+        };
+        // 先核对输出，绝不认领同名替换物。
+        let mut missing = Vec::new();
+        for (i, part) in manifest.parts.iter().enumerate() {
+            if let Some(f) = &part.file {
+                match f.check() {
+                    Ok(true) => {}
+                    Ok(false) => missing.push(i),
+                    Err(Error::FileChanged) => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if !replace && missing.is_empty() {
+            return Ok(());
+        }
+        let mut changed = Vec::new();
+        let result = (|| {
+            if replace {
+                let new = manifest.create_parts(id, |p| self.free_path(p))?;
+                let old = manifest
+                    .cross_file
+                    .replace(new.clone())
+                    .ok_or(Error::InvalidStore)?;
+                changed.push((old, new));
+            }
+            for i in &missing {
+                let old = manifest.parts[*i]
+                    .file
+                    .as_mut()
+                    .ok_or(Error::InvalidStore)?;
+                if super::files::canonical(&old.path)? != old.path {
+                    return Err(Error::FileChanged);
+                }
+                let new = OwnedFile::create(old.path.clone())?;
+                changed.push((std::mem::replace(old, new.clone()), new));
+            }
+            let units = self.units(id)?;
+            let tx = self.conn.transaction()?;
+            for (old, new) in &changed {
+                let n = tx.execute(
+                    "UPDATE layout_claims SET path=?1,identity=?2 WHERE task=?3 AND path=?4 AND identity=?5",
+                    params![new.path.to_str(), encode(&new.identity)?, id.1, old.path.to_str(), encode(&old.identity)?],
+                )?;
+                if n != 1 {
+                    return Err(Error::InvalidStore);
+                }
+            }
+            for unit in units {
+                let cross = index.offset(&unit.range)?.is_some();
+                // 缺失文件按布局顺序收集。只查首个可能与该普通片相交的文件。
+                let pos =
+                    missing.partition_point(|&i| manifest.parts[i].span.end <= unit.range.start);
+                let lost_output = missing
+                    .get(pos)
+                    .is_some_and(|&i| manifest.parts[i].span.start < unit.range.end);
+                if (cross && replace) || (!cross && lost_output) {
+                    tx.execute(
+                        "DELETE FROM units WHERE task=?1 AND start=?2",
+                        params![id.1, unit.range.start.to_be_bytes()],
+                    )?;
+                    state.completed = false;
+                }
+            }
+            state.manifest = Some(manifest.clone());
+            tx.execute(
+                "UPDATE tasks SET state=?1 WHERE id=?2",
+                params![encode(state)?, id.1],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            for (_, file) in changed {
+                let _ = file.unlink_empty();
+            }
+        }
+        result
+    }
+
+    pub(crate) fn restore_layout(
         &mut self,
         mut state: TaskState,
         skip: bool,
     ) -> Result<RecoveredTask, Error> {
-        let manifest = state.manifest.clone().ok_or(Error::InvalidStore)?;
+        let mut manifest = state.manifest.clone().ok_or(Error::InvalidStore)?;
         self.validate_claims(state.id, &manifest)?;
         manifest.validate(state.key.protocol)?;
         if manifest.length != state.size
@@ -201,6 +295,9 @@ impl Database {
             || (!skip && manifest.stream() && state.stream_end.is_some() != state.completed)
         {
             return Err(Error::InvalidStore);
+        }
+        if !skip && manifest.cross_file.is_some() {
+            self.restore_parts(&mut state, &mut manifest)?;
         }
         let disk = if skip {
             Managed::detached(manifest)
@@ -293,6 +390,12 @@ impl Database {
 
     // 清理意图在进入这里前已持久化。先核对整份清单，再逐项复核和删除。
     // 崩溃时若只删掉部分文件，下一次按同一份清单继续，缺失文件视为已处理。
+    pub fn cleanup_parts(&self, state: TaskState) -> Result<Cleanup, Error> {
+        let manifest = state.manifest.ok_or(Error::InvalidStore)?;
+        self.validate_claims(state.id, &manifest)?;
+        Ok(Cleanup(manifest.cross_file.into_iter().collect()))
+    }
+
     pub fn cleanup(&self, state: TaskState) -> Result<Cleanup, Error> {
         if !state.purging || state.id.0 != self.namespace {
             return Err(Error::InvalidInput);

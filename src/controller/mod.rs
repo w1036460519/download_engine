@@ -84,6 +84,11 @@ pub enum Command {
         size: u64,
         paused: bool,
     },
+    /// 按原始非填充文件顺序改选。None 跳过，已选文件保持原路径。
+    SelectBt {
+        task: TaskId,
+        outputs: Vec<Option<std::path::PathBuf>>,
+    },
     Pause(Target),
     Resume(Target),
     Remove(TaskId), // 移除任务及断点，保留用户文件

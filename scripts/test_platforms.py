@@ -10,6 +10,18 @@ from platforms import PLATFORMS, select
 
 
 class SelectionTest(unittest.TestCase):
+    def test_android_tools_match_host_and_leave_host_compiler_alone(self):
+        for host in ("darwin", "linux"):
+            with self.subTest(host=host), patch.object(build_native.sys, "platform", host), \
+                    patch.object(Path, "is_file", return_value=True):
+                env = {"ANDROID_NDK_HOME": "ndk", "CC": "host-clang"}
+                build_native.android_env("aarch64-linux-android", env)
+                tools = Path("ndk/toolchains/llvm/prebuilt") / (host + "-x86_64") / "bin"
+                self.assertEqual(env["CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"],
+                                 str(tools / "aarch64-linux-android28-clang"))
+                self.assertEqual(env["AR_aarch64_linux_android"], str(tools / "llvm-ar"))
+                self.assertEqual(env["CC"], "host-clang")
+
     def test_build_workflow_preserves_msvc_platform(self):
         # Windows merges PLATFORM with the MSVC environment variable Platform.
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/build.yml"

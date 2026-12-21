@@ -26,6 +26,8 @@ async fn utp_recovers_missing_and_duplicate_encrypted_payload_without_double_cou
     let (a, b) = (Fixture::new().await, Fixture::new().await);
     let data = mse::content();
     let seed = mse::seed(&a, &data).await;
+    // 准备种子时已通过 TCP 下载，µTP 传输仅核对其后的增量。
+    let initial = a.h.bandwidth().bt_traffic();
     let dest = b.task(&data, 16384).await;
     stop_on_completion(&dest, &b.h).await;
     let (server, client) = (bind(&a).await, bind(&b).await);
@@ -34,6 +36,7 @@ async fn utp_recovers_missing_and_duplicate_encrypted_payload_without_double_cou
     let address = relay.local_addr().unwrap();
     let proxy = tokio::spawn(async move {
         let mut buf = [0; 4096];
+        let mut wire_sent = 0;
         let mut lost = None;
         let mut duplicated = false;
         let mut dropped_fin = false;
@@ -43,6 +46,7 @@ async fn utp_recovers_missing_and_duplicate_encrypted_payload_without_double_cou
         loop {
             let (n, src) = relay.recv_from(&mut buf).await.unwrap();
             let dest = if src == from {
+                wire_sent += n as u128;
                 to
             } else {
                 assert_eq!(src, to);
@@ -76,7 +80,7 @@ async fn utp_recovers_missing_and_duplicate_encrypted_payload_without_double_cou
             }
             relay.send_to(&buf[..n], dest).await.unwrap();
             if last {
-                return;
+                return wire_sent;
             }
         }
     });
@@ -86,7 +90,21 @@ async fn utp_recovers_missing_and_duplicate_encrypted_payload_without_double_cou
         Box::pin(dest.connect_utp(&client, address, Swarm::V1, remote(), deadline))
     );
     assert_eq!((send, recv), (Ok(()), Ok(())));
-    timeout(TIME, proxy).await.unwrap().unwrap();
+    let wire_sent = timeout(TIME, proxy).await.unwrap().unwrap();
+    let upload = a.h.bandwidth().bt_traffic();
+    let download = b.h.bandwidth().bt_traffic();
+    assert_eq!(upload.peer_tcp, initial.peer_tcp);
+    assert_eq!(upload.total.sent - initial.total.sent, upload.peer_utp.sent);
+    assert_eq!(
+        upload.total.received - initial.total.received,
+        upload.peer_utp.received
+    );
+    assert_eq!(download.total, download.peer_utp);
+    assert_eq!(upload.body.sent, data.len() as u128);
+    assert_eq!(download.body.received, upload.body.sent);
+    assert_eq!(upload.peer_utp.sent, wire_sent);
+    assert!(wire_sent > upload.body.sent);
+    assert!(download.peer_utp.received > download.body.received);
     assert!(server.retransmissions() > 0 && client.retransmissions() >= 2);
     assert_eq!(fs::read(b.dir.path().join("out")).unwrap(), data);
     let n = data.len() as u128;

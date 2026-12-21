@@ -13,7 +13,6 @@ impl Driver {
         match self {
             Self::Tracker(t) => {
                 let r = t.next(deadline).await.map_err(Failure::Tracker)?;
-                t.candidates = r.peers;
                 Ok(Report::Tracker {
                     event: r.event,
                     next: r.next,

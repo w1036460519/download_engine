@@ -71,7 +71,7 @@ struct Session<'a> {
 pub(super) async fn run(
     task: &Task,
     config: Config,
-    socket: super::obfuscation::Socket,
+    (socket, first): (super::obfuscation::Socket, Option<Frame>),
     caps: Capabilities,
     link: Link,
     peer: Peer,
@@ -101,7 +101,7 @@ pub(super) async fn run(
         reask: None,
     };
     tokio::select! {
-        result = session.drive(&mut input) => result,
+        result = session.drive(&mut input, first) => result,
         result = upload::serve(task, config, writer, rx, busy, deadline) => result,
     }
 }
@@ -346,7 +346,7 @@ impl Session<'_> {
         Ok(())
     }
 
-    async fn drive(&mut self, input: &mut Input) -> Result<()> {
+    async fn drive(&mut self, input: &mut Input, first: Option<Frame>) -> Result<()> {
         if self.caps.ident {
             let ident = Exchange::start(self.task, self.config, self.caps.user)?;
             self.send(SEC_IDENT, &ident.challenge()).await?;
@@ -355,6 +355,9 @@ impl Session<'_> {
         }
         if self.link.direction == Download {
             self.begin().await?;
+        }
+        if let Some(frame) = first {
+            self.respond(frame).await?;
         }
         loop {
             let Some(frame) = self.next(input).await? else {

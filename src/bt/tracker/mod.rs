@@ -1,10 +1,16 @@
 //! 由调用方驱动的 Tracker 通告。会话绑定单个任务、单个寻址版本及本机 Peer ID。
 //! 候选只能通过所属会话使用，不能凭任意地址构造私有来源授权。
+mod health;
 mod session;
 mod udp;
 mod wire;
+pub(crate) use health::Registry;
+pub use health::{Reachability, TrackerStatus, statuses};
 pub use session::Session;
-pub(super) use wire::tiers;
+pub(super) use wire::{parse_url, tiers, valid};
+
+// 磁链与种子共用的有效、去重站点总数，与拨号并发和候选 Peer 上限无关。
+pub(super) const MAX_TRACKERS: usize = 512;
 
 pub use super::discovery::Peer;
 use super::{BtError, MagnetTask, Metadata, Swarm, Task, discovery::Owner};
@@ -14,20 +20,10 @@ use crate::{
     http::{self, TargetPolicy},
     network::NetworkError,
 };
-use std::{
-    collections::{BTreeMap, HashSet},
-    io,
-    net::SocketAddr,
-    num::NonZeroU16,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, net::SocketAddr, num::NonZeroU16, time::Duration};
 use tokio::time::Instant;
 use tokio_rustls::{TlsConnector, rustls::RootCertStore};
 use tokio_util::sync::CancellationToken;
-
-#[derive(Default, Clone)]
-pub(crate) struct Registry(Arc<Mutex<HashSet<Registration>>>);
 
 // 私有任务的两个寻址版本必须共用唯一一条 Tracker 授权链。
 type Registration = (TaskId, Option<Swarm>);

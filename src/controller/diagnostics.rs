@@ -58,6 +58,7 @@ pub struct SessionView {
     pub active: Slots,
     pub windows: WindowUsage,
     pub network: network::Usage,
+    pub bt_traffic: crate::BtTraffic,
     pub control_download: ControlUsage,
     pub control_upload: ControlUsage,
 }

@@ -20,6 +20,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct Driver {
+    pub delivery: Option<super::peers::Delivery>,
     pub h: EngineHandle,
     pub task: Arc<Task>,
     pub config: Arc<Ed2kConfig>,
@@ -217,7 +218,14 @@ impl Driver {
             }
             self.publish(state, &files);
             let wake = if state == State::Downloading {
-                match peers.fill(&self.task, &self.config, &files, self.limits, epoch) {
+                match peers.fill(
+                    &self.task,
+                    &self.config,
+                    &files,
+                    self.limits,
+                    epoch,
+                    self.delivery.as_ref(),
+                ) {
                     Ok(at) => at,
                     Err(e) => {
                         self.error(e);

@@ -87,17 +87,7 @@ async fn private_boundary_bytes_are_hashed_but_entire_piece_is_hidden() {
     let torrent = Torrent::parse(&data).unwrap();
     assert_eq!(torrent.files()[1].path, ["x", "b"]);
     let t = torrent
-        .add(
-            &f.h,
-            vec![
-                Entry::Private {
-                    path: f.dir.path().join("scratch"),
-                    length: 2,
-                },
-                f.selected("out", 6),
-            ],
-            false,
-        )
+        .add(&f.h, vec![Entry::Skip(2), f.selected("out", 6)], false)
         .await
         .unwrap();
     let (mut s, job) = outbound(&t).await;
@@ -117,7 +107,8 @@ async fn private_boundary_bytes_are_hashed_but_entire_piece_is_hidden() {
     assert_eq!(job.await.unwrap(), Err(BtError::Wire));
     assert_eq!(s.read(&mut [0; 1]).await.unwrap(), 0);
     assert_eq!(fs::read(f.dir.path().join("out")).unwrap(), b"abcdef");
-    assert_eq!(fs::read(f.dir.path().join("scratch")).unwrap(), b"XY");
+    assert_eq!(fs::read(parts_path(&f)).unwrap(), b"XYab");
+    assert!(!f.dir.path().join("scratch").exists());
     assert_eq!(
         f.h.bandwidth().usage(Scope::Direction(Upload)).transferred,
         0
@@ -190,4 +181,46 @@ async fn two_kernel_instances_complete_over_inbound_and_outbound_peer_wire() {
     assert_eq!(a.h.snapshot(seed.id()).await.unwrap().task.uploaded, 4);
     a.close().await;
     b.close().await;
+}
+
+#[tokio::test]
+async fn full_cross_file_piece_published_only_after_selection_and_served_across_boundary() {
+    let f = Fixture::new().await;
+    let raw = metainfo(
+        "5:filesld6:lengthi2e4:pathl1:aeed6:lengthi2e4:pathl1:beee",
+        b"XYab",
+        4,
+    );
+    let task = Torrent::parse(&raw)
+        .unwrap()
+        .add(&f.h, vec![Entry::Skip(2), f.selected("b", 2)], false)
+        .await
+        .unwrap();
+    let (mut s, job) = outbound(&task).await;
+    start(&mut s, 0x80, 0).await;
+    for (offset, data) in [(0, b"XY"), (2, b"ab")] {
+        assert_eq!(read(&mut s).await, request(6, 0, offset, 2));
+        send(&mut s, &piece(0, offset, data)).await;
+    }
+    // 还没有可发布片，下载方向完成后连接正常结束。
+    job.await.unwrap().unwrap();
+    assert_eq!(s.read(&mut [0; 1]).await.unwrap(), 0);
+    let side = parts_path(&f);
+    assert_eq!(fs::read(&side).unwrap(), b"XYab");
+    let change = Command::SelectBt {
+        task: task.id(),
+        outputs: vec![Some(f.dir.path().join("a")), Some(f.dir.path().join("b"))],
+    };
+    f.h.submit(change).await.unwrap().wait().await.unwrap();
+    assert_eq!(fs::read(f.dir.path().join("a")).unwrap(), b"XY");
+    assert_eq!(parts_path(&f), side);
+    let (mut s, job) = outbound(&task).await;
+    assert_eq!(read(&mut s).await, [5, 0x80]);
+    send(&mut s, &[2]).await;
+    assert_eq!(read(&mut s).await, [1]);
+    send(&mut s, &request(6, 0, 1, 2)).await;
+    assert_eq!(read(&mut s).await, piece(0, 1, b"Ya"));
+    drop(s);
+    job.await.unwrap().unwrap();
+    f.close().await;
 }

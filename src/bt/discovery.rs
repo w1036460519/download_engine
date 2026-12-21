@@ -115,12 +115,7 @@ impl Owner {
         debug_assert_eq!(self.id(), task.id());
         *self = Owner::Task(task.clone());
         let epoch = task.h.network().epoch();
-        peers.retain(|p| {
-            p.epoch == epoch
-                && p.grants
-                    .iter()
-                    .any(|g| g.live() && g.until > Instant::now())
-        });
+        peers.retain(|p| p.epoch == epoch && p.current());
         for peer in peers {
             peer.owner = self.clone();
         }
@@ -166,6 +161,11 @@ impl Owner {
 }
 
 impl Peer {
+    pub(in crate::bt) fn current(&self) -> bool {
+        let now = Instant::now();
+        self.grants.iter().any(|g| g.live() && g.until > now)
+    }
+
     /// 获取候选所属的寻址版本。混合任务按该版本发起握手。
     pub fn swarm(&self) -> Swarm {
         self.swarm

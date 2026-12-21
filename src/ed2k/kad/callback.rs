@@ -6,10 +6,11 @@ use super::{
         source::{Kind, Record},
     },
 };
+use crate::ed2k::inbound::Pending as Inbound;
 use crate::{
     Direction, Error,
     ed2k::{Config, Ed2kError, Result, callback, hello},
-    network::{CallbackAttempt, KadRound, NetworkError, Path, Route, direct::Link},
+    network::{AttemptId, CallbackAttempt, KadRound, NetworkError, Path, Route, direct::Link},
 };
 use std::{
     collections::HashMap,
@@ -212,10 +213,10 @@ impl Pending<'_> {
         &self,
         link: &Link,
         attempt: &CallbackAttempt,
-        stream: TcpStream,
+        stream: Inbound,
     ) -> Result<(crate::ed2k::obfuscation::Socket, hello::Capabilities)> {
         let c = self.candidate;
-        let SocketAddr::V4(remote) = stream.peer_addr()? else {
+        let SocketAddr::V4(remote) = stream.socket.tcp().peer_addr()? else {
             return Err(NetworkError::Policy.into());
         };
         let authorize = || {
@@ -224,7 +225,7 @@ impl Pending<'_> {
             }
             self.authorize()
         };
-        if stream.local_addr()?.port() != self.config.port.get() {
+        if stream.socket.tcp().local_addr()?.port() != self.config.port.get() {
             return Err(NetworkError::Policy.into());
         }
         authorize()?;
@@ -233,7 +234,7 @@ impl Pending<'_> {
             .network
             .inbound(remote.into(), Some(attempt.id()))?;
         let revoked = permit.cancellation();
-        let mut stream = crate::ed2k::obfuscation::Socket::new(stream);
+        let mut stream = stream;
         let expected = hello::Callback::Kad {
             tcp: c.peer().port(),
             local_udp: self.core.local.address.port(),
@@ -246,7 +247,7 @@ impl Pending<'_> {
         };
         authorize()?;
         callback::commit(permit, &link.main, c.route())?;
-        Ok((stream, caps))
+        Ok((stream.socket, caps))
     }
 }
 
@@ -257,9 +258,22 @@ impl Tracking {
     pub async fn callback(
         &self,
         c: &Callback,
-        mut config: Config,
+        config: Config,
         deadline: Instant,
         incoming: impl Future<Output = io::Result<TcpStream>>,
+    ) -> Result<()> {
+        self.callback_via(c, config, deadline, |_| async {
+            incoming.await.map(Inbound::raw)
+        })
+        .await
+    }
+
+    pub(crate) async fn callback_via<F: Future<Output = io::Result<Inbound>>>(
+        &self,
+        c: &Callback,
+        mut config: Config,
+        deadline: Instant,
+        incoming: impl FnOnce(AttemptId) -> F,
     ) -> Result<()> {
         if !Arc::ptr_eq(&self.owner, &c.owner)
             || config.user_hash != self.user
@@ -311,7 +325,7 @@ impl Tracking {
             r=async {
                 pending.send(&attempt).await?;
                 sent=true;
-                pending.accept(&link,&attempt,incoming.await?).await
+                pending.accept(&link,&attempt,incoming(attempt.id()).await?).await
             }=>r,
         };
         let (stream, caps) = callback::finish(attempt, sent, result)?;

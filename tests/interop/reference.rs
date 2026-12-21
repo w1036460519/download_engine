@@ -129,36 +129,39 @@ async fn libtorrent_both_directions_and_all_three_handshake_modes() {
     }
 }
 
+fn v2_sample(data: &[u8]) -> Vec<u8> {
+    use crate::encoding::{bytes, dict, digest, file, int, pair};
+    let leaves: Vec<_> = data.chunks(BLOCK).map(digest).collect();
+    assert_eq!(leaves.len(), 4);
+    let root = pair(pair(leaves[0], leaves[1]), pair(leaves[2], leaves[3]));
+    let tree = dict(&[(b"x", file(data.len(), Some(root)))]);
+    let info = dict(&[
+        (b"file tree", tree),
+        (b"meta version", int(2)),
+        (b"name", bytes(b"x")),
+        (b"piece length", int(BLOCK)),
+    ]);
+    dict(&[
+        (b"info", info),
+        (b"piece layers", dict(&[(&root, bytes(&leaves.concat()))])),
+    ])
+}
+
 // 用真实的扩展握手、原始 info 以及 BEP 52 片层完成建档，然后重连同一来源下载正文。
 #[tokio::test]
 #[ignore = "依赖 macOS arm64 参考客户端和 C++ 工具链，按 README 单独执行"]
 async fn magnet_fetch_then_transfer_against_libtorrent() {
-    use crate::encoding::{bytes, dict, digest, file, int, pair};
     use download_kernel::bt::Swarm;
     let build = tempfile::tempdir().unwrap();
     let binary = compile(build.path());
     let data = content();
-    let leaves: Vec<_> = data.chunks(BLOCK).map(digest).collect();
-    let root = pair(pair(leaves[0], leaves[1]), pair(leaves[2], leaves[3]));
     for initial in [Swarm::V1, Swarm::V2] {
         eprintln!("磁力互通 {initial:?}");
         let f = Fixture::new().await;
         let dir = tempfile::tempdir().unwrap();
         let meta = match initial {
             Swarm::V1 => single(&data, BLOCK),
-            Swarm::V2 => {
-                let tree = dict(&[(b"x", file(data.len(), Some(root)))]);
-                let info = dict(&[
-                    (b"file tree", tree),
-                    (b"meta version", int(2)),
-                    (b"name", bytes(b"x")),
-                    (b"piece length", int(BLOCK)),
-                ]);
-                dict(&[
-                    (b"info", info),
-                    (b"piece layers", dict(&[(&root, bytes(&leaves.concat()))])),
-                ])
-            }
+            Swarm::V2 => v2_sample(&data),
         };
         fs::write(dir.path().join("test.torrent"), &meta).unwrap();
         fs::write(dir.path().join("x"), &data).unwrap();
@@ -461,4 +464,83 @@ async fn libtorrent_utp_only_both_directions_with_mse() {
         ep.shutdown().await;
         f.close().await;
     }
+}
+
+#[tokio::test]
+#[ignore = "依赖 macOS arm64 参考客户端和 C++ 工具链，按 README 单独执行"]
+async fn libtorrent_pure_v2_utp_download_then_seed_on_shared_listener() {
+    use crate::{runtime as app, tracker};
+    use download_kernel::runtime::{BtConfig, BtSource, BtState, BtUtp};
+    use std::sync::Arc;
+    let build = tempfile::tempdir().unwrap();
+    let binary = compile(build.path());
+    let data = content();
+    let meta = v2_sample(&data);
+    let source = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    for dir in [&source, &dest] {
+        fs::write(dir.path().join("test.torrent"), &meta).unwrap();
+    }
+    fs::write(source.path().join("x"), &data).unwrap();
+    let (seed, remote) = launch_mode(&binary, source.path(), "utp", 0).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = app::open(&dir).await;
+    let site = tracker::server().await;
+    let torrent = tracker::metainfo_with_trackers(&[tracker::endpoint(&site)], false, meta);
+    assert!(torrent.info_hash_v1().is_none());
+    let cfg = Arc::new(BtConfig {
+        connection: Config {
+            expected_peer: None,
+            ..required()
+        },
+        utp: Some(Arc::new(BtUtp::new(
+            ([127, 0, 0, 1], 0).into(),
+            Arc::new(|a| a.ip().is_loopback()),
+        ))),
+        ..app::settings()
+    });
+    rt.listen_bt_utp(cfg.clone()).await.unwrap();
+    let addr = rt.bt_utp_addr().await.unwrap();
+    let mut task = rt
+        .add_bt(
+            BtSource::Torrent {
+                torrent,
+                entries: app::files(&dir, data.len() as u64),
+            },
+            cfg,
+            false,
+        )
+        .await
+        .unwrap();
+    let peer = tracker::compact(([127, 0, 0, 1], remote).into());
+    assert!(
+        tracker::reply(&site, &tracker::response(&peer))
+            .await
+            .contains("event=started")
+    );
+    app::finished(&site).await;
+    app::wait(&mut task, BtState::Seeding).await;
+    assert_eq!(fs::read(dir.path().join("out")).unwrap(), data);
+    drop(seed);
+
+    // 参考下载端没有 Tracker、DHT 或 TCP 路径，仅知道原有共享 µTP 端口。
+    let (mut client, _) = launch_mode(&binary, dest.path(), "utp", addr.port()).await;
+    let status = tokio::task::spawn_blocking(move || client.0.wait().unwrap())
+        .await
+        .unwrap();
+    assert!(status.success(), "{:?}", task.last_error());
+    assert_eq!(fs::read(dest.path().join("x")).unwrap(), data);
+    assert_eq!(rt.bt_utp_addr().await, Some(addr));
+    assert_eq!(
+        rt.management()
+            .snapshot(task.id())
+            .await
+            .unwrap()
+            .task
+            .uploaded,
+        data.len() as u128
+    );
+    let (result, ()) = tokio::join!(rt.shutdown(), app::stopped(&site));
+    result.unwrap();
 }

@@ -94,18 +94,14 @@ async fn selection_skips_private_files_and_gaps_even_when_roots_repeat() {
     let meta = Torrent::parse(&raw).unwrap();
     assert_eq!(meta.files().len(), 4);
     assert_eq!(meta.files()[2].path, ["c", "inner"]);
-    let private = |name: &str, length| Entry::Private {
-        path: f.dir.path().join(name),
-        length,
-    };
     let t = meta
         .add(
             &f.h,
             vec![
-                private("hidden", 3),
-                private("empty", 0),
+                Entry::Skip(3),
+                Entry::Skip(0),
                 f.selected("out", 3),
-                private("other", 1),
+                Entry::Skip(1),
             ],
             false,
         )
@@ -139,7 +135,7 @@ async fn selection_skips_private_files_and_gaps_even_when_roots_repeat() {
     );
     assert_eq!(f.h.units(t.id()).await.unwrap()[0].range, 32768..32771);
     for name in ["hidden", "empty", "other"] {
-        assert_eq!(fs::metadata(f.dir.path().join(name)).unwrap().len(), 0);
+        assert!(!f.dir.path().join(name).exists());
     }
     f.close().await;
 }

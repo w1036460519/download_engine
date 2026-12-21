@@ -1,5 +1,6 @@
 //! 每个任务一个磁盘写入者。只有阻塞工作线程等待文件锁，控制器读取不可变布局和撤权标记。
-use super::{Evidence, Identity, Manifest, layout::OwnedFile};
+use super::{Evidence, Identity, Manifest, layout::OwnedFile, parts::Parts};
+mod cross;
 use crate::{Error, Protocol, task::Ranges};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,7 +48,7 @@ impl OwnedFile {
         ))
     }
 
-    fn open_at(&self, offset: u64, write: bool) -> Result<File, Error> {
+    pub(super) fn open_at(&self, offset: u64, write: bool) -> Result<File, Error> {
         if !self.check()? {
             return Err(Error::FileChanged);
         }
@@ -72,6 +73,7 @@ struct Ledger {
     sealed: BTreeMap<u64, Unit>,
     stream_bytes: u64,
     versions: Vec<Option<Stamp>>,
+    cross_version: Option<Stamp>,
     stream_sealed: bool,
 }
 
@@ -79,6 +81,7 @@ pub(crate) struct Managed {
     bt_proof: Option<crate::integrity::ProofKind>, // 由原始任务约束，早于协议会话重新绑定生效
     written: std::sync::atomic::AtomicU64,
     pub manifest: Manifest,
+    cross: Parts,
     invalid: AtomicBool,
     ledger: std::sync::Arc<Mutex<Ledger>>,
 }
@@ -106,6 +109,7 @@ impl Managed {
         let mut manifest = self.manifest.clone();
         manifest.relocate(path)?;
         Ok(Self {
+            cross: Parts::new(&manifest),
             manifest,
             bt_proof: self.bt_proof,
             ledger: self.ledger.clone(),
@@ -119,6 +123,7 @@ impl Managed {
     }
     pub fn detached(manifest: Manifest) -> Self {
         Self {
+            cross: Parts::default(),
             manifest,
             bt_proof: None,
             invalid: true.into(),
@@ -149,16 +154,41 @@ impl Managed {
                 Ok(stamp)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let cross_version = manifest
+            .cross_file
+            .as_ref()
+            .map(OwnedFile::stamp)
+            .transpose()?;
         Ok(Self {
+            cross: Parts::new(&manifest),
             manifest,
             bt_proof,
             invalid: false.into(),
             written: Default::default(),
             ledger: std::sync::Arc::new(Mutex::new(Ledger {
                 versions,
+                cross_version,
                 ..Default::default()
             })),
         })
+    }
+
+    pub(super) fn check_versions(&self) -> Result<(), Error> {
+        let state = self.ledger.lock().map_err(|_| Error::Storage)?;
+        self.current(&state, None)
+    }
+
+    // 改选只会保留原有普通片或丢弃它。两代文件身份和版本在切换前后统一复核。
+    pub(super) fn inherit_unchanged(&self, old: &Self, unit: &Unit) -> Result<(), Error> {
+        if old.sealed_unit(unit.range.start)?.as_ref() != Some(unit)
+            || old.cross.offset(&unit.range)?.is_some()
+        {
+            return Err(Error::NotVerified);
+        }
+        let mut state = self.ledger.lock().map_err(|_| Error::Storage)?;
+        self.record_write(&mut state, unit.range.clone());
+        state.sealed.insert(unit.range.start, unit.clone());
+        Ok(())
     }
 
     pub fn revoked(&self) -> bool {
@@ -167,6 +197,16 @@ impl Managed {
 
     fn current(&self, state: &Ledger, range: Option<&Range<u64>>) -> Result<(), Error> {
         if self.revoked() {
+            return Err(Error::FileChanged);
+        }
+        if let Some(file) = &self.manifest.cross_file
+            && range
+                .map(|r| self.cross.offset(r))
+                .transpose()?
+                .is_none_or(|r| r.is_some())
+            && file.stamp().ok() != state.cross_version
+        {
+            self.invalid.store(true, Ordering::Release);
             return Err(Error::FileChanged);
         }
         // 跨界片任意一端变化都要撤权。只复核本次访问涉及的整个校验单元。
@@ -260,6 +300,18 @@ impl Managed {
         {
             return Err(Error::Conflict);
         }
+        if let Some(base) = self.cross.offset(&range)? {
+            if self
+                .manifest
+                .slices(range.clone())
+                .any(|(p, _)| !p.selected && !p.skipped)
+            {
+                return Err(Error::InvalidInput);
+            }
+            self.write_slot(&mut state, base, data)?;
+            state.written.insert(range);
+            return Ok(());
+        }
         if self
             .manifest
             .slices(range.clone())
@@ -300,8 +352,18 @@ impl Managed {
         mut consume: impl FnMut(&[u8]),
     ) -> Result<(), Error> {
         let mut bytes = [0u8; 64 * 1024];
+        if let Some(offset) = self.cross.offset(&range)? {
+            let mut file = self.slot_file()?.open_at(offset, sync)?;
+            if sync {
+                file.sync_all().map_err(|_| Error::Storage)?;
+            }
+            return read_chunks(&mut file, range.end - range.start, &mut bytes, consume);
+        }
         for (part, r) in self.manifest.slices(range) {
-            let mut reader = part
+            if part.skipped {
+                return Err(Error::NotVerified);
+            }
+            let reader = part
                 .file
                 .as_ref()
                 .map(|f| f.open_at(r.start - part.span.start, sync))
@@ -309,23 +371,16 @@ impl Managed {
             if sync && let Some(file) = &reader {
                 file.sync_all().map_err(|_| Error::Storage)?;
             }
-            if reader.is_none() {
+            if let Some(mut file) = reader {
+                read_chunks(&mut file, r.end - r.start, &mut bytes, &mut consume)?;
+            } else {
                 bytes.fill(0);
-            }
-            let mut remaining = r.end - r.start;
-            while remaining > 0 {
-                let n = remaining.min(bytes.len() as u64) as usize;
-                if let Some(file) = &mut reader {
-                    file.read_exact(&mut bytes[..n]).map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                            Error::FileChanged
-                        } else {
-                            Error::Storage
-                        }
-                    })?;
+                let mut remaining = r.end - r.start;
+                while remaining > 0 {
+                    let n = remaining.min(bytes.len() as u64) as usize;
+                    consume(&bytes[..n]);
+                    remaining -= n as u64;
                 }
-                consume(&bytes[..n]);
-                remaining -= n as u64;
             }
         }
         Ok(())
@@ -379,15 +434,24 @@ impl Managed {
         {
             return Err(Error::Conflict);
         }
+        if matches!(unit.evidence, Evidence::BtV1 { .. }) {
+            self.cross.check_unit(&unit.range, self.manifest.length)?;
+        }
+        let base = self.cross.offset(&unit.range)?;
         let mut selected = false;
         for (part, r) in self.manifest.slices(unit.range.clone()) {
             selected |= part.selected;
-            if !recover && part.file.is_some() && !state.written.contains(&r) {
+            if !recover && (part.file.is_some() || part.skipped) && !state.written.contains(&r) {
                 return Err(Error::NotVerified);
             }
         }
         if !selected {
             return Err(Error::InvalidInput);
+        }
+        if let Some(base) = base
+            && !recover
+        {
+            self.fill_padding(&mut state, base, &unit.range)?;
         }
         let piece = match unit.evidence {
             Evidence::BtV1 { piece }
@@ -454,8 +518,12 @@ impl Managed {
         {
             return Err(Error::NotVerified);
         }
+        if let Some(offset) = base {
+            self.project(&mut state, offset, &unit.range, recover)?;
+            self.current(&state, Some(&unit.range))?;
+        }
         state.sealed.insert(unit.range.start, unit.clone());
-        if recover {
+        if recover || base.is_some() {
             self.record_write(&mut state, unit.range.clone());
         }
         Ok(())
@@ -497,4 +565,25 @@ impl Managed {
         }
         Ok(None)
     }
+}
+
+fn read_chunks(
+    file: &mut File,
+    mut remaining: u64,
+    bytes: &mut [u8],
+    mut consume: impl FnMut(&[u8]),
+) -> Result<(), Error> {
+    while remaining > 0 {
+        let n = remaining.min(bytes.len() as u64) as usize;
+        file.read_exact(&mut bytes[..n]).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                Error::FileChanged
+            } else {
+                Error::Storage
+            }
+        })?;
+        consume(&bytes[..n]);
+        remaining -= n as u64;
+    }
+    Ok(())
 }

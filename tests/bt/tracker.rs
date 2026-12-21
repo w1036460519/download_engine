@@ -5,7 +5,7 @@ use download_kernel::{
     Error, Protocol,
     bt::{
         Swarm,
-        tracker::{Client, Event, Failure, Report, Session},
+        tracker::{Client, Event, Failure, Reachability, Report, Session, statuses},
     },
 };
 use std::sync::Arc;
@@ -18,6 +18,18 @@ mod endpoint_io;
 pub(super) use endpoint_io::*;
 pub(super) fn torrent(urls: &[String], private: bool) -> Torrent {
     metainfo_with_trackers(urls, private, single(b"data", 4))
+}
+
+#[test]
+fn torrent_caps_distinct_valid_trackers_across_tiers() {
+    let mut urls = vec!["http://example.org/one".to_string(); 513];
+    urls.push("udp://without-port".to_string());
+    urls.extend((1..=512).map(|i| format!("udp://example.org:{i}")));
+    let parsed = torrent(&urls, true);
+    assert!(parsed.is_private());
+    assert_eq!(parsed.trackers().len(), 512);
+    assert_eq!(parsed.trackers()[0][0].path(), "/one");
+    assert_eq!(parsed.trackers()[511][0].port(), Some(511));
 }
 
 #[test]
@@ -67,6 +79,148 @@ async fn jump(seconds: u64) {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(seconds)).await;
     tokio::time::resume();
+}
+
+#[tokio::test]
+async fn empty_public_magnet_sites_respect_each_interval_and_do_not_spin() {
+    let f = Fixture::new().await;
+    let (a, b) = (server().await, server().await);
+    let link = format!(
+        "magnet:?xt=urn:btih:{}&tr=http://{}/a&tr=http://{}/b",
+        "ab".repeat(20),
+        a.local_addr().unwrap(),
+        b.local_addr().unwrap()
+    );
+    let task = magnet::add(&f, &link, false).await;
+    let mut session = Client::new(settings())
+        .unwrap()
+        .public_magnet(&task, Swarm::V1)
+        .unwrap();
+    let long = dict(&[(b"interval", int(600)), (b"peers", bytes(&[]))]);
+    let states = || {
+        statuses(&f.h, task.id())
+            .into_iter()
+            .map(|s| s.state)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(states(), [Reachability::Unchecked; 2]);
+    let (first, _) = announce(&a, &mut session, &long).await;
+    assert_eq!(states(), [Reachability::Empty, Reachability::Unchecked]);
+    assert!(first.peers.is_empty());
+    assert!(first.next.unwrap() <= Instant::now());
+    // 未通过地址策略的对端也不算可用候选。
+    let (second, _) = announce(&b, &mut session, &response(&[192, 0, 2, 1, 0, 80])).await;
+    assert!(second.peers.is_empty());
+    assert_eq!(states(), [Reachability::Empty, Reachability::Filtered]);
+    assert!(second.next.unwrap() > Instant::now() + Duration::from_secs(55));
+    assert!(matches!(
+        session
+            .next(Instant::now() + Duration::from_millis(20))
+            .await,
+        Err(Failure::Timeout)
+    ));
+    jump(65).await;
+    let (next, head) = announce(
+        &b,
+        &mut session,
+        &response(&compact(a.local_addr().unwrap())),
+    )
+    .await;
+    assert_eq!(next.event, Event::Regular);
+    assert!(!head.contains("event=started"));
+    assert_eq!(next.peers.len(), 1);
+    assert_eq!(states(), [Reachability::Empty, Reachability::Available]);
+    let last = statuses(&f.h, task.id())[1];
+    assert_eq!((last.index, last.swarm, last.peers), (2, Swarm::V1, 1));
+    assert!(last.elapsed_ms.is_some());
+    f.h.network().network_changed().unwrap();
+    assert!(states().is_empty());
+    announce(&a, &mut session, &long).await;
+    assert_eq!(states(), [Reachability::Empty, Reachability::Unchecked]);
+    drop(session);
+    assert!(states().is_empty());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn stalled_magnet_supplements_sources_without_reannouncing_or_extending_grants() {
+    use download_kernel::bt::discovery::{Session as Discovery, Source};
+    let f = Fixture::new().await;
+    let (a, b) = (server().await, server().await);
+    let link = format!(
+        "magnet:?xt=urn:btih:{}&tr=http://{}/a&tr=http://{}/b",
+        "cd".repeat(20),
+        a.local_addr().unwrap(),
+        b.local_addr().unwrap()
+    );
+    let task = magnet::add(&f, &link, false).await;
+    let mut discovery = Discovery::public_magnet(&task, OUR);
+    discovery
+        .enable_tracker(&Client::new(settings()).unwrap(), Swarm::V1)
+        .unwrap();
+    let source = Source::Tracker(Swarm::V1);
+    let first = dict(&[
+        (b"interval", int(300)),
+        (b"peers", bytes(&compact(a.local_addr().unwrap()))),
+    ]);
+    let (r, _) = tokio::join!(
+        discovery.next(source, Instant::now() + TIME),
+        reply(&a, &first)
+    );
+    r.unwrap();
+    jump(50).await;
+    assert!(
+        timeout(
+            Duration::from_millis(25),
+            discovery.next(source, Instant::now() + TIME)
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(statuses(&f.h, task.id())[1].state, Reachability::Unchecked);
+    jump(11).await;
+    let second = response(&compact(b.local_addr().unwrap()));
+    let (r, head) = tokio::join!(
+        discovery.next(source, Instant::now() + TIME),
+        reply(&b, &second)
+    );
+    r.unwrap();
+    assert!(head.contains("event=started"));
+    assert_eq!(discovery.peers().await.unwrap().len(), 2);
+    jump(65).await;
+    let peers = discovery.peers().await.unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].address(), a.local_addr().unwrap());
+    jump(180).await;
+    assert!(discovery.peers().await.unwrap().is_empty());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn failed_tracker_records_backoff_then_recovers_without_logging_secrets() {
+    let f = Fixture::new().await;
+    let l = server().await;
+    let (task, mut session) = setup(&f, &[endpoint(&l)], false).await;
+    let attempt = session.next(Instant::now() + TIME);
+    let (result, _) = tokio::join!(attempt, reply(&l, b"d14:failure reason6:secrete"));
+    assert!(matches!(result, Err(Failure::Rejected)));
+    let report = statuses(&f.h, task.id());
+    assert_eq!(report[0].state, Reachability::Rejected);
+    let data = serde_json::to_string(&report).unwrap();
+    for secret in ["pass", "secret", "127.0.0.1", "announce"] {
+        assert!(!data.contains(secret));
+    }
+    assert!(matches!(
+        session
+            .next(Instant::now() + Duration::from_millis(20))
+            .await,
+        Err(Failure::Timeout)
+    ));
+    assert_eq!(statuses(&f.h, task.id()), report);
+    jump(16).await;
+    announce(&l, &mut session, &response(&[])).await;
+    assert_eq!(statuses(&f.h, task.id())[0].state, Reachability::Empty);
+    f.close().await;
 }
 
 #[tokio::test]
@@ -484,14 +638,7 @@ async fn partial_selection_and_padding_never_report_full_seed_or_send_completed(
         .unwrap()
         .add(
             &f.h,
-            vec![
-                f.selected("out", 3),
-                Entry::Padding(1),
-                Entry::Private {
-                    path: f.dir.path().join("unselected"),
-                    length: 4,
-                },
-            ],
+            vec![f.selected("out", 3), Entry::Padding(1), Entry::Skip(4)],
             false,
         )
         .await

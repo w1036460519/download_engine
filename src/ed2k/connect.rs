@@ -334,7 +334,7 @@ impl Task {
             epoch,
             sx,
         )?;
-        let result = session::run(self, config, stream, caps, link, peer, deadline).await;
+        let result = session::run(self, config, (stream, None), caps, link, peer, deadline).await;
         if result == Err(Ed2kError::Cancelled)
             && self
                 .h

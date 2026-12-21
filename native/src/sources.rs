@@ -45,6 +45,44 @@ fn bind(local: bool) -> SocketAddrV4 {
 }
 
 impl Sources {
+    /// 监听失败仅停用对应的入站路径。继续保留原通告端口，不能私自换端口。
+    pub async fn listen(
+        &self,
+        settings: &Settings,
+        kernel: &mut download_kernel::runtime::Runtime,
+    ) -> serde_json::Value {
+        use tokio::net::TcpListener;
+        let local = settings.loopback_only;
+        let ip = *bind(local).ip();
+        let mut bt = "disabled";
+        let mut ed = "disabled";
+        if settings.bt_inbound {
+            // TCP 与 UDP 使用同一个通告端口号，绑定失败互不影响。
+            if let Some(cfg) = &self.public {
+                let _ = kernel.listen_bt_utp(cfg.clone()).await;
+            }
+            bt = "unavailable";
+            if let (Some(cfg), Some(port)) = (&self.public, settings.bt_port)
+                && let Ok(socket) = TcpListener::bind((ip, port.get())).await
+                && kernel
+                    .listen_bt(socket, cfg.clone(), Arc::new(move |a| allowed(local, a)))
+                    .is_ok()
+            {
+                bt = "listening";
+            }
+        }
+        if settings.ed2k_inbound {
+            ed = "unavailable";
+            if let Some(cfg) = &self.ed2k
+                && let Ok(socket) = TcpListener::bind((ip, cfg.connection.port.get())).await
+                && kernel.listen_ed2k(socket, cfg.clone()).await.is_ok()
+            {
+                ed = "listening";
+            }
+        }
+        serde_json::json!({"bt":bt,"ed2k":ed})
+    }
+
     pub fn new(s: &Settings) -> Result<Self, i32> {
         let mut sources = Self {
             public: None,
@@ -63,7 +101,12 @@ impl Sources {
                 peer: peer.clone(),
             })
             .map_err(|_| -3)?;
-            let utp = Arc::new(BtUtp::new(bind(local).into(), peer.clone()));
+            let utp = BtUtp::after_tcp(bind(local).into(), peer.clone());
+            let utp = Arc::new(if s.bt_inbound {
+                utp.prefer_port(port)
+            } else {
+                utp
+            });
             let config = |private: bool| {
                 Arc::new(BtConfig {
                     connection: bt::Config {
@@ -173,9 +216,10 @@ pub async fn torrent(path: PathBuf) -> Result<Torrent, Error> {
     .map_err(|_| Error::Closed)?
 }
 
-pub fn entries(meta: &Torrent, outputs: Vec<PathBuf>) -> Result<Vec<Entry>, Error> {
+pub fn entries(meta: &Torrent, outputs: Vec<Option<PathBuf>>) -> Result<Vec<Entry>, Error> {
     if outputs.len() != meta.files().iter().filter(|f| !f.padding).count()
-        || outputs.iter().any(|p| !p.is_absolute())
+        || outputs.iter().all(Option::is_none)
+        || outputs.iter().flatten().any(|p| !p.is_absolute())
     {
         return Err(Error::InvalidInput);
     }
@@ -185,12 +229,14 @@ pub fn entries(meta: &Torrent, outputs: Vec<PathBuf>) -> Result<Vec<Entry>, Erro
         .map(|file| {
             Ok(if file.padding {
                 Entry::Padding(file.length)
-            } else {
+            } else if let Some(path) = paths.next().ok_or(Error::InvalidInput)? {
                 Entry::Selected {
-                    path: paths.next().ok_or(Error::InvalidInput)?,
+                    path,
                     length: file.length,
                     share: true,
                 }
+            } else {
+                Entry::Skip(file.length)
             })
         })
         .collect()

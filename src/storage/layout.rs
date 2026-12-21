@@ -16,9 +16,14 @@ pub enum Layout {
     Stream(PathBuf),
     /// 按逻辑顺序排列。仅 BT 支持多个条目、私有分片区及虚拟填充。
     Files(Vec<Entry>),
+    /// BT 协议布局。片长和原始文件顺序共同决定整片文件的槽位。
+    Torrent {
+        piece_length: u32,
+        entries: Vec<Entry>,
+    },
 }
 
-/// 使用绝对路径。私有分片区使用专门的暂存路径，禁止传入未选文件的用户路径。
+/// BT 种子按原始文件顺序传入 Selected、Skip 与显式的 Padding。仅选中文件需要绝对路径。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Entry {
     Selected {
@@ -29,7 +34,9 @@ pub enum Entry {
     Private {
         path: PathBuf,
         length: u64,
-    }, // 跨界片校验所需的私有稀疏文件
+    }, // 仅适用于底层 Files 布局，Torrent 不接受逐文件暂存路径
+    /// 未选的真实文件，保留逻辑位置但不创建文件。
+    Skip(u64),
     Padding(u64), // 逻辑零字节，不创建文件
 }
 
@@ -37,6 +44,8 @@ pub enum Entry {
 pub(crate) struct Part {
     pub span: Range<u64>,
     pub file: Option<OwnedFile>,
+    #[serde(default)]
+    pub skipped: bool,
     pub selected: bool,
     pub share: bool,
 }
@@ -53,6 +62,11 @@ pub(crate) struct Manifest {
     pub bt_binding: Option<String>, // 磁力来源与种子的完整内容标识分别保存
     pub layout: Layout,
     pub parts: Vec<Part>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_file: Option<OwnedFile>,
+    // 取消选择不会删除已有用户文件。再次选中同一路径必须同时核实原身份和分享授权。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub retained: std::collections::BTreeMap<usize, (OwnedFile, bool)>,
     pub selected: u64,
     pub length: u64,
 }
@@ -66,7 +80,12 @@ struct Plan {
 impl Layout {
     fn plan(&self, protocol: Protocol) -> Result<Plan, Error> {
         let entries = match self {
-            Layout::Files(entries) => {
+            Layout::Torrent { piece_length, .. }
+                if protocol != Protocol::Bt || *piece_length == 0 =>
+            {
+                return Err(Error::InvalidInput);
+            }
+            Layout::Files(entries) | Layout::Torrent { entries, .. } => {
                 if !entries.iter().any(|e| matches!(e, Entry::Selected { .. })) {
                     return Err(Error::InvalidInput);
                 }
@@ -97,6 +116,13 @@ impl Layout {
                     true,
                     *share && protocol != Protocol::Http,
                 ),
+                Entry::Skip(n) if matches!(self, Layout::Torrent { .. }) => {
+                    (None, *n, false, false)
+                }
+                Entry::Skip(_) => return Err(Error::InvalidInput),
+                Entry::Private { .. } if matches!(self, Layout::Torrent { .. }) => {
+                    return Err(Error::InvalidInput);
+                }
                 Entry::Private { path, length } => (Some(path), *length, false, false),
                 Entry::Padding(n) => (None, *n, false, false),
             };
@@ -109,11 +135,17 @@ impl Layout {
                 Part {
                     span: start..end,
                     file: None,
+                    skipped: matches!(entry, Entry::Skip(_)),
                     selected: chosen,
                     share,
                 },
             ));
             start = end;
+        }
+        if let Layout::Torrent { piece_length, .. } = self
+            && start.div_ceil(u64::from(*piece_length)) > u64::from(u32::MAX)
+        {
+            return Err(Error::InvalidInput);
         }
         let (length, selected) = if matches!(self, Self::Stream(_)) {
             (0, 0)
@@ -143,11 +175,25 @@ impl Manifest {
         }
         for (actual, (path, expected)) in self.parts.iter().zip(plan.parts) {
             if actual.span != expected.span
+                || actual.skipped != expected.skipped
                 || actual.selected != expected.selected
                 || actual.share != expected.share
                 || actual.file.is_some() != path.is_some()
                 || actual.file.as_ref().is_some_and(|f| !f.path.is_absolute())
             {
+                return Err(Error::InvalidStore);
+            }
+        }
+        if self.cross_file.is_some() != !self.cross_index().is_empty()
+            || self
+                .cross_file
+                .as_ref()
+                .is_some_and(|f| !f.path.is_absolute())
+        {
+            return Err(Error::InvalidStore);
+        }
+        for (i, (file, _)) in &self.retained {
+            if !self.parts.get(*i).is_some_and(|p| p.skipped) || !file.path.is_absolute() {
                 return Err(Error::InvalidStore);
             }
         }
@@ -176,6 +222,7 @@ impl Manifest {
     pub fn create(
         layout: Layout,
         protocol: Protocol,
+        id: crate::TaskId,
         check_path: impl Fn(&std::path::Path) -> Result<(), Error>,
     ) -> Result<Self, Error> {
         let Plan {
@@ -192,6 +239,8 @@ impl Manifest {
                 bt_binding: None,
                 layout,
                 parts: vec![part],
+                retained: Default::default(),
+                cross_file: None,
                 selected,
                 length,
             });
@@ -224,17 +273,39 @@ impl Manifest {
             }
             created.push(part);
         }
-        Ok(Self {
+        let mut result = Self {
             bt_binding: None,
             layout,
             parts: created,
+            retained: Default::default(),
+            cross_file: None,
             selected,
             length,
-        })
+        };
+        if !result.cross_index().is_empty() {
+            match result.create_parts(id, check_path) {
+                Ok(file) => result.cross_file = Some(file),
+                Err(error) => {
+                    for file in result.files() {
+                        let _ = file.unlink_empty();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn files(&self) -> impl Iterator<Item = &OwnedFile> {
-        self.parts.iter().filter_map(|p| p.file.as_ref())
+        self.parts
+            .iter()
+            .filter_map(|p| p.file.as_ref())
+            .chain(self.cross_file.as_ref())
+    }
+
+    pub(super) fn claims(&self) -> impl Iterator<Item = &OwnedFile> {
+        self.files()
+            .chain(self.retained.values().map(|(file, _)| file))
     }
 
     pub fn slices(&self, range: Range<u64>) -> impl Iterator<Item = (&Part, Range<u64>)> {
@@ -249,13 +320,14 @@ impl Manifest {
     }
 
     pub fn eligible(&self, range: Range<u64>) -> bool {
-        self.slices(range)
-            .all(|(part, _)| part.file.is_none() || (part.selected && part.share))
+        self.slices(range).all(|(part, _)| {
+            (!part.skipped && part.file.is_none()) || (part.selected && part.share)
+        })
     }
 }
 
 impl OwnedFile {
-    fn numbered(
+    pub(super) fn numbered(
         path: PathBuf,
         check: impl Fn(&std::path::Path) -> Result<(), Error>,
     ) -> Result<Self, Error> {
@@ -282,7 +354,7 @@ impl OwnedFile {
         Err(Error::Conflict)
     }
 
-    fn create(path: PathBuf) -> Result<Self, Error> {
+    pub(super) fn create(path: PathBuf) -> Result<Self, Error> {
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]

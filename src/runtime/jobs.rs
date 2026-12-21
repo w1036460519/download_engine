@@ -58,6 +58,19 @@ impl<S: Status> Default for Jobs<S> {
 }
 
 impl<S: Status> Jobs<S> {
+    pub fn active(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+
+    pub fn matching<'a>(
+        &'a self,
+        config: &'a Arc<S::Config>,
+    ) -> impl Iterator<Item = &'a S::Observer> {
+        self.tasks
+            .values()
+            .filter_map(move |(active, t)| Arc::ptr_eq(active, config).then_some(t))
+    }
+
     pub async fn prune(&mut self, h: &EngineHandle) -> Result<(), Error> {
         if !self.failed.is_empty() {
             let ids: std::collections::HashSet<_> = h.task_ids().await?.into_iter().collect();

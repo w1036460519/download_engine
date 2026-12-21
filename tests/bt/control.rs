@@ -284,3 +284,57 @@ pub(super) async fn throttle(f: &Fixture, direction: download_kernel::Direction)
     bw.set_control(direction, budget).unwrap();
     tokio::time::resume();
 }
+
+#[tokio::test]
+async fn keepalive_refreshes_idle_but_cannot_extend_a_block_request() {
+    // 分段推进时钟，真实回环套接字收发时恢复时钟。
+    async fn advance() {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(1300)).await;
+        tokio::time::resume();
+    }
+
+    let f = Fixture::new().await;
+    let t = f.task(b"abcd", 4).await;
+    let (mut s, job) = outbound_with(
+        &t,
+        Config {
+            idle_timeout: Duration::from_secs(2),
+            ..config()
+        },
+    )
+    .await;
+    assert_eq!(read(&mut s).await, [5, 0]);
+    send(&mut s, &[5, 0x80]).await;
+    assert_eq!(read(&mut s).await, [2]);
+    let bw = f.h.bandwidth();
+    for pending in [false, true] {
+        let before = bw.bt_traffic();
+        advance().await;
+        send(&mut s, &[]).await;
+        timeout(Duration::from_millis(500), async {
+            while bw.bt_traffic().peer_tcp.received < before.peer_tcp.received + 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let after = bw.bt_traffic();
+        assert_eq!(after.peer_tcp.received, before.peer_tcp.received + 4);
+        assert_eq!(after.peer_tcp.sent, before.peer_tcp.sent);
+        assert_eq!(after.body, Default::default());
+        advance().await;
+        if !pending {
+            send(&mut s, &[1]).await;
+            assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
+        }
+    }
+    assert_eq!(
+        timeout(Duration::from_millis(500), job)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(BtError::Timeout)
+    );
+    f.close().await;
+}

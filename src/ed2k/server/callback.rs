@@ -1,9 +1,10 @@
 //! High ID 请求同服 Low ID 回连。服务器只转达四字节 ID，不会回显本地的尝试编号。
 use super::{Catalog, Endpoint, Peer, Session, Tracking, catalog::Index};
+use crate::ed2k::inbound::Pending;
 use crate::{
     Error, TaskId,
     ed2k::{Config, Ed2kError, Hash, Result, callback, hello, sources},
-    network::{CallbackAttempt, ChannelLease, NetworkError, Path, Route},
+    network::{AttemptId, CallbackAttempt, ChannelLease, NetworkError, Path, Route},
 };
 use std::{
     collections::HashMap,
@@ -129,20 +130,22 @@ impl Registration<'_> {
         config: Config,
         main: &ChannelLease,
         attempt: &CallbackAttempt,
-        incoming: impl Future<Output = io::Result<TcpStream>>,
+        incoming: impl Future<Output = io::Result<Pending>>,
     ) -> Result<(crate::ed2k::obfuscation::Socket, hello::Capabilities)> {
         let request = &self.request;
         let catalog = &self.tracking.catalog;
         request.wait(catalog, true).await?;
         let stream = incoming.await?;
-        let SocketAddr::V4(remote) = stream.peer_addr()? else {
+        let SocketAddr::V4(remote) = stream.socket.tcp().peer_addr()? else {
             return Err(NetworkError::Policy.into());
         };
         let Endpoint::LowId { port, .. } = request.peer.endpoint() else {
             return Err(Ed2kError::Handshake);
         };
         let advertised = SocketAddrV4::new(*remote.ip(), port);
-        if stream.local_addr()?.port() != config.port.get() || !sources::valid(advertised) {
+        if stream.socket.tcp().local_addr()?.port() != config.port.get()
+            || !sources::valid(advertised)
+        {
             return Err(NetworkError::Policy.into());
         }
         let authorize = || {
@@ -155,7 +158,7 @@ impl Registration<'_> {
         let h = &self.tracking.task.h;
         let permit = h.network().inbound(remote.into(), Some(attempt.id()))?;
         let revoked = permit.cancellation();
-        let mut stream = crate::ed2k::obfuscation::Socket::new(stream);
+        let mut stream = stream;
         let bw = h.bandwidth();
         let caps = tokio::select! {
             biased;
@@ -169,7 +172,7 @@ impl Registration<'_> {
             return Err(Ed2kError::Cancelled);
         }
         callback::commit(permit, main, route(request.session))?;
-        Ok((stream, caps))
+        Ok((stream.socket, caps))
     }
 }
 
@@ -237,6 +240,19 @@ impl Tracking {
         deadline: Instant,
         incoming: impl Future<Output = io::Result<TcpStream>>,
     ) -> Result<()> {
+        self.callback_via(peer, config, deadline, |_| async {
+            incoming.await.map(Pending::raw)
+        })
+        .await
+    }
+
+    pub(crate) async fn callback_via<F: Future<Output = io::Result<Pending>>>(
+        &self,
+        peer: &Peer,
+        config: Config,
+        deadline: Instant,
+        incoming: impl FnOnce(AttemptId) -> F,
+    ) -> Result<()> {
         self.identity(config)?;
         if deadline <= Instant::now() {
             return Err(Ed2kError::Timeout);
@@ -278,7 +294,7 @@ impl Tracking {
             _ = self.cancel.cancelled() => Err(Ed2kError::Cancelled),
             _ = tokio::time::sleep_until(request.until) => Err(Ed2kError::Timeout),
             _ = request.wait(&self.catalog, false) => Err(Ed2kError::Cancelled),
-            result = registration.accept(config, &link.main, &attempt, incoming) => result,
+            result = registration.accept(config, &link.main, &attempt, incoming(attempt.id())) => result,
         };
         let (stream, caps) = callback::finish(attempt, request.sent.get().is_some(), result)?;
         // 保留登记直到本轮文件会话结束，同一 Low ID 不会同时为两个文件申请回连。

@@ -85,12 +85,7 @@ impl Network {
     pub(crate) fn peer_candidates(&self, protocol: Protocol) -> Result<(u64, usize)> {
         let s = self.inner.lock().unwrap();
         let limits = s.limits()?;
-        let paused = match protocol {
-            Protocol::Bt => s.bt_paused,
-            Protocol::Ed2k => s.ed2k_paused,
-            Protocol::Http => return Err(NetworkError::Policy),
-        };
-        if !s.policy.p2p || s.policy.proxy.is_some() || paused {
+        if !s.policy.p2p || s.policy.proxy.is_some() || s.peer_paused(protocol) {
             return Err(NetworkError::Policy);
         }
         Ok((s.epoch, limits.sources))
@@ -212,6 +207,9 @@ impl Network {
         let mut s = self.inner.lock().unwrap();
         if s.bt_paused != paused {
             s.bt_paused = paused;
+            if paused {
+                s.revoke_handshakes(Protocol::Bt);
+            }
             s.bt_generation = s.bt_generation.wrapping_add(1);
         }
     }
@@ -237,6 +235,14 @@ impl Network {
 }
 
 impl State {
+    pub(super) fn peer_paused(&self, protocol: Protocol) -> bool {
+        match protocol {
+            Protocol::Bt => self.bt_paused,
+            Protocol::Ed2k => self.ed2k_paused,
+            Protocol::Http => true,
+        }
+    }
+
     pub(super) fn invalidate_hints(&mut self, target: Target) {
         self.hints.retain(|&task, token| {
             if target.matches(task, Protocol::Ed2k) {
@@ -273,7 +279,7 @@ impl DhtLease {
         socket: &tokio::net::UdpSocket,
         packet: &[u8],
         addr: SocketAddr,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<usize> {
         let state = self.net.inner.lock().unwrap();
         if state.bt_paused
             || state.bt_generation != generation
@@ -282,7 +288,7 @@ impl DhtLease {
         {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        socket.try_send_to(packet, addr).map(|_| ())
+        socket.try_send_to(packet, addr)
     }
 }
 

@@ -4,6 +4,7 @@ mod callback;
 mod connect;
 mod hello;
 mod ident;
+pub(crate) mod inbound;
 pub mod kad;
 mod link;
 mod obfuscation;

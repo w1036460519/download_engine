@@ -1,9 +1,12 @@
 //! 一个实例只有一个调度循环。暂停保留通告时钟，换网重建授权，元数据绑定保留原会话。
-use super::{Approval, Bound, BtConfig, BtState, Status, peers::Peers};
+use super::{
+    Approval, Bound, BtConfig, BtState, Status,
+    peers::{Key, Peers, Transport},
+};
 use crate::{
     Download, EngineHandle, Error, TaskId,
     bt::{
-        BtError, Metadata, Swarm, dht,
+        BtError, Metadata, Swarm, bt_log, dht,
         discovery::{Failure, Session, Source},
         tracker,
     },
@@ -29,14 +32,27 @@ struct Context {
 
 impl Context {
     fn publish(&self, state: BtState) {
-        self.status.send_if_modified(|s| {
+        if self.status.send_if_modified(|s| {
             let changed = s.state != state;
             s.state = state;
             changed
-        });
+        }) {
+            bt_log!("task.state task={} state={state:?}", self.id.1);
+        }
     }
 
     fn error(&self, error: Failure) {
+        if self.status.borrow().last_error != Some(error) {
+            if let Peer(BtError::Network(NetworkError::RetryAt(at))) = error {
+                bt_log!(
+                    "peer.backoff task={} retry_ms={}",
+                    self.id.1,
+                    at.saturating_duration_since(Instant::now()).as_millis()
+                );
+            } else {
+                bt_log!("task.error task={} error={error:?}", self.id.1);
+            }
+        }
         self.status.send_modify(|s| s.last_error = Some(error));
     }
 
@@ -180,7 +196,7 @@ impl Driver {
 
     pub(super) async fn run(mut self) -> BtState {
         let stop = self.stop.clone();
-        tokio::select! {
+        let state = tokio::select! {
             biased;
             _ = stop.cancelled() => {
                 // 主动退出仅给已启动的站点一次有限的停止机会，不为未启动的来源拨号。
@@ -196,7 +212,9 @@ impl Driver {
                 Ok(()) | Err(Peer(BtError::Kernel(Error::Missing))) => BtState::Removed,
                 Err(e) => BtState::Failed(e),
             }
-        }
+        };
+        bt_log!("task.exit task={} state={state:?}", self.context.id.1);
+        state
     }
 
     async fn drive(&mut self) -> Result<()> {
@@ -204,12 +222,14 @@ impl Driver {
         let mut changed = Changes::new(&ctx.h);
         let mut epoch = ctx.h.network().epoch();
         let mut metadata = None;
+        let mut preferred = None;
         loop {
             let state = ctx.state().await?;
             if state == BtState::Removed {
                 return Ok(());
             }
             if epoch != ctx.h.network().epoch() || state == BtState::Completed {
+                preferred = None;
                 self.session = self.bound.session(&ctx.config);
                 epoch = ctx.h.network().epoch();
             }
@@ -221,6 +241,11 @@ impl Driver {
                 };
                 match bind(&mut self.session, ctx, &mut metadata, approval.entries).await {
                     Ok(task) => {
+                        bt_log!(
+                            "layout.bound task={} entries={}",
+                            ctx.id.1,
+                            task.torrent().files().len()
+                        );
                         self.bound = Bound::Files(task);
                         ctx.status.send_modify(|s| {
                             s.metadata = None;
@@ -258,11 +283,27 @@ impl Driver {
                     Ok(false) => {}
                 }
             }
-            let result =
-                Self::active(ctx, &self.bound, &mut self.session, epoch, &mut changed).await;
+            let result = Self::active(
+                ctx,
+                &self.bound,
+                &mut self.session,
+                epoch,
+                &mut changed,
+                &mut preferred,
+            )
+            .await;
             match result {
                 Ok(Some(m)) => {
                     let bytes = m.shared_bytes();
+                    let files = m.torrent().files();
+                    bt_log!(
+                        "metadata.verified task={} bytes={} files={} padding={} piece_bytes={}",
+                        ctx.id.1,
+                        bytes.len(),
+                        files.iter().filter(|f| !f.padding).count(),
+                        files.iter().filter(|f| f.padding).count(),
+                        m.torrent().piece_length()
+                    );
                     metadata = Some(m);
                     ctx.status.send_modify(|s| {
                         s.metadata = Some(bytes);
@@ -288,14 +329,25 @@ impl Driver {
         session: &mut Session,
         epoch: u64,
         changed: &mut Changes,
+        preferred: &mut Option<Key>,
     ) -> Result<Option<Metadata>> {
         ctx.activate(bound, session).await?;
-        let utp = match &ctx.config.utp {
-            Some(utp) => Some(utp.endpoint(&ctx.h).await.map_err(Peer)?),
-            None => None,
+        let transport = match &ctx.config.utp {
+            Some(port) if port.tcp_first => {
+                Transport::TcpFirst(port.clone(), Arc::new(ctx.h.clone()))
+            }
+            Some(port) => Transport::Utp(port.endpoint(&ctx.h).await.map_err(Peer)?),
+            None => Transport::Tcp,
         };
         let mut live = session.live().map_err(Peer)?;
-        let mut peers = Peers::new(ctx.limits, epoch, utp, matches!(bound, Bound::Pending(_)));
+        let mut peers = Peers::new(
+            ctx.id,
+            ctx.limits,
+            epoch,
+            transport,
+            matches!(bound, Bound::Pending(_)),
+            preferred,
+        );
         loop {
             let state = ctx.state().await?;
             if ctx.h.network().epoch() != epoch {
@@ -316,7 +368,7 @@ impl Driver {
             let wake = match state {
                 BtState::Resolving | BtState::Downloading | BtState::Seeding => {
                     ctx.publish(state);
-                    peers.fill(&live, &ctx.config)
+                    peers.fill(&live, &ctx.config, &ctx.h)
                 }
                 // 已启动的站点按协议顺序通告 completed、stopped。停止期间不再发起新拨号。
                 BtState::Completed if live.has_tracker() || peers.busy() => {

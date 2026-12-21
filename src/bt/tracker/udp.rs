@@ -70,7 +70,9 @@ impl Datagram<'_> {
                     if expires.is_some_and(|t| Instant::now() >= t) {
                         return Err(std::io::ErrorKind::TimedOut.into());
                     }
-                    self.socket.try_send(request).map(|_| ())
+                    self.socket
+                        .try_send(request)
+                        .map(|n| self.budget.sockets.tracker_udp.sent(n))
                 })
                 .await;
             match sent {
@@ -87,6 +89,7 @@ impl Datagram<'_> {
             }
             while let Ok(result) = timeout_at(until, self.socket.recv(&mut data)).await {
                 let n = result?;
+                self.budget.sockets.tracker_udp.received(n);
                 self.budget
                     .control_message(Download, n.max(1), self.cancel, || Ok(()))
                     .await?;

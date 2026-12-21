@@ -226,7 +226,7 @@ impl<'a> Channel<'a> {
     async fn respond(
         &mut self,
         prefix: &Hash,
-        hashes: [Option<Hash>; 2],
+        hashes: impl IntoIterator<Item = Option<Hash>> + Send,
         payload: Payload,
     ) -> Result<()> {
         let secret = self.secret(Some(prefix)).await?;
@@ -258,7 +258,7 @@ impl<'a> Channel<'a> {
         &mut self,
         local: &Hello,
         incoming: bool,
-        hashes: [Option<Hash>; 2],
+        hashes: impl IntoIterator<Item = Option<Hash>> + Send,
         config: Encryption,
     ) -> Result<Hello> {
         let mut remote = [0; 68];

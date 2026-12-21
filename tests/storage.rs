@@ -14,6 +14,8 @@ use tokio::{task::JoinHandle, time::Instant};
 
 #[path = "storage/evidence.rs"]
 mod evidence;
+#[path = "storage/parts.rs"]
+mod parts;
 #[path = "storage/recovery.rs"]
 mod recovery;
 

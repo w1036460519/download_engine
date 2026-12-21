@@ -34,6 +34,7 @@ pub(super) struct Connection {
     pub cancel: CancellationToken,
 }
 pub(super) struct Admission {
+    pub protocol: Option<Protocol>, // 共享端口在文件握手前也要响应协议暂停
     pub address: SocketAddr,
     pub callback: Option<AttemptId>,
     pub deadline: Instant,
@@ -321,10 +322,23 @@ impl Network {
 
     /// 入站握手前申请物理连接许可。仅匹配本网络在途 ED2K 回调的请求可用预留名额。
     pub fn inbound(&self, address: SocketAddr, callback: Option<AttemptId>) -> Result<Incoming> {
+        self.inbound_for(address, callback, None)
+    }
+
+    pub(crate) fn inbound_for(
+        &self,
+        address: SocketAddr,
+        callback: Option<AttemptId>,
+        protocol: Option<Protocol>,
+    ) -> Result<Incoming> {
         let mut s = self.inner.lock().unwrap();
         let l = s.limits()?;
         s.sweep();
-        if !address_ok(address) || !s.policy.p2p || s.policy.proxy.is_some() {
+        if protocol.is_some_and(|p| s.peer_paused(p))
+            || !address_ok(address)
+            || !s.policy.p2p
+            || s.policy.proxy.is_some()
+        {
             return Err(NetworkError::Policy);
         }
         let mut deadline = Instant::now() + l.attempt_timeout;
@@ -354,6 +368,7 @@ impl Network {
         s.incoming.insert(
             id,
             Admission {
+                protocol,
                 address,
                 callback,
                 deadline,
@@ -371,6 +386,16 @@ impl Network {
 }
 
 impl State {
+    pub(super) fn revoke_handshakes(&mut self, protocol: Protocol) {
+        self.incoming.retain(|_, pending| {
+            if pending.protocol == Some(protocol) {
+                pending.cancel.cancel();
+                return false;
+            }
+            true
+        });
+    }
+
     pub(super) fn cancel_where(&mut self, matches: impl Fn(&Stream) -> bool) {
         for u in self.streams.values().filter(|u| matches(u)) {
             u.cancel.cancel();

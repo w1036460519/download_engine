@@ -90,7 +90,7 @@ impl Worker {
                 let layout = layout.clone();
                 let disk = self
                     .database(Change::Stable, move |db| {
-                        db.create_layout(op, layout, &key, Some(fingerprint))
+                        db.create_layout(op, task, layout, &key, Some(fingerprint))
                     })
                     .await?;
                 self.engine.attach(task, disk)?;
@@ -117,7 +117,7 @@ impl Worker {
                 let op = pending.id;
                 let disk = self
                     .database(Change::Stable, move |db| {
-                        db.create_layout(op, layout, &layout_key, None)
+                        db.create_layout(op, TaskId(op.0, op.1), layout, &layout_key, None)
                     })
                     .await?;
                 let id = TaskId(pending.id.0, pending.id.1);
@@ -146,6 +146,35 @@ impl Worker {
                             .map(|_| TaskId(pending.id.0, pending.id.1)),
                     )
                     .map(Outcome::Added);
+            }
+            Command::SelectBt { task, ref outputs } => {
+                if !started {
+                    self.engine.begin_selection(task)?;
+                }
+                if self.network.stop(Target::Task(task), false)
+                    || self.scheduler.active(Target::Task(task), false)
+                {
+                    return Err(Error::Draining);
+                }
+                let state = self.saved(task)?;
+                let previous = self
+                    .engine
+                    .current_disk(task)
+                    .cloned()
+                    .ok_or(Error::InvalidStore)?;
+                let outputs = outputs.clone();
+                let op = pending.id;
+                let result = self
+                    .database(Change::State(Target::Task(task)), move |db| {
+                        db.reselect(op, state, &previous, outputs)
+                    })
+                    .await;
+                let error = result.as_ref().err().copied();
+                self.engine.end_selection(task, result.ok())?;
+                self.changed.notify_one();
+                if let Some(e) = error {
+                    return Err(e);
+                }
             }
             Command::Pause(target) => {
                 if !started {
@@ -227,13 +256,20 @@ impl Worker {
                 }
                 result?;
             }
-            Command::Purge(id) => {
-                self.store.as_ref().ok_or(Error::Unsupported)?;
-                if !started {
+            Command::Purge(id) | Command::Remove(id) => {
+                let purge = matches!(command, Command::Purge(_));
+                if !purge && self.engine.purging(id) {
+                    return Err(Error::Deleting);
+                }
+                if purge && !started {
+                    self.store.as_ref().ok_or(Error::Unsupported)?;
                     self.engine.begin_purge(id)?;
                     let state = self.saved(id)?;
                     self.database(Change::State(Target::Task(id)), move |db| db.save(&[state]))
                         .await?;
+                }
+                if !purge {
+                    self.engine.begin_remove(id)?;
                 }
                 if self.network.stop(Target::Task(id), false)
                     || self.scheduler.active(Target::Task(id), false)
@@ -248,10 +284,16 @@ impl Worker {
                         }
                         Err(_) => return Err(Error::Storage),
                     }
-                } else {
+                } else if purge || self.engine.has_parts(id) {
                     let state = self.saved(id)?;
                     let plan = self
-                        .database(Change::State(Target::Task(id)), move |db| db.cleanup(state))
+                        .database(Change::State(Target::Task(id)), move |db| {
+                            if purge {
+                                db.cleanup(state)
+                            } else {
+                                db.cleanup_parts(state)
+                            }
+                        })
                         .await?;
                     // 即使控制器被中止，也不可让另一个实例在旧清理作业退出前重开任务库。
                     let owner = self.store.clone().ok_or(Error::Unsupported)?;
@@ -259,18 +301,6 @@ impl Worker {
                         let _owner = owner;
                         plan.run()
                     }));
-                    return Err(Error::Draining);
-                }
-                self.engine.remove(id)?;
-                self.network.forget(id);
-                self.scheduler.forget(id);
-            }
-            Command::Remove(id) => {
-                if self.engine.purging(id) {
-                    return Err(Error::Deleting);
-                }
-                if self.network.stop(Target::Task(id), false) {
-                    self.engine.begin_remove(id)?;
                     return Err(Error::Draining);
                 }
                 self.engine.remove(id)?;

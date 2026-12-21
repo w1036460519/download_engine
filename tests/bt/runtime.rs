@@ -13,9 +13,11 @@ use tracker::{compact, endpoint, reply, response, server};
 #[path = "../common/runtime.rs"]
 mod app;
 use app::command;
-async fn open(dir: &TempDir) -> Runtime {
+pub(crate) async fn open(dir: &TempDir) -> Runtime {
+    let mut limits = common::limits();
+    limits.inbound = 4;
     let config = app::settings(
-        common::limits(),
+        limits,
         WindowConfig {
             requests: 16,
             task_requests: 8,
@@ -28,7 +30,7 @@ async fn open(dir: &TempDir) -> Runtime {
     );
     Runtime::open_trial(config, dir.path()).await.unwrap()
 }
-fn settings() -> BtConfig {
+pub(crate) fn settings() -> BtConfig {
     BtConfig {
         connection: config(),
         tracker: Some(Client::new(tracker::settings()).unwrap()),
@@ -38,7 +40,7 @@ fn settings() -> BtConfig {
         session_timeout: TIME,
     }
 }
-fn files(dir: &TempDir, length: u64) -> Vec<Entry> {
+pub(crate) fn files(dir: &TempDir, length: u64) -> Vec<Entry> {
     vec![Entry::Selected {
         path: dir.path().join("out"),
         length,
@@ -51,7 +53,7 @@ fn source(dir: &TempDir, site: &TcpListener, private: bool) -> BtSource {
         entries: files(dir, 4),
     }
 }
-async fn wait(task: &mut BtTask, state: BtState) {
+pub(crate) async fn wait(task: &mut BtTask, state: BtState) {
     let result = timeout(
         TIME,
         task.wait_for(|s| *s == state || matches!(s, BtState::Failed(_))),
@@ -97,7 +99,7 @@ async fn download(s: &mut TcpStream) {
     assert_eq!(read(s).await, [4, 0, 0, 0, 0]);
     assert_eq!(read(s).await, [3]);
 }
-async fn finished(site: &TcpListener) {
+pub(crate) async fn finished(site: &TcpListener) {
     let head = reply(site, &response(&[])).await;
     assert!(
         head.contains("event=completed")
@@ -106,9 +108,36 @@ async fn finished(site: &TcpListener) {
         "{head}"
     );
 }
-async fn stopped(site: &TcpListener) {
+pub(crate) async fn stopped(site: &TcpListener) {
     let head = reply(site, &response(&[])).await;
     assert!(head.contains("event=stopped"), "{head}");
+}
+
+#[tokio::test]
+async fn tcp_download_does_not_require_a_free_udp_port() {
+    let occupied = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let (site, remote) = (server().await, server().await);
+    let cfg = BtConfig {
+        utp: Some(Arc::new(download_kernel::runtime::BtUtp::after_tcp(
+            occupied.local_addr().unwrap(),
+            Arc::new(|a| a.ip().is_loopback()),
+        ))),
+        ..settings()
+    };
+    let mut task = app
+        .add_bt(source(&dir, &site, true), Arc::new(cfg), false)
+        .await
+        .unwrap();
+    announce(&site, &remote).await;
+    let hash = tracker::torrent(&[endpoint(&site)], true).info_hash();
+    let mut s = socket(&remote, hash).await;
+    download(&mut s).await;
+    finished(&site).await;
+    wait(&mut task, BtState::Seeding).await;
+    let (result, ()) = tokio::join!(app.shutdown(), stopped(&site));
+    result.unwrap();
 }
 
 #[tokio::test]
@@ -266,6 +295,73 @@ async fn gates_reuse_announce_until_network_rotation_and_removal_blocks_late_res
     ));
     assert!(app.management().task_ids().await.unwrap().is_empty());
     app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pasted_magnet_downloads_from_next_tracker_after_empty_announce() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let (empty, site) = (server().await, server().await);
+    let (mut stalled, mut peer) = (server().await, server().await);
+    if stalled.local_addr().unwrap() > peer.local_addr().unwrap() {
+        std::mem::swap(&mut stalled, &mut peer);
+    }
+    let raw = single(b"data", 4);
+    let info = &raw[7..raw.len() - 1];
+    let hash: [u8; 20] = Sha1::digest(info).into();
+    let link = format!(
+        r"magnet:?xt=urn:btih:{}&dn=33&tr=http\://{}/a&tr=udp\://example.org/announce&tr=http\://{}/b",
+        hex::encode(hash),
+        empty.local_addr().unwrap(),
+        site.local_addr().unwrap()
+    );
+    let mut task = app
+        .add_bt(
+            BtSource::PublicMagnet {
+                magnet: Magnet::parse(&link).unwrap(),
+                directory: dir.path().into(),
+            },
+            Arc::new(settings()),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(
+        reply(&empty, &response(&[]))
+            .await
+            .contains("event=started")
+    );
+    let mut list = compact(stalled.local_addr().unwrap());
+    list.extend(compact(peer.local_addr().unwrap()));
+    assert!(reply(&site, &response(&list)).await.contains("left=1&"));
+    // 排在前面的节点不回复握手，后面的节点仍能提供完整元数据。
+    let (mut slow, _) = timeout(TIME, stalled.accept()).await.unwrap().unwrap();
+    let mut hello = [0; 68];
+    slow.read_exact(&mut hello).await.unwrap();
+    let mut wire = timeout(
+        Duration::from_secs(2),
+        magnet::wire::handshake_on(&peer, hash),
+    )
+    .await
+    .unwrap();
+    send(&mut wire, &magnet::wire::greeting(7, info.len())).await;
+    assert_eq!(read(&mut wire).await, b"\x14\x07d8:msg_typei0e5:piecei0ee");
+    send(&mut wire, &magnet::wire::body(0, info.len(), info)).await;
+    wait(&mut task, BtState::AwaitingLayout).await;
+    assert_eq!(&*task.metainfo().unwrap(), raw);
+    assert_eq!(
+        timeout(TIME, slow.read(&mut hello)).await.unwrap().unwrap(),
+        0
+    );
+    drop(stalled);
+    task.bind_files(files(&dir, 4)).await.unwrap();
+    download(&mut socket(&peer, hash).await).await;
+    finished(&site).await;
+    wait(&mut task, BtState::Seeding).await;
+    assert_eq!(std::fs::read(dir.path().join("out")).unwrap(), b"data");
+    quiet(&empty).await;
+    let (result, ()) = tokio::join!(app.shutdown(), stopped(&site));
+    result.unwrap();
 }
 
 #[tokio::test]
@@ -454,4 +550,76 @@ async fn pure_v2_dht_only_magnet_requires_mse_and_downloads_verified_layers() {
     relay.shutdown().await;
     f.close().await;
     router.close().await;
+}
+
+#[tokio::test]
+async fn shared_listener_matches_only_public_authorized_swarm_and_releases_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open(&dir).await;
+    let (site, listener) = (server().await, server().await);
+    let local = listener.local_addr().unwrap();
+    let cfg = Arc::new(settings());
+    app.listen_bt(
+        listener,
+        cfg.clone(),
+        Arc::new(|addr| addr.ip().is_loopback()),
+    )
+    .unwrap();
+    let mut task = app
+        .add_bt(source(&dir, &site, false), cfg, false)
+        .await
+        .unwrap();
+    assert!(reply(&site, &response(&[])).await.contains("event=started"));
+    wait(&mut task, BtState::Downloading).await;
+    let hash = tracker::torrent(&[endpoint(&site)], false).info_hash();
+    let mut rejected = TcpStream::connect(local).await.unwrap();
+    rejected
+        .write_all(&handshake([33; 20], THEIR))
+        .await
+        .unwrap();
+    assert!(timeout(TIME, rejected.read_u8()).await.unwrap().is_err());
+    let mut stream = TcpStream::connect(local).await.unwrap();
+    for part in handshake(hash, THEIR).chunks(7) {
+        stream.write_all(part).await.unwrap();
+    }
+    let mut buf = [0; 68];
+    timeout(TIME, stream.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(buf.as_slice(), handshake(hash, OUR));
+    download(&mut stream).await;
+    finished(&site).await;
+    wait(&mut task, BtState::Seeding).await;
+    send(&mut stream, &[2]).await;
+    assert_eq!(read(&mut stream).await, [1]);
+    send(&mut stream, &request(6, 0, 0, 4)).await;
+    assert_eq!(read(&mut stream).await, piece(0, 0, b"data"));
+    let (result, ()) = tokio::join!(app.shutdown(), stopped(&site));
+    result.unwrap();
+    let _bound = TcpListener::bind(local).await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_listener_refuses_private_torrent_even_with_matching_hash_and_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open(&dir).await;
+    let (site, listener) = (server().await, server().await);
+    let local = listener.local_addr().unwrap();
+    let cfg = Arc::new(settings());
+    app.listen_bt(listener, cfg.clone(), Arc::new(|a| a.ip().is_loopback()))
+        .unwrap();
+    let mut task = app
+        .add_bt(source(&dir, &site, true), cfg, false)
+        .await
+        .unwrap();
+    assert!(reply(&site, &response(&[])).await.contains("event=started"));
+    wait(&mut task, BtState::Downloading).await;
+    let hash = tracker::torrent(&[endpoint(&site)], true).info_hash();
+    let mut stream = TcpStream::connect(local).await.unwrap();
+    // 没有公开候选时，端口可以在读到握手之前就关闭。
+    let _ = stream.write_all(&handshake(hash, THEIR)).await;
+    assert!(timeout(TIME, stream.read_u8()).await.unwrap().is_err());
+    let (result, ()) = tokio::join!(app.shutdown(), stopped(&site));
+    result.unwrap();
 }

@@ -121,6 +121,9 @@ pub struct Ed2kTask {
     status: watch::Receiver<Status>,
 }
 impl Ed2kTask {
+    pub(super) fn weak(&self) -> Weak<Task> {
+        self.task.clone()
+    }
     pub fn id(&self) -> TaskId {
         self.id
     }
@@ -212,6 +215,11 @@ impl Ed2kTask {
 }
 
 pub(super) enum Request {
+    Listen(
+        Weak<Ed2kConfig>,
+        ed2k::inbound::Inbox,
+        oneshot::Sender<std::result::Result<(), Error>>,
+    ),
     Attach {
         link: Box<Link>,
         output: PathBuf,
@@ -282,10 +290,19 @@ impl Runtime {
 pub(super) struct Registry {
     pub jobs: jobs::Jobs<Status>,
     pool: services::Pool,
+    listener: Option<(Weak<Ed2kConfig>, ed2k::inbound::Inbox)>,
 }
 impl Registry {
     pub async fn request(&mut self, request: Request, h: &EngineHandle, limits: Limits) {
         match request {
+            Request::Listen(config, inbox, reply) => {
+                let _ = reply.send(if self.listener.is_some() || self.jobs.active() {
+                    Err(Error::Conflict)
+                } else {
+                    self.listener = Some((config, inbox));
+                    Ok(())
+                });
+            }
             Request::State(id, tx) => {
                 let result = h.snapshot(id).await.and_then(|v| {
                     if v.task.protocol != Protocol::Ed2k {
@@ -330,7 +347,16 @@ impl Registry {
                         stop: stop.clone(),
                         status,
                     };
+                    let delivery = if let Some(external) = config.incoming.clone() {
+                        Some(peers::Delivery::External(external))
+                    } else {
+                        self.listener.as_ref().and_then(|(owner, queue)| {
+                            (owner.as_ptr() == Arc::as_ptr(&config))
+                                .then(|| peers::Delivery::Shared(queue.clone()))
+                        })
+                    };
                     let driver = driver::Driver {
+                        delivery,
                         h: h.clone(),
                         task,
                         config: config.clone(),

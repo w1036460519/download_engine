@@ -109,7 +109,9 @@ impl Protocol for Connector {
     async fn dial(&self, address: SocketAddr) -> std::result::Result<Stream, Failure> {
         match &self.utp {
             Some(ep) => ep.outgoing(address).map(Stream::Utp),
-            None => TcpStream::connect(address).await.map(Stream::Tcp),
+            None => TcpStream::connect(address)
+                .await
+                .map(|s| Stream::bt_tcp(s, &self.budget)),
         }
         .map_err(|_| Failure::Refused)
     }
@@ -204,6 +206,16 @@ impl Connector {
         let remote = channel
             .exchange(&local, incoming, [self.v1, self.v2], self.config.encryption)
             .await?;
+        self.finish_hello(channel, local, remote, incoming).await
+    }
+
+    async fn finish_hello(
+        &self,
+        channel: &mut mse::Channel<'_>,
+        mut local: [u8; 68],
+        remote: [u8; 68],
+        incoming: bool,
+    ) -> Result<(Swarm, bool, [u8; 20])> {
         if remote[..20] != local[..20]
             || remote[48..] == self.config.peer_id
             || self
@@ -279,7 +291,7 @@ impl Task {
         }
         self.drive(
             self.default_swarm(),
-            Route::Incoming(Stream::Tcp(stream), None),
+            Route::Incoming(Stream::bt_tcp(stream, &self.h.bandwidth()), None),
             config,
             deadline,
             None,
@@ -432,4 +444,113 @@ impl Task {
         };
         super::utp::run_until(utp, deadline, transfer).await
     }
+}
+
+/// 共享端口上的明文及 MSE 使用相同的候选集合。路由标识只选任务，不能代替完整的身份校验。
+pub(crate) async fn accept_shared(
+    h: &crate::EngineHandle,
+    candidates: Vec<crate::TaskId>,
+    config: Config,
+    mut stream: Stream,
+    admission: crate::network::direct::Admission,
+) -> Result<()> {
+    let mut targets = std::collections::HashMap::new();
+    for id in candidates {
+        let Some(task) = Task::current(h, id) else {
+            continue;
+        };
+        let torrent = task.torrent();
+        let short = torrent
+            .info_hash_v2()
+            .map(|hash| <[u8; 20]>::try_from(&hash[..20]).unwrap());
+        for hash in [torrent.info_hash_v1(), short].into_iter().flatten() {
+            // 相同内容的多个实例、v2 截断冲突均不能根据插入顺序挑一个。
+            targets
+                .entry(hash)
+                .and_modify(|target| *target = None)
+                .or_insert(Some(id));
+        }
+    }
+    targets.retain(|_, target| target.is_some());
+    if targets.is_empty() {
+        return Err(BtError::Handshake);
+    }
+    let path = match &stream {
+        Stream::Tcp(_) => Path::Tcp,
+        Stream::Utp(_) => Path::Utp,
+    };
+    let until = admission
+        .permit
+        .deadline()
+        .min(Instant::now() + config.idle_timeout);
+    let cancel = admission.permit.cancellation();
+    let deadline = admission.deadline;
+    let opening = async {
+        stream.start().await?;
+        let mut attempt = mse::Attempt {
+            counters: &h.bt.handshakes,
+            incoming: true,
+            mode: None,
+        };
+        let budget = h.bandwidth();
+        let workers = mse::Workers(h.crypto.clone());
+        let mut channel = mse::Channel::new(&mut stream, &budget, &workers);
+        let mut local = [0; 68];
+        local[..20].copy_from_slice(b"\x13BitTorrent protocol");
+        local[48..].copy_from_slice(&config.peer_id);
+        let remote = channel
+            .exchange(
+                &local,
+                true,
+                targets.keys().copied().map(Some),
+                config.encryption,
+            )
+            .await?;
+        let id = targets
+            .get(&remote[28..48])
+            .copied()
+            .flatten()
+            .ok_or(BtError::Handshake)?;
+        let task = Task::current(h, id).ok_or(BtError::Cancelled)?;
+        let connector = Connector::new(
+            h,
+            task.default_swarm(),
+            task.torrent().info_hash_v1(),
+            task.torrent().info_hash_v2(),
+            config,
+            true,
+        )?;
+        let direction = if task.finish_if_ready().await? {
+            Upload
+        } else {
+            Download
+        };
+        let link = admission
+            .attach(
+                h,
+                id,
+                direction,
+                Endpoint::Bt {
+                    swarm: task.torrent().swarm,
+                    verified: None,
+                },
+                path,
+            )
+            .await?;
+        let (swarm, extended, peer_id) = connector
+            .finish_hello(&mut channel, local, remote, true)
+            .await?;
+        let mut data = channel.finish(swarm);
+        data.peer_id = peer_id;
+        data.extended = extended;
+        data.incoming = true;
+        attempt.mode = Some(data.mode);
+        Ok::<_, BtError>((task, link, data))
+    };
+    let (task, link, data) = tokio::select! {
+        biased;
+        _=cancel.cancelled()=>return Err(BtError::Cancelled),
+        result=timeout_at(until,opening)=>result.map_err(|_|BtError::Timeout)??,
+    };
+    session::run(&task, config, stream, link, data, deadline).await
 }

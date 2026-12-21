@@ -31,6 +31,10 @@ pub struct Settings {
     pub loopback_only: bool,
     pub bt_port: Option<NonZeroU16>,
     #[serde(default)]
+    pub bt_inbound: bool,
+    #[serde(default)]
+    pub ed2k_inbound: bool,
+    #[serde(default)]
     pub bt_bootstrap: Vec<SocketAddrV4>,
     pub ed2k_port: Option<NonZeroU16>,
     #[serde(default)]
@@ -58,6 +62,9 @@ impl Settings {
             || !s.document_path.is_absolute()
             || !s.document_path.is_dir()
             || s.max_concurrent_downloads.get() > 256
+            || (s.bt_inbound && s.bt_port.is_none_or(|port| port.get() < 1024))
+            || (s.ed2k_inbound && s.ed2k_port.is_none_or(|port| port.get() < 1024))
+            || (s.bt_inbound && s.ed2k_inbound && s.bt_port == s.ed2k_port)
             || (!s.bt_bootstrap.is_empty() && s.bt_port.is_none())
             || (s.ed2k_port.is_none()
                 && !(s.ed2k_peers.is_empty()
@@ -156,8 +163,12 @@ impl Settings {
                 routes: 32,
                 dialing: 16,
                 dials_per_second: 20,
-                inbound: 0,
-                callback_reserve: 0,
+                inbound: if self.bt_inbound || self.ed2k_inbound {
+                    32
+                } else {
+                    0
+                },
+                callback_reserve: if self.ed2k_inbound { 2 } else { 0 },
                 negotiations: 0,
                 probes: 0,
                 tickets: 0,

@@ -335,3 +335,66 @@ async fn empty_file_completes_without_starting_any_source() {
     quiet(&peer).await;
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn shared_listener_dispatches_first_request_to_verified_file_and_releases_on_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open(&dir).await;
+    let (seed, listener) = (site().await, site().await);
+    let local = addr(&listener);
+    let mut cfg = settings();
+    cfg.connection.port = local.port().try_into().unwrap();
+    cfg.direct = vec![addr(&seed)];
+    let cfg = Arc::new(cfg);
+    app.listen_ed2k(listener, cfg.clone()).await.unwrap();
+    let mut tasks = Vec::new();
+    for (name, data) in [("a", b"xxxx"), ("b", b"data")] {
+        let mut task = app
+            .add_ed2k(link(data), dir.path().join(name), cfg.clone(), false)
+            .await
+            .unwrap();
+        serve(&seed, data).await;
+        wait(&mut task, State::Sharing).await;
+        tasks.push(task);
+    }
+    let mut peer = TcpStream::connect(local).await.unwrap();
+    let hash = digest(b"data");
+    peer.write_all(&hello(false)).await.unwrap();
+    assert_eq!(read(&mut peer).await.1, 0x4c);
+    peer.write_all(&packet(BASE, 0x54, &hash)).await.unwrap();
+    assert_eq!(read(&mut peer).await.1, 0x60);
+    assert_eq!(read(&mut peer).await.1, 0x55);
+    peer.write_all(&packet(BASE, 0x47, &ranges(hash, 0, 4)))
+        .await
+        .unwrap();
+    let (tag, op, bytes) = read(&mut peer).await;
+    assert_eq!(packet(tag, op, &bytes), response(hash, 0, b"data"));
+    command(&app, Command::Pause(Target::Task(tasks[1].id()))).await;
+    wait(&mut tasks[1], State::Paused).await;
+    assert_eq!(
+        app.management()
+            .snapshot(tasks[0].id())
+            .await
+            .unwrap()
+            .task
+            .uploaded,
+        0
+    );
+    assert_eq!(
+        app.management()
+            .snapshot(tasks[1].id())
+            .await
+            .unwrap()
+            .task
+            .uploaded,
+        4
+    );
+    assert!(
+        timeout(common::TIME, peer.read_u8())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    app.shutdown().await.unwrap();
+    let _bound = TcpListener::bind(local).await.unwrap();
+}

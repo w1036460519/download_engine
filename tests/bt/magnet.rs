@@ -86,6 +86,88 @@ fn topics_names_hints_and_selection_are_bounded() {
     assert!(matches!(Magnet::parse(&conflict), Err(BtError::Magnet)));
 }
 
+#[test]
+fn pasted_magnet_retains_usable_hints_including_ipv6_and_skips_missing_udp_ports() {
+    let mut link = format!("{}&dn=33", uri(b"info"));
+    for i in 0..32 {
+        link.push_str(&format!(r"&tr=http\://t{i}.example\.org:2086/announce"));
+    }
+    link.push_str(r"&tr=https\://example.org/announce");
+    for i in 0..3 {
+        link.push_str(&format!(r"&tr=udp\://t{i}.example.org/announce"));
+    }
+    for i in 1..=37 {
+        link.push_str(&format!(r"&tr=udp\://[2001:db8::{i}]\:451/announce"));
+    }
+    link.push('\u{a0}');
+    let m = Magnet::parse(&link).unwrap();
+    assert_eq!(
+        m.info_hash_v1().unwrap().as_slice(),
+        Sha1::digest(b"info").as_slice()
+    );
+    assert!(m.info_hash_v2().is_none());
+    assert_eq!(m.display_name(), Some("33"));
+    assert_eq!(m.trackers().len(), 70);
+    assert_eq!(
+        m.trackers()[0].as_str(),
+        "http://t0.example.org:2086/announce"
+    );
+    assert_eq!(m.trackers()[32].scheme(), "https");
+    assert_eq!(
+        m.trackers()[69].as_str(),
+        "udp://[2001:db8::37]:451/announce"
+    );
+}
+
+#[test]
+fn pasted_tracker_repair_preserves_parameters_and_authority_checks() {
+    let base = uri(b"info");
+    let m = Magnet::parse(&format!(
+        r"{base}&dn=A\:&tr=https\://example.org/a?token=one%252Btwo\:&tr=https://example.org/a?token=one%252Btwo\:"
+    )).unwrap();
+    assert_eq!(m.display_name(), Some(r"A\:"));
+    assert_eq!(m.trackers().len(), 1);
+    assert_eq!(m.trackers()[0].query(), Some(r"token=one%2Btwo\:"));
+    for tr in [
+        r"http\://a:b@example.org",
+        r"udp\://host:0",
+        r"http%5C://example.org",
+    ] {
+        assert!(matches!(
+            Magnet::parse(&format!("{base}&tr={tr}")),
+            Err(BtError::Magnet)
+        ));
+    }
+}
+
+#[test]
+fn magnet_keeps_separate_bounds_for_trackers_and_peers() {
+    let mut link = uri(b"info");
+    link.push_str("&tr=udp://no-port&tr=http://example.org/?peer_id=ignored");
+    for i in 1..=512 {
+        link.push_str(&format!(
+            "&tr=udp://EXAMPLE.ORG:{i}&tr=udp://example.org:{i}"
+        ));
+    }
+    for i in 1..=64 {
+        link.push_str(&format!("&x.pe=127.0.0.1:{i}"));
+    }
+    let parsed = Magnet::parse(&link).unwrap();
+    assert_eq!(parsed.trackers().len(), 512);
+    assert_eq!(parsed.trackers().last().unwrap().port(), Some(512));
+    let more = Magnet::parse(&format!("{link}&tr=udp://example.org:513&dn=end")).unwrap();
+    assert_eq!(more.trackers(), parsed.trackers());
+    assert_eq!(more.display_name(), Some("end"));
+    assert!(matches!(
+        Magnet::parse(&format!("{link}&x.pe=127.0.0.1:65")),
+        Err(BtError::Magnet)
+    ));
+    assert!(matches!(
+        Magnet::parse(&format!("{link}&dn={}", "x".repeat(65536))),
+        Err(BtError::Magnet)
+    ));
+}
+
 #[tokio::test]
 async fn duplicate_and_restart_preserve_pause_then_install_layout_in_place() {
     let data = mse::content();

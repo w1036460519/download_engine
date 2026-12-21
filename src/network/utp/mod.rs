@@ -190,6 +190,12 @@ impl Endpoint {
         router.open(address, None)
     }
     pub(crate) async fn incoming(&self, deadline: Instant) -> io::Result<Stream> {
+        timeout_at(deadline, self.accept())
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)?
+    }
+
+    pub(crate) async fn accept(&self) -> io::Result<Stream> {
         let wait = async {
             let mut rx = self.0.pending.lock().await;
             while let Some(syn) = rx.recv().await {
@@ -217,7 +223,7 @@ impl Endpoint {
         tokio::select! {
             biased;
             _=self.0.stop.cancelled()=>Err(io::ErrorKind::Interrupted.into()),
-            result=timeout_at(deadline,wait)=>result.map_err(|_|io::ErrorKind::TimedOut)?,
+            result=wait=>result,
         }
     }
 }
@@ -283,6 +289,7 @@ impl Router {
                 }
                 Err(_) => return,
             };
+            self.budget.sockets.peer_utp.received(n);
             let at = Instant::now();
             let Some(generation) = self.generation() else {
                 continue;

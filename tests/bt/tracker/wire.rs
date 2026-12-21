@@ -53,6 +53,10 @@ async fn https_requires_trusted_chain_and_accepts_chunked_dictionary_and_ipv6() 
     });
     let report = result.unwrap();
     assert_eq!(report.peers.len(), 2);
+    let traffic = f.h.bandwidth().bt_traffic();
+    assert_eq!(traffic.total, traffic.tracker_http);
+    assert!(traffic.total.received > 0 && traffic.total.sent > 0);
+    assert_eq!(traffic.body, Default::default());
     assert_eq!(report.peers[0].address(), "127.0.0.1:6999".parse().unwrap());
     assert_eq!(report.peers[1].address(), "[::1]:7881".parse().unwrap());
     assert!(report.next.unwrap() > Instant::now() + Duration::from_secs(190));
@@ -194,6 +198,15 @@ async fn udp_checks_transactions_forwards_url_data_and_uses_only_v2_prefix() {
         2
     );
     assert_eq!(f.h.bandwidth().control_usage(Down).messages.transferred, 4);
+    // 套接字收到了两个事务号不匹配的包，协议层丢弃后也要计入。
+    let traffic = f.h.bandwidth().bt_traffic();
+    assert_eq!(traffic.total, traffic.tracker_udp);
+    assert_eq!(traffic.total.received, 2 * (16 + 26));
+    assert_eq!(
+        traffic.total.sent,
+        16 + 100 + b"/announce?ticket=abc".len() as u128
+    );
+    assert_eq!(traffic.body, Default::default());
     f.h.network().network_changed().unwrap();
     assert_eq!(
         report.peers[0]

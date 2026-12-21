@@ -73,7 +73,7 @@ impl EngineHandle {
         let handle = Self {
             updates: listener,
             ed2k: crate::ed2k::Registry::default(),
-            bt: crate::bt::Registry::default(),
+            bt: engine.bt.clone(),
             crypto: Default::default(),
             network: Network::new(changed.clone(), pool.clone()),
             pool: pool.clone(),

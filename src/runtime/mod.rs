@@ -1,6 +1,7 @@
 //! 应用运行时。持有一个控制器与一套资源管理器，负责调度已由应用批准的来源。
 //! HTTP 地址、BT 与 ED2K 来源和访问授权只在内存保留。重启后由应用按原任务实例重新提供。
 mod edonkey;
+mod inbound;
 mod jobs;
 pub use edonkey::{
     Ed2kCallback, Ed2kConfig, Ed2kIncoming, Ed2kKad, Ed2kServer, Ed2kState, Ed2kTask,
@@ -99,6 +100,11 @@ struct Source {
 
 type Response = oneshot::Sender<Result<HttpTask, HttpError>>;
 enum Request {
+    BtInbound(Arc<BtConfig>, oneshot::Sender<Vec<TaskId>>),
+    EdInbound(
+        Arc<Ed2kConfig>,
+        oneshot::Sender<Vec<std::sync::Weak<crate::ed2k::Task>>>,
+    ),
     Bt(bittorrent::Request),
     Ed2k(edonkey::Request),
     State(TaskId, oneshot::Sender<Result<HttpState, Error>>),
@@ -111,6 +117,9 @@ pub struct Runtime {
     handle: EngineHandle,
     requests: mpsc::Sender<Request>,
     owner: JoinHandle<Result<(), Error>>,
+    listeners: tokio::task::JoinSet<()>,
+    utp_listener: Option<Arc<BtUtp>>,
+    stop_listeners: tokio_util::sync::CancellationToken,
 }
 
 impl Runtime {
@@ -128,6 +137,9 @@ impl Runtime {
             handle,
             requests,
             owner,
+            listeners: Default::default(),
+            stop_listeners: Default::default(),
+            utp_listener: None,
         })
     }
 
@@ -136,7 +148,12 @@ impl Runtime {
     }
 
     pub async fn set_online(&self, online: bool) -> Result<(), Error> {
-        self.handle.set_online(online).await
+        self.handle.set_online(online).await?;
+        if online && let Some(port) = &self.utp_listener {
+            // 重新上线应先完成本地绑定尝试。单个 UDP 端口失败不影响其他传输。
+            let _ = port.endpoint(&self.handle).await;
+        }
+        Ok(())
     }
 
     /// 网卡或 VPN 切换后撤销旧网络的来源、连接和端口。离线状态另由 set_online 控制。
@@ -213,9 +230,13 @@ impl Runtime {
 
     /// 并行收尾三协议驱动，等待控制器提交可靠状态并释放共享服务端口。
     /// Tracker 停止通告有独立超时，成功退出不保证远端收到通告。
-    pub async fn shutdown(self) -> Result<(), Error> {
+    pub async fn shutdown(mut self) -> Result<(), Error> {
+        self.stop_listeners.cancel();
+        while self.listeners.join_next().await.is_some() {}
         drop(self.requests);
-        self.owner.await.map_err(|_| Error::Closed)?
+        let result = self.owner.await.map_err(|_| Error::Closed)?;
+        crate::bt::bt_log!("traffic.final {:?}", self.handle.bandwidth().bt_traffic());
+        result
     }
 }
 

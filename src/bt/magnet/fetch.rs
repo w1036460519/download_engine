@@ -6,7 +6,7 @@ use crate::{
     bt::{
         BLOCK,
         BtError::{self, MetadataRejected, Wire},
-        Config, Result, Swarm, UtpEndpoint,
+        Config, Result, Swarm, UtpEndpoint, bt_log,
         connect::{Connector, Link},
         extension::{self, Extensions, Message},
         merkle::Hash,
@@ -263,14 +263,11 @@ impl MagnetTask {
             return Err(BtError::Timeout);
         }
         let transfer = async {
-            let permit = self
-                .h
-                .bt
-                .metadata
-                .0
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Error::Busy)?;
+            // 慢拨号只占用网络名额。握手通过后才竞争元数据内存，未取得许可绝不请求元数据。
+            let budget = &self.h.bt.metadata.0;
+            if budget.available_permits() == 0 {
+                return Err(Error::Busy.into());
+            }
             let state = self.h.snapshot(self.id).await?;
             if state.task.selected_size.is_some() {
                 return Err(Error::Conflict.into());
@@ -281,6 +278,15 @@ impl MagnetTask {
             let mut peer = self
                 .open(dest, swarm, self.magnet.v2, config, deadline)
                 .await?;
+            let permit = budget
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Busy)?;
+            bt_log!(
+                "metadata.handshake task={} swarm={swarm:?} utp={}",
+                self.id.1,
+                utp.is_some()
+            );
             let channel = peer.link.main.clone();
             let magnet = Arc::clone(&self.magnet);
             let (mut plan, permit) = tokio::select! {

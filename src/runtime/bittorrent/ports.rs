@@ -42,6 +42,8 @@ pub struct BtUtp {
     local: SocketAddr,
     allow: PeerPolicy,
     port: Mutex<Option<UtpEndpoint>>,
+    pub(super) tcp_first: bool,
+    preferred: Option<std::num::NonZeroU16>,
 }
 
 impl BtUtp {
@@ -50,9 +52,43 @@ impl BtUtp {
             local,
             allow,
             port: Mutex::new(None),
+            tcp_first: false,
+            preferred: None,
         }
     }
-    pub(super) async fn endpoint(&self, h: &EngineHandle) -> Result<UtpEndpoint, BtError> {
+
+    /// 优先使用 TCP。仅在建连失败时用共享 µTP 端口再试一次。
+    pub fn after_tcp(local: SocketAddr, allow: PeerPolicy) -> Self {
+        Self {
+            tcp_first: true,
+            ..Self::new(local, allow)
+        }
+    }
+
+    /// 优先绑定通告端口。若该端口不可用，仅出站可回退到原本的本地地址。
+    pub fn prefer_port(mut self, port: std::num::NonZeroU16) -> Self {
+        self.preferred = Some(port);
+        self
+    }
+
+    pub(in crate::runtime) fn accepts(&self, endpoint: &UtpEndpoint) -> bool {
+        self.preferred
+            .is_none_or(|port| port.get() == endpoint.local_addr().port())
+    }
+
+    pub(in crate::runtime) async fn bound(&self) -> Option<SocketAddr> {
+        self.port
+            .lock()
+            .await
+            .as_ref()
+            .filter(|ep| !ep.is_closed() && self.accepts(ep))
+            .map(UtpEndpoint::local_addr)
+    }
+
+    pub(in crate::runtime) async fn endpoint(
+        &self,
+        h: &EngineHandle,
+    ) -> Result<UtpEndpoint, BtError> {
         let mut saved = self.port.lock().await;
         if let Some(port) = saved.as_ref() {
             if port.check(&h.network()).is_ok() {
@@ -64,7 +100,16 @@ impl BtUtp {
             }
             port.shutdown().await;
         }
-        let port = UtpEndpoint::bind(h, self.local, self.allow.clone()).await?;
+        let mut preferred = self.local;
+        if let Some(port) = self.preferred {
+            preferred.set_port(port.get());
+        }
+        let port = match UtpEndpoint::bind(h, preferred, self.allow.clone()).await {
+            Err(BtError::Io(_)) if preferred != self.local => {
+                UtpEndpoint::bind(h, self.local, self.allow.clone()).await?
+            }
+            result => result?,
+        };
         *saved = Some(port.clone());
         Ok(port)
     }

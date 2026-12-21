@@ -41,7 +41,7 @@ pub struct BtConfig {
     pub tracker: Option<tracker::Client>,
     pub dht: Option<Arc<BtDht>>,
     pub pex: Option<pex::Settings>,
-    /// 未配置时使用 TCP，配置后同一端口用于元数据和文件会话。
+    /// 未配置时使用 TCP。BtUtp::new 仅用 µTP，BtUtp::after_tcp 在 TCP 建连失败时启用 µTP。
     pub utp: Option<Arc<BtUtp>>,
     /// 单条 Peer 会话的总时限。持续分享允许在会话结束后选择其它 Peer。
     pub session_timeout: Duration,
@@ -217,6 +217,14 @@ pub(super) enum Request {
 }
 
 impl Runtime {
+    /// 当前 BT 会话的站点通告结果，查询本身不触发网络操作。
+    pub async fn bt_trackers(&self, id: TaskId) -> Result<Vec<tracker::TrackerStatus>, Error> {
+        if self.handle.snapshot(id).await?.task.protocol != Protocol::Bt {
+            return Err(Error::Unsupported);
+        }
+        Ok(tracker::statuses(&self.handle, id))
+    }
+
     pub async fn add_bt(
         &self,
         source: BtSource,

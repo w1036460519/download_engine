@@ -24,7 +24,7 @@ enum Source {
     },
     Torrent {
         torrent_path: PathBuf,
-        outputs: Vec<PathBuf>,
+        outputs: Vec<Option<PathBuf>>,
     },
     PublicMagnet {
         uri: String,
@@ -34,7 +34,7 @@ enum Source {
         uri: String,
         directory: PathBuf,
         torrent_path: PathBuf,
-        outputs: Vec<PathBuf>,
+        outputs: Vec<Option<PathBuf>>,
     },
 }
 
@@ -194,6 +194,7 @@ impl Service {
         struct Request {
             task_id: Option<TaskId>,
             torrent_path: Option<PathBuf>,
+            uri: Option<String>,
         }
         let r: Request = decode(body)?;
         let meta = match (r.task_id, r.torrent_path) {
@@ -201,11 +202,20 @@ impl Service {
             (None, Some(path)) => sources::torrent(path).await?,
             _ => return Err(Error::InvalidInput),
         };
+        let selection = r
+            .uri
+            .map(|uri| Magnet::parse(&uri)?.selection(&meta))
+            .transpose()
+            .map_err(bt_error)?;
         let files: Vec<_> = meta
             .files()
             .iter()
-            .filter(|f| !f.padding)
-            .map(|f| json!({"path":f.path,"length":f.length}))
+            .enumerate()
+            .filter(|(_, f)| !f.padding)
+            .map(|(id, f)| {
+                json!({"file_id":id,"path":f.path,"length":f.length,
+                "selected": selection.as_ref().is_none_or(|s| s[id])})
+            })
             .collect();
         Ok(
             json!({"v1":meta.info_hash_v1().is_some(),"v2":meta.info_hash_v2().is_some(),"private":meta.is_private(),"files":files}),
@@ -217,7 +227,7 @@ impl Service {
         #[serde(deny_unknown_fields)]
         struct Request {
             task_id: TaskId,
-            outputs: Vec<PathBuf>,
+            outputs: Vec<Option<PathBuf>>,
             torrent_path: PathBuf,
         }
         let r: Request = decode(body)?;

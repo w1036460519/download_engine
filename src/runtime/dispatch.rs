@@ -261,6 +261,18 @@ impl Dispatcher {
             tokio::select! {
                 request = incoming.recv() => match request {
                     None => return Ok(()),
+                    Some(Request::BtInbound(config,reply)) => {
+                        let _=reply.send(self.bt.matching(&config)
+                            .filter(|t| matches!(t.state(),super::BtState::Downloading|super::BtState::Seeding))
+                            .map(super::BtTask::id).collect());
+                        continue;
+                    }
+                    Some(Request::EdInbound(config,reply)) => {
+                        let _=reply.send(self.ed2k.jobs.matching(&config)
+                            .filter(|t| matches!(t.state(),super::Ed2kState::Downloading|super::Ed2kState::Sharing))
+                            .map(super::Ed2kTask::weak).collect());
+                        continue;
+                    }
                     Some(Request::Ed2k(request)) => {
                         self.ed2k.request(request, &self.h, self.config.network).await;
                         continue;

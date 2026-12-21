@@ -1,7 +1,10 @@
 //! BT v1、纯 v2 和混合种子下载及分享。任务持有单一布局和分片状态，各连接独立协商协议。
 mod bencode;
 mod connect;
+pub(crate) use connect::accept_shared;
 pub mod dht;
+pub(crate) mod diagnostics;
+pub(crate) use diagnostics::bt_log;
 pub mod discovery;
 pub use crate::network::utp::Endpoint as UtpEndpoint;
 pub use discovery::{Peer, PeerPolicy};
@@ -32,7 +35,7 @@ use crate::{Error, network::NetworkError, transfer::DiskId};
 use std::{io, time::Duration};
 
 /// 指定拨号时使用的寻址版本。混合种子的 v1 握手允许对端按 BEP 52 升级。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub enum Swarm {
     V1, // 发送原始 info 字典的 SHA-1
     V2, // 发送完整 SHA-256 的前 20 字节

@@ -24,9 +24,20 @@ def check_msvc_linker():
     print(f"MSVC linker: {linker}", flush=True)
 
 
+def android_tools(env):
+    root = env.get("ANDROID_NDK_LATEST_HOME") or env.get("ANDROID_NDK_HOME")
+    if not root:
+        raise RuntimeError("Set ANDROID_NDK_HOME to the installed Android NDK")
+    # The macOS NDK uses the darwin-x86_64 directory on Apple Silicon too.
+    host = {"darwin": "darwin-x86_64", "linux": "linux-x86_64"}.get(sys.platform)
+    if not host:
+        raise RuntimeError(f"Unsupported Android build host: {sys.platform}")
+    ndk = Path(root)
+    return ndk, ndk / "toolchains/llvm/prebuilt" / host / "bin"
+
+
 def android_env(target, env):
-    ndk = Path(env.get("ANDROID_NDK_LATEST_HOME") or env["ANDROID_NDK_HOME"])
-    tools = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+    ndk, tools = android_tools(env)
     cc = tools / (target + "28-clang")
     if not cc.is_file():
         raise FileNotFoundError(cc)
@@ -98,8 +109,8 @@ def package(platform):
     if platform.extension == "a":
         check_ios_link(output, targets)
     elif platform.name.startswith("android-"):
-        ndk = Path(os.environ.get("ANDROID_NDK_LATEST_HOME") or os.environ["ANDROID_NDK_HOME"])
-        nm = ndk / "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+        _, tools = android_tools(os.environ)
+        nm = tools / "llvm-nm"
         symbols = subprocess.check_output([nm, "-D", "--defined-only", output], text=True)
         exports = {line.split()[-1] for line in symbols.splitlines() if line.split()}
         if not {"engine_start", "engine_stop"} <= exports:

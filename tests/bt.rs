@@ -56,6 +56,16 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+fn parts_path(f: &Fixture) -> std::path::PathBuf {
+    let paths: Vec<_> = fs::read_dir(f.dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|v| v == "parts"))
+        .collect();
+    assert_eq!(paths.len(), 1);
+    paths[0].clone()
+}
+
 struct Fixture {
     dir: TempDir,
     h: EngineHandle,

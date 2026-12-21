@@ -1,5 +1,5 @@
 //! HTTP(S) 通告参数与 BEP 23 紧凑地址。错误响应中的文本和访问参数都不进入诊断。
-use super::{Announce, Event, Failure, Reply, Result};
+use super::{Announce, Event, Failure, MAX_TRACKERS, Reply, Result};
 use crate::bt::bencode::{self, Value};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -10,9 +10,22 @@ use url::Url;
 pub(super) const MAX_BODY: usize = 256 * 1024;
 const MAX_PEERS: usize = 1024;
 const MAX_URL: usize = 4096;
-const MAX_URLS: usize = 64;
+const MAX_TRACKER_HINTS: usize = 4096; // 包括重复项和无效项，限制 URL 解析工作量
 
-pub(super) fn valid(url: &Url) -> bool {
+pub(in crate::bt) fn parse_url(raw: &str) -> Option<Url> {
+    let mut url = Url::parse(raw).ok()?;
+    // url 已对 HTTP(S) 做主机规范化。UDP 的域名也不区分大小写，路径和参数仍需逐字匹配。
+    if url.scheme() == "udp"
+        && let Some(url::Host::Domain(domain)) = url.host()
+        && domain.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        let host = domain.to_ascii_lowercase();
+        url.set_host(Some(&host)).ok()?;
+    }
+    Some(url)
+}
+
+pub(in crate::bt) fn valid(url: &Url) -> bool {
     const RESERVED: [&str; 13] = [
         "info_hash",
         "peer_id",
@@ -41,33 +54,45 @@ pub(super) fn valid(url: &Url) -> bool {
 }
 
 pub(in crate::bt) fn tiers(root: &Value<'_>) -> Vec<Vec<Url>> {
-    let mut seen = std::collections::HashSet::new();
-    let mut parse = |entry: &Value<'_>| {
+    let parse = |entry: &Value<'_>| {
         let raw = entry.bytes().ok()?;
         if raw.len() > MAX_URL || raw.iter().any(u8::is_ascii_control) {
             return None;
         }
-        let url = Url::parse(std::str::from_utf8(raw).ok()?).ok()?;
-        (valid(&url) && seen.len() < MAX_URLS && seen.insert(url.clone())).then_some(url)
+        let url = parse_url(std::str::from_utf8(raw).ok()?)?;
+        valid(&url).then_some(url)
     };
     // 有 announce-list 时不得回落到外层 announce，私有资源也遵守此规则。
     if let Some(list) = root.get(b"announce-list") {
-        return list
+        let mut seen = std::collections::HashSet::new();
+        let mut tiers = Vec::new();
+        let mut remaining = MAX_TRACKER_HINTS;
+        for group in list
             .list()
             .unwrap_or_default()
             .iter()
-            .take(MAX_URLS)
-            .filter_map(|group| {
-                let urls: Vec<_> = group
-                    .list()
-                    .ok()?
-                    .iter()
-                    .take(MAX_URLS)
-                    .filter_map(&mut parse)
-                    .collect();
-                (!urls.is_empty()).then_some(urls)
-            })
-            .collect();
+            .take(MAX_TRACKER_HINTS)
+        {
+            let mut urls = Vec::new();
+            for entry in group.list().unwrap_or_default() {
+                if remaining == 0 || seen.len() >= MAX_TRACKERS {
+                    break;
+                }
+                remaining -= 1;
+                if let Some(url) = parse(entry)
+                    && seen.insert(url.clone())
+                {
+                    urls.push(url);
+                }
+            }
+            if !urls.is_empty() {
+                tiers.push(urls);
+            }
+            if remaining == 0 || seen.len() >= MAX_TRACKERS {
+                break;
+            }
+        }
+        return tiers;
     }
     root.get(b"announce")
         .and_then(parse)

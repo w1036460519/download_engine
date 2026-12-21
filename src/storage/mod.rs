@@ -4,6 +4,8 @@ mod files;
 mod layout;
 mod managed;
 mod manifest;
+mod parts;
+mod selection;
 mod trial;
 mod units;
 pub(crate) use layout::Manifest;

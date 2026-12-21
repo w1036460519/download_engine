@@ -1,8 +1,9 @@
 //! 断线后的排位不占连接。每轮仅调度当前仍获授权的候选，独立记录各条回调路径的退避。
 use super::{Ed2kCallback, Ed2kConfig, Ed2kError, Result, Task, server, services::Files};
+use crate::ed2k::inbound::{Expected, Inbox, Pending};
 use crate::{
     Error,
-    network::{Limits, NetworkError, Path},
+    network::{AttemptId, Limits, NetworkError, Path},
 };
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::{
@@ -12,6 +13,32 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
+
+#[derive(Clone)]
+pub(super) enum Delivery {
+    External(super::Ed2kIncoming),
+    Shared(Inbox),
+}
+impl Delivery {
+    async fn receive(self, attempt: AttemptId, target: Ed2kCallback) -> std::io::Result<Pending> {
+        match self {
+            Self::External(f) => f(target).await.map(Pending::raw),
+            Self::Shared(queue) => {
+                queue
+                    .wait(
+                        attempt,
+                        match target {
+                            Ed2kCallback::Server(p) => {
+                                Expected::Server(p.endpoint(), p.user_hash())
+                            }
+                            Ed2kCallback::Kad(p) => Expected::Kad(p.peer(), p.user_hash()),
+                        },
+                    )
+                    .await
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Key {
@@ -67,8 +94,14 @@ impl Round<'_> {
             .push(Box::pin(async move { (key, work.await) }));
     }
 
-    fn callbacks(&mut self, files: &Files, cfg: &Ed2kConfig, deadline: Instant) -> Result<()> {
-        let Some(incoming) = &cfg.incoming else {
+    fn callbacks(
+        &mut self,
+        files: &Files,
+        cfg: &Ed2kConfig,
+        deadline: Instant,
+        incoming: Option<&Delivery>,
+    ) -> Result<()> {
+        let Some(incoming) = incoming else {
             return Ok(());
         };
         let c = cfg.connection;
@@ -92,8 +125,8 @@ impl Round<'_> {
                 let deliver = incoming.clone();
                 self.push(key, async move {
                     tracking
-                        .callback(&peer, c, deadline, async {
-                            deliver(Ed2kCallback::Server(peer.clone())).await
+                        .callback_via(&peer, c, deadline, |id| {
+                            deliver.receive(id, Ed2kCallback::Server(peer.clone()))
                         })
                         .await
                 });
@@ -116,8 +149,8 @@ impl Round<'_> {
                 let deliver = incoming.clone();
                 self.push(key, async move {
                     tracking
-                        .callback(&peer, c, deadline, async {
-                            deliver(Ed2kCallback::Kad(peer.clone())).await
+                        .callback_via(&peer, c, deadline, |id| {
+                            deliver.receive(id, Ed2kCallback::Kad(peer.clone()))
                         })
                         .await
                 });
@@ -139,6 +172,7 @@ impl Peers {
         files: &Files,
         limits: Limits,
         epoch: u64,
+        delivery: Option<&Delivery>,
     ) -> Result<Option<Instant>> {
         let mut candidates = task.candidates(
             cfg.connection,
@@ -194,7 +228,7 @@ impl Peers {
                 round.push(key, peer.connect(deadline));
             }
         }
-        round.callbacks(files, cfg, deadline)?;
+        round.callbacks(files, cfg, deadline, delivery)?;
         // 只记住当前快照仍有的端点。轮换大量地址不会累积历史重试条目。
         round
             .peers

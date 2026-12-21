@@ -55,6 +55,7 @@ struct Session<'a> {
     peer_interested: bool,
     choked: bool,
     peer_choked: bool,
+    requested: bool, // 每条连接只记录一次正文请求
     piece: Option<Piece>,
     pending: Option<Pending>,
 }
@@ -108,15 +109,29 @@ pub(super) async fn run(
         peer_interested: false,
         choked: true,
         peer_choked: true,
+        requested: false,
         piece: None,
         pending: None,
     };
+    super::bt_log!(
+        "peer.connected task={} swarm={swarm:?} utp={} mse={}",
+        task.id.1,
+        utp.is_some(),
+        mode != Mode::Plain
+    );
     let result = tokio::select! {
         res = session.drive(&mut reader, deadline) => res,
         res = pex::serve(sender,writer.clone())=>res,
         res = upload::serve(task, config, swarm, rx, writer.clone(), deadline) => res,
         res = proof_upload::serve(task, source, config, proof_rx, writer, deadline), if swarm == Swarm::V2 => res,
     };
+    super::bt_log!(
+        "peer.closed task={} interested={} choked={} requested={} result={result:?}",
+        task.id.1,
+        session.interested,
+        session.choked,
+        session.requested
+    );
     // 达到倍率会撤销上传通道，仍须送完已经取得许可并计费的前缀。
     if result != Err(BtError::Cancelled)
         || !task
@@ -189,8 +204,12 @@ impl Session<'_> {
         }
         let entries = self.task.publications(self.published);
         if self.link.upload().is_none() && (!entries.is_empty() || self.published > 0) {
-            let state = self.task.h.snapshot(self.task.id).await?.task;
-            if matches!(state.share, Share::Available | Share::Serving) {
+            // 暂停可能先唤醒反向上传的撤销分支。主通道已失效时不能再申请上传。
+            let state = self.task.h.snapshot(self.task.id).await?;
+            if state.paused_or_deleting() || self.link.main.is_cancelled() {
+                return Err(BtError::Cancelled);
+            }
+            if matches!(state.task.share, Share::Available | Share::Serving) {
                 let attached = self
                     .task
                     .h
@@ -203,6 +222,8 @@ impl Session<'_> {
                 // 上传额度不足时保持 choke。后续对端可在独立的上传连接中获取已完成内容。
                 match attached {
                     Ok(up) => self.link.up = Some(up),
+                    Err(NetworkError::Control(Error::Paused)) => return Err(BtError::Cancelled),
+                    Err(_) if self.link.main.is_cancelled() => return Err(BtError::Cancelled),
                     Err(NetworkError::Capacity | NetworkError::Control(Error::SharingStopped)) => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -367,6 +388,10 @@ impl Session<'_> {
                     match self.send(block.header(6), Some(&window)).await {
                         Err(BtError::Kernel(Error::Blocked)) => continue,
                         other => other?,
+                    }
+                    if !self.requested {
+                        self.requested = true;
+                        super::bt_log!("peer.first_request task={} piece={}", self.task.id.1, block.index);
                     }
                     self.pending = Some(Pending {
                         block,

@@ -1,5 +1,8 @@
 //! 每次只授权一次非阻塞 I/O。限速器内部的短期许可不会交给调用方跨 await 保存。
 mod bucket;
+mod socket;
+pub(crate) use socket::Counted;
+pub use socket::{BtTraffic, SocketBytes};
 mod control;
 pub use control::{ControlBudget, ControlUsage};
 mod queue;
@@ -82,6 +85,7 @@ impl Flow {
 /// 只有 Engine 创建分配器，各方向和协议共享其句柄。
 #[derive(Clone)]
 pub struct Bandwidth {
+    pub(crate) sockets: Arc<socket::Meters>,
     availability: tokio::sync::watch::Sender<()>,
     body: Arc<Mutex<State>>,
     control: Arc<[Mutex<control::Control>; 2]>,
@@ -90,6 +94,7 @@ pub struct Bandwidth {
 impl Bandwidth {
     pub(crate) fn new() -> Self {
         Self {
+            sockets: Arc::default(),
             availability: tokio::sync::watch::channel(()).0,
             body: Arc::default(),
             control: Arc::default(),

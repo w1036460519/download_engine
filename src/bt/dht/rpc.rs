@@ -100,13 +100,15 @@ impl Core {
                 if !self.allowed(addr) {
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
-                self.lease.send(
-                    generation,
-                    cancel,
-                    &self.socket,
-                    packet,
-                    SocketAddr::V4(addr),
-                )
+                self.lease
+                    .send(
+                        generation,
+                        cancel,
+                        &self.socket,
+                        packet,
+                        SocketAddr::V4(addr),
+                    )
+                    .map(|n| self.budget.sockets.dht.sent(n))
             })
             .await?;
         Ok(())
@@ -200,6 +202,7 @@ impl Core {
                 }
                 Err(_) => return,
             };
+            self.budget.sockets.dht.received(n);
             let Some(generation) = self.lease.generation() else {
                 continue;
             };

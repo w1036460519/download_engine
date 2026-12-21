@@ -36,6 +36,7 @@ impl Command {
             },
             Self::Pause(scope) | Self::Resume(scope) => Some(*scope),
             Self::BindMagnet { task, .. }
+            | Self::SelectBt { task, .. }
             | Self::Finalize(task, _)
             | Self::Remove(task)
             | Self::Purge(task)
@@ -253,7 +254,10 @@ impl Worker {
                     {
                         return Err(Error::Unsupported);
                     }
-                    let existing = if layout.is_some() {
+                    let existing = if matches!(layout, Some(crate::storage::Layout::Torrent { .. }))
+                    {
+                        self.engine.match_torrent(id, &key, layout.as_ref())?
+                    } else if layout.is_some() {
                         self.engine.duplicate(&key, layout.as_ref())?
                     } else {
                         self.engine.magnet_id(&key)?
@@ -411,16 +415,31 @@ impl Worker {
             }
             Message::Changed(lease, reply) => {
                 let id = lease.run.task_id();
-                let result = if lease
-                    .run
-                    .managed
-                    .as_ref()
-                    .is_some_and(|disk| disk.revoked())
-                {
-                    self.invalidate(id).await
-                } else {
-                    Err(Error::Stale)
-                };
+                let result = async {
+                    let old = lease.run.managed.as_ref().ok_or(Error::Stale)?;
+                    if !old.revoked()
+                        || !self
+                            .engine
+                            .current_disk(id)
+                            .is_some_and(|d| std::sync::Arc::ptr_eq(d, old))
+                    {
+                        return Err(Error::Stale);
+                    }
+                    if old.manifest.cross_file.is_none() {
+                        return self.invalidate(id).await;
+                    }
+                    // 同一旧磁盘上可能同时有多个延迟回执。只让第一个触发重建，保留独立片证据。
+                    let saved = self.saved(id)?;
+                    self.engine.invalidate_file(id)?;
+                    self.network.stop(Target::Task(id), false);
+                    let recovered = self
+                        .database(Change::State(Target::Task(id)), move |db| {
+                            db.restore_layout(saved, false)
+                        })
+                        .await?;
+                    self.engine.end_selection(id, Some(recovered))
+                }
+                .await;
                 self.refresh_service();
                 let _ = reply.send(result);
             }

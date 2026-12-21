@@ -1,17 +1,23 @@
 //! BEP 12 与 BEP 27。按任务串行通告，定时等待不占连接。暂停恢复时重新计算是否到期。
 use super::*;
+use crate::bt::bt_log;
 use crate::bt::discovery::{Grant, Source};
 use crate::{Direction, Download, Scope, Snapshot, network::Discovery};
+use std::collections::HashSet;
 use tokio::{
     net::lookup_host,
     time::{sleep_until, timeout_at},
 };
 use url::{Host, Url};
 
+const NO_PROGRESS: Duration = Duration::from_secs(60);
+
 struct Site {
+    index: usize,           // 在原始去重列表中的稳定编号
+    failures: u8,           // 仅统计已确认的站点失败
     url: Url,               // 不可记录到日志
     id: Option<Vec<u8>>,    // 仅属于当前 URL
-    retry: Option<Instant>, // 等待本地拨号许可时不能反复重试上一层失败站点
+    retry: Option<Instant>, // 失败退避或磁链站点给出的最早重询时间
     started: bool,          // 已接收本轮开始事件
     completed: bool,        // 本轮无需再发完成事件
 }
@@ -28,6 +34,8 @@ pub struct Session {
     key: u32,                                // BEP 7 会话标识
     groups: Vec<Vec<Site>>,                  // 同层随机排序，最近一次成功的站点移至层首
     active: Option<usize>,                   // 当前成功站点在该层首位
+    magnet_hints: bool,                      // 仅公开磁链允许跨站补源，绑定后保留
+    supplement: Option<Instant>,             // 首字节迟迟未到时尝试其他站点
     next: Instant,                           // 重询时限或失败后的退避期限
     epoch: u64,                              // 上一次成功时的网络版本
     failures: u32,                           // 连续整轮失败次数
@@ -39,14 +47,7 @@ pub struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.revoke();
-        self.owner
-            .handle()
-            .bt
-            .trackers
-            .0
-            .lock()
-            .unwrap()
-            .remove(&self.registration);
+        self.owner.handle().bt.trackers.remove(self.registration);
     }
 }
 
@@ -69,16 +70,33 @@ impl Session {
         }
         .ok_or(Failure::Unsupported)?;
         let mut groups = Vec::new();
+        let mut statuses = Vec::new();
         for tier in tiers {
             let mut group: Vec<_> = tier
                 .into_iter()
-                .filter(|u| wire::valid(u) && (client.settings.tracker)(u, None))
-                .map(|url| Site {
-                    url,
-                    id: None,
-                    retry: None,
-                    started: false,
-                    completed: false,
+                .filter_map(|url| {
+                    let index = statuses.len() + 1;
+                    let allowed = wire::valid(&url) && (client.settings.tracker)(&url, None);
+                    statuses.push(TrackerStatus {
+                        index,
+                        swarm,
+                        state: if allowed {
+                            Reachability::Unchecked
+                        } else {
+                            Reachability::Blocked
+                        },
+                        peers: 0,
+                        elapsed_ms: None,
+                    });
+                    allowed.then_some(Site {
+                        index,
+                        failures: 0,
+                        url,
+                        id: None,
+                        retry: None,
+                        started: false,
+                        completed: false,
+                    })
                 })
                 .collect();
             if group.is_empty() {
@@ -89,26 +107,27 @@ impl Session {
             }
             groups.push(group);
         }
+        bt_log!(
+            "tracker.session task={} swarm={swarm:?} tiers={}",
+            owner.id().1,
+            groups.len()
+        );
         if groups.is_empty() {
             return Err(Failure::Untrusted);
         }
         let key = random()?;
         let (epoch, grant) = owner.handle().network().bt_grant();
         let registration = (owner.id(), (!owner.private()).then_some(swarm));
-        if !owner
+        owner
             .handle()
             .bt
             .trackers
-            .0
-            .lock()
-            .unwrap()
-            .insert(registration)
-        {
-            return Err(Failure::Busy);
-        }
+            .register(registration, epoch, statuses)?;
         Ok(Self {
             registration,
             candidates: Vec::new(),
+            magnet_hints: matches!(owner, Owner::Magnet(_)) && groups.len() > 1,
+            supplement: None,
             client,
             owner,
             swarm,
@@ -143,6 +162,9 @@ impl Session {
     // 保持通告标识、当前站点和重询期限，绑定后不重复发送 started。
     pub(in crate::bt) fn promote(&mut self, task: &Task) {
         self.owner.promote(task, &mut self.candidates);
+        if self.supplement.is_some() && !self.candidates.is_empty() {
+            self.supplement = Some(Instant::now() + NO_PROGRESS);
+        }
     }
 
     fn revoke(&self) {
@@ -232,9 +254,15 @@ impl Session {
                 let key = random()?;
                 self.revoke();
                 (self.epoch, self.grant) = net.bt_grant();
+                self.owner
+                    .handle()
+                    .bt
+                    .trackers
+                    .reset(self.registration, self.epoch);
                 self.key = key;
                 self.candidates.clear();
                 self.next = Instant::now();
+                self.supplement = None;
                 self.failures = 0;
                 self.stop_pending = false;
                 if let Some(i) = self.active.take()
@@ -243,6 +271,7 @@ impl Session {
                     self.groups.swap(0, i);
                 }
                 for site in self.groups.iter_mut().flatten() {
+                    site.failures = 0;
                     site.id = None;
                     site.retry = None;
                     site.started = false;
@@ -250,9 +279,14 @@ impl Session {
                 }
             }
             let event = self.event(&task).ok_or(Failure::Closed)?;
-            if self.next > Instant::now() && (event == Event::Regular || self.failures != 0) {
+            if task.written > 0 || task.verified > 0 {
+                self.magnet_hints = false;
+                self.supplement = None;
+            }
+            let due = self.due();
+            if due > Instant::now() && (event == Event::Regular || self.failures != 0) {
                 tokio::select! {
-                    _=sleep_until(self.next)=>{},
+                    _=sleep_until(due)=>{},
                     result=changes.changed()=>{result.map_err(|_|Failure::Closed)?;}
                 }
                 continue;
@@ -269,6 +303,10 @@ impl Session {
                 result => return result,
             }
         }
+    }
+
+    fn due(&self) -> Instant {
+        self.supplement.map_or(self.next, |at| at.min(self.next))
     }
 
     /// 仅向当前已启动的站点发停止事件。暂停、失效或超时均结束本地授权，不触发故障切换。
@@ -306,6 +344,11 @@ impl Session {
         {
             order.remove(i);
             order.insert(0, i);
+        } else if let Some(i) = self.active
+            && self.supplement.is_some()
+        {
+            // 空回复或候选一直无法提供内容时，从下一个提示开始。
+            order.rotate_left(i + 1);
         }
         for i in order {
             for j in 0..self.groups[i].len() {
@@ -314,7 +357,9 @@ impl Session {
                     continue;
                 }
                 let site = &self.groups[i][j];
-                if !current && site.retry.is_some_and(|t| t > Instant::now()) {
+                if (!current || event == Event::Regular)
+                    && site.retry.is_some_and(|t| t > Instant::now())
+                {
                     continue;
                 }
                 let send = if !site.started {
@@ -325,6 +370,8 @@ impl Session {
                     Event::Regular
                 };
                 let message = self.message(send);
+                let index = site.index;
+                let start = Instant::now();
                 let result = tokio::select! {
                     biased;
                     _=discovery.cancel.cancelled()=>return Err(Failure::Cancelled),
@@ -335,8 +382,23 @@ impl Session {
                 {
                     return Err(Failure::Cancelled);
                 }
+                let elapsed = start.elapsed();
                 match result {
-                    Ok(reply) => return Ok(self.publish(i, j, message, reply, &discovery)),
+                    Ok(reply) => {
+                        let empty = reply.peers.is_empty();
+                        let report = self.publish(i, j, message, reply, &discovery);
+                        if send != Event::Stopped {
+                            let state = if empty {
+                                Reachability::Empty
+                            } else if report.peers.is_empty() {
+                                Reachability::Filtered
+                            } else {
+                                Reachability::Available
+                            };
+                            self.record(index, state, report.peers.len(), elapsed);
+                        }
+                        return Ok(report);
+                    }
                     Err(
                         e @ (Failure::Network(_)
                         | Failure::Busy
@@ -345,7 +407,15 @@ impl Session {
                     ) => return Err(e),
                     Err(e) => {
                         last = e;
-                        self.groups[i][j].retry = Some(Instant::now() + Duration::from_secs(15));
+                        if let Some(state) = Reachability::failure(e)
+                            && event != Event::Stopped
+                        {
+                            self.record(index, state, 0, elapsed);
+                        }
+                        let site = &mut self.groups[i][j];
+                        let delay = Duration::from_secs(15 << site.failures.min(6));
+                        site.failures = site.failures.saturating_add(1);
+                        site.retry = Some(Instant::now() + delay);
                         if current && self.owner.private() && event != Event::Stopped {
                             self.revoke();
                             self.grant = self.owner.handle().network().bt_grant().1;
@@ -358,9 +428,23 @@ impl Session {
                 }
             }
         }
+        self.supplement = None;
         self.next = Instant::now() + Duration::from_secs(15 << self.failures.min(6));
         self.failures = self.failures.saturating_add(1);
         Err(last)
+    }
+
+    fn record(&self, index: usize, state: Reachability, peers: usize, elapsed: Duration) {
+        self.owner
+            .handle()
+            .bt
+            .trackers
+            .update(self.registration, index, state, peers, elapsed);
+        bt_log!(
+            "tracker.result task={} index={index} state={state:?} elapsed_ms={} peers={peers}",
+            self.owner.id().1,
+            elapsed.as_millis()
+        );
     }
 
     fn publish(
@@ -374,6 +458,7 @@ impl Session {
         let send = message.event;
         self.groups[i].swap(0, j);
         let site = &mut self.groups[i][0];
+        site.failures = 0;
         site.retry = None;
         site.started = true;
         site.completed |= message.left == 0 && matches!(send, Event::Started | Event::Completed);
@@ -414,13 +499,48 @@ impl Session {
                 ));
             }
         }
-        if matches!(self.owner, Owner::Magnet(_)) {
+        self.supplement = None;
+        if !self.closed && self.magnet_hints {
+            // 下一站补源不缩短本站重询间隔，也不改变现有候选的授权期限。
+            self.groups[i][0].retry = Some(self.next);
+            let now = Instant::now();
+            let earliest = if peers.is_empty() {
+                now
+            } else {
+                now + NO_PROGRESS
+            };
+            self.supplement = self
+                .groups
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != i)
+                .map(|(_, tier)| tier[0].retry.unwrap_or(now).max(earliest))
+                .min();
+            let mut seen: HashSet<_> = peers.iter().map(Peer::address).collect();
+            let mut combined = peers.clone();
+            combined.extend(
+                self.candidates
+                    .drain(..)
+                    .filter(|p| p.current() && seen.insert(p.address()))
+                    .take(discovery.limits.sources.saturating_sub(peers.len())),
+            );
+            self.candidates = combined;
+        } else {
             self.candidates.clone_from(&peers);
         }
+        bt_log!(
+            "tracker.accepted task={} tier={} peers={} next_ms={}",
+            self.owner.id().1,
+            i + 1,
+            peers.len(),
+            self.due()
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+        );
         Report {
             event: send,
             peers,
-            next: (!self.closed).then_some(self.next),
+            next: (!self.closed).then_some(self.due()),
         }
     }
 
@@ -436,6 +556,11 @@ impl Session {
         let policy = &self.client.settings.tracker;
         if !policy(url, None) {
             return Err(Failure::Untrusted);
+        }
+        // 拨号窗口已满时，不要在本地等待期间反复查询 DNS 或把排队记成网络请求。
+        let network = self.owner.handle().network();
+        if network.usage().dialing >= lease.limits.dialing || network.dial_retry().is_some() {
+            return Err(Failure::Network(NetworkError::Capacity));
         }
         let host = match url.host().ok_or(Failure::Untrusted)? {
             Host::Domain(s) => s.to_owned(),
@@ -454,6 +579,15 @@ impl Session {
                 continue;
             }
             lease.dial(addr)?;
+            bt_log!(
+                "tracker.request task={} index={} tier={} site={} scheme={} event={:?}",
+                self.owner.id().1,
+                site.index,
+                i + 1,
+                j + 1,
+                url.scheme(),
+                message.event
+            );
             // 地址和拨号额度均已批准。若调用方在收发期间撤销等待，保留标记供 stop 判断。
             self.stop_pending = message.event == Event::Stopped;
             let exchange = async {

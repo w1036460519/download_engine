@@ -2,15 +2,15 @@
 use super::Magnet;
 use crate::bt::{
     BtError::{self, Magnet as Invalid},
-    Result, Torrent,
+    Result, Torrent, bt_log, tracker,
 };
 use percent_encoding::percent_decode_str;
 use sha2::{Digest, Sha256};
-use std::{net::SocketAddr, ops::RangeInclusive};
+use std::{collections::HashSet, net::SocketAddr, ops::RangeInclusive};
 use url::Url;
 
 const MAX_URI: usize = 64 * 1024;
-const MAX_HINTS: usize = 64;
+const MAX_PEERS: usize = 64;
 const MAX_SELECTIONS: usize = 1024;
 
 fn decode(s: &str) -> Result<String> {
@@ -28,6 +28,23 @@ fn decode(s: &str) -> Result<String> {
         return Err(Invalid);
     }
     Ok(decoded)
+}
+
+// 只还原从文本中粘贴的协议和主机转义。路径、查询令牌和百分号编码保持原有解码语义。
+fn tracker_value(raw: &str, repaired: &mut usize) -> Result<String> {
+    let Some((scheme, rest)) = raw.split_once(r"\://") else {
+        return decode(raw);
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "udp"
+    ) {
+        return decode(raw);
+    }
+    let (authority, suffix) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let host = authority.replace(r"\.", ".").replace(r"]\:", "]:");
+    *repaired += 1;
+    decode(&format!("{scheme}://{host}{suffix}"))
 }
 
 fn v1(s: &str) -> Result<[u8; 20]> {
@@ -88,6 +105,10 @@ impl Magnet {
     /// 解析 BEP 9 链接。冲突的同版本标识、非完整 v2 摘要、无有效标识或越界的参数会返回 Magnet。
     /// 不自动拨号，原始链接只参与任务指纹计算。跟踪器地址可能包含私有参数，不应记录到日志。
     pub fn parse(uri: &str) -> Result<Self> {
+        Self::parse_inner(uri).inspect_err(|_| bt_log!("magnet.invalid bytes={}", uri.len()))
+    }
+
+    fn parse_inner(uri: &str) -> Result<Self> {
         let (scheme, query) = uri.split_once(":?").ok_or(Invalid)?;
         if !scheme.eq_ignore_ascii_case("magnet")
             || uri.len() > MAX_URI
@@ -105,10 +126,18 @@ impl Magnet {
             peers: Vec::new(),
             selected: Vec::new(),
         };
+        let mut seen = HashSet::new();
+        let (mut hints, mut repaired, mut no_port, mut excess) = (0, 0, 0, 0);
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (k, value) = pair.split_once('=').ok_or(Invalid)?;
-            let value = decode(value)?;
-            match decode(k)?.to_ascii_lowercase().as_str() {
+            let key = decode(k)?.to_ascii_lowercase();
+            let value = if key == "tr" {
+                hints += 1;
+                tracker_value(value.trim_end(), &mut repaired)?
+            } else {
+                decode(value)?
+            };
+            match key.as_str() {
                 "xt" => {
                     let lower = value.to_ascii_lowercase();
                     if let Some(s) = lower.strip_prefix("urn:btih:") {
@@ -122,7 +151,7 @@ impl Magnet {
                 }
                 "dn" if magnet.name.is_none() && !value.is_empty() => magnet.name = Some(value),
                 "tr" => {
-                    let url = Url::parse(&value).map_err(|_| Invalid)?;
+                    let url = tracker::parse_url(&value).ok_or(Invalid)?;
                     if !matches!(url.scheme(), "http" | "https" | "udp") {
                         continue;
                     }
@@ -130,11 +159,22 @@ impl Magnet {
                         || !url.username().is_empty()
                         || url.password().is_some()
                         || url.fragment().is_some()
-                        || matches!(url.port_or_known_default(), None | Some(0))
+                        || url.port() == Some(0)
                     {
                         return Err(Invalid);
                     }
-                    if !magnet.trackers.contains(&url) {
+                    // UDP 没有可推断的默认端口。丢弃这一条提示，保留其它发现来源。
+                    if url.port_or_known_default().is_none() {
+                        no_port += 1;
+                        continue;
+                    }
+                    if !tracker::valid(&url) || seen.contains(&url) {
+                        continue;
+                    }
+                    if seen.len() == tracker::MAX_TRACKERS {
+                        excess += 1;
+                    } else {
+                        seen.insert(url.clone());
                         magnet.trackers.push(url);
                     }
                 }
@@ -157,13 +197,39 @@ impl Magnet {
                 }
                 _ => {}
             }
-            if magnet.peers.len() > MAX_HINTS || magnet.trackers.len() > MAX_HINTS {
+            if magnet.peers.len() > MAX_PEERS {
                 return Err(Invalid);
             }
         }
         if magnet.v1.is_none() && magnet.v2.is_none() {
             return Err(Invalid);
         }
+        bt_log!(
+            "magnet.parsed v1={} v2={} dn={} tr={hints} repaired={repaired} missing_port={no_port} excess={excess} retained={} explicit_peers={}",
+            magnet.v1.is_some(),
+            magnet.v2.is_some(),
+            magnet.name.is_some(),
+            magnet.trackers.len(),
+            magnet.peers.len()
+        );
+        let count = |scheme: &str| {
+            magnet
+                .trackers
+                .iter()
+                .filter(|u| u.scheme() == scheme)
+                .count()
+        };
+        bt_log!(
+            "magnet.trackers http={} https={} udp={} ipv6={}",
+            count("http"),
+            count("https"),
+            count("udp"),
+            magnet
+                .trackers
+                .iter()
+                .filter(|u| matches!(u.host(), Some(url::Host::Ipv6(_))))
+                .count()
+        );
         Ok(magnet)
     }
 

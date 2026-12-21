@@ -204,6 +204,59 @@ impl Engine {
         Ok(id)
     }
 
+    // 改选可能改变首个输出。显式恢复已有实例时按原始种子身份及整个当前布局核对。
+    pub(crate) fn match_torrent(
+        &self,
+        id: TaskId,
+        key: &TaskKey,
+        layout: Option<&Layout>,
+    ) -> Result<Option<TaskId>, Error> {
+        let task = self.tasks.get(&id).ok_or(Error::Missing)?;
+        if key.fingerprint != task.key.fingerprint || task.key.protocol != Protocol::Bt {
+            return Err(Error::Conflict);
+        }
+        self.duplicate(&task.key, layout)
+    }
+
+    pub(crate) fn begin_selection(&mut self, id: TaskId) -> Result<(), Error> {
+        let task = self.task_mut(id)?;
+        if !task
+            .managed
+            .as_ref()
+            .is_some_and(|d| matches!(d.manifest.layout, Layout::Torrent { .. }))
+        {
+            return Err(Error::Unsupported);
+        }
+        task.finalizing = true;
+        task.stop();
+        Ok(())
+    }
+
+    pub(crate) fn end_selection(
+        &mut self,
+        id: TaskId,
+        result: Option<crate::storage::RecoveredTask>,
+    ) -> Result<(), Error> {
+        let registry = self.bt.clone();
+        let task = self.task_mut(id)?;
+        task.finalizing = false;
+        let Some(recovered) = result else {
+            return Ok(());
+        };
+        let disk = recovered.managed.ok_or(Error::InvalidStore)?;
+        registry.reselect(id, &disk.manifest, &recovered.ranges);
+        task.managed = Some(disk);
+        task.authorized = Ranges::default();
+        task.durable = Ranges::default();
+        task.verified = Ranges::default();
+        for range in recovered.ranges {
+            task.accept_unit(range);
+        }
+        task.progress.lock().unwrap().completed_size =
+            recovered.state.completed.then_some(task.durable.bytes);
+        Ok(())
+    }
+
     pub(crate) fn needs_binding(
         &self,
         id: TaskId,
@@ -214,7 +267,7 @@ impl Engine {
         if self.magnet_id(key)? != Some(id) {
             return Err(Error::Missing);
         }
-        if !matches!(layout, Layout::Files(_))
+        if !matches!(layout, Layout::Files(_) | Layout::Torrent { .. })
             || crate::integrity::ProofKind::parse(fingerprint).is_none()
         {
             return Err(Error::InvalidInput);
@@ -247,6 +300,17 @@ impl Engine {
         t.deleting = true;
         t.stop();
         Ok(())
+    }
+
+    pub(crate) fn current_disk(&self, id: TaskId) -> Option<&Arc<Managed>> {
+        self.tasks.get(&id)?.managed.as_ref()
+    }
+
+    pub(crate) fn has_parts(&self, id: TaskId) -> bool {
+        self.tasks
+            .get(&id)
+            .and_then(|t| t.managed.as_ref())
+            .is_some_and(|d| d.manifest.cross_file.is_some())
     }
 
     pub(crate) fn purging(&self, id: TaskId) -> bool {

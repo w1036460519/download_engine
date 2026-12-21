@@ -119,8 +119,8 @@ impl Socket {
             .tx
             .map(|state| Box::new(Output::new(state)) as Box<dyn Encoder>);
         (
-            Input::new(ReadHalf::Tcp(input), self.rx),
-            Writer::with_encoder(WriteHalf::Tcp(output), budget, idle, encoder),
+            Input::new(ReadHalf::Tcp(input.into()), self.rx),
+            Writer::with_encoder(WriteHalf::Tcp(output.into()), budget, idle, encoder),
         )
     }
 
