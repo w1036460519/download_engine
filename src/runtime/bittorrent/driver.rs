@@ -1,7 +1,7 @@
 //! 一个实例只有一个调度循环。暂停保留通告时钟，换网重建授权，元数据绑定保留原会话。
 use super::{
     Approval, Bound, BtConfig, BtState, Status,
-    peers::{Key, Peers, Transport},
+    peers::{PeerPool, Peers, Transport},
 };
 use crate::{
     Download, EngineHandle, Error, TaskId,
@@ -141,7 +141,17 @@ impl Context {
             && let Some(pex) = &self.config.pex
             && !enabled.contains(&Source::Pex)
         {
-            session.enable_pex(pex.clone()).await.map_err(Peer)?;
+            let mut pex = pex.clone();
+            let punches = if let Some(utp) = &self.config.utp {
+                pex.port = utp.exchange_port(pex.port).await;
+                Some(utp.allow_invites)
+            } else {
+                None
+            };
+            session
+                .enable_peer_exchange(pex, punches)
+                .await
+                .map_err(Peer)?;
         }
         Ok(())
     }
@@ -196,8 +206,20 @@ impl Driver {
 
     pub(super) async fn run(mut self) -> BtState {
         let stop = self.stop.clone();
+        let h = self.context.h.clone();
+        let id = self.context.id;
+        let plan = h.bt.trackers.get(id).expect("registered BT task");
+        let checkpoints = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                if let Err(e) = plan.flush(&h, id).await {
+                    bt_log!("tracker.checkpoint task={} error={e:?}", id.1);
+                }
+            }
+        };
         let state = tokio::select! {
             biased;
+            _=checkpoints=>unreachable!(),
             _ = stop.cancelled() => {
                 // 主动退出仅给已启动的站点一次有限的停止机会，不为未启动的来源拨号。
                 let deadline = Instant::now() + Duration::from_secs(1);
@@ -213,6 +235,13 @@ impl Driver {
                 Err(e) => BtState::Failed(e),
             }
         };
+        plan.changed();
+        if state != BtState::Removed
+            && let Err(e) = plan.flush(&h, id).await
+        {
+            bt_log!("tracker.checkpoint task={} error={e:?}", id.1);
+        }
+        h.bt.trackers.forget(id);
         bt_log!("task.exit task={} state={state:?}", self.context.id.1);
         state
     }
@@ -222,18 +251,29 @@ impl Driver {
         let mut changed = Changes::new(&ctx.h);
         let mut epoch = ctx.h.network().epoch();
         let mut metadata = None;
-        let mut preferred = None;
+        let mut pool = PeerPool::default();
         loop {
             let state = ctx.state().await?;
             if state == BtState::Removed {
                 return Ok(());
             }
             if epoch != ctx.h.network().epoch() || state == BtState::Completed {
-                preferred = None;
+                if epoch != ctx.h.network().epoch()
+                    && let Some(plan) = ctx.h.bt.trackers.get(ctx.id)
+                {
+                    plan.network_changed();
+                }
+                pool = PeerPool::default();
                 self.session = self.bound.session(&ctx.config);
                 epoch = ctx.h.network().epoch();
             }
             ctx.publish(state);
+            if state == BtState::Paused
+                && let Some(plan) = ctx.h.bt.trackers.get(ctx.id)
+                && let Err(e) = plan.flush(&ctx.h, ctx.id).await
+            {
+                ctx.error(Peer(e.into()));
+            }
             if ctx.status.borrow().metadata.is_some() {
                 let approval = tokio::select! {
                     r = changed.changed() => { r.map_err(|e| Peer(e.into()))?; continue; }
@@ -260,6 +300,19 @@ impl Driver {
                     }
                     Err(e) => {
                         let _ = approval.reply.send(Err(e));
+                        // 落库前的错误允许用户修正选择。落库后已不能再分配路径，
+                        // 驱动提升失败必须退出，让宿主按原布局重新授权。
+                        if ctx
+                            .h
+                            .snapshot(ctx.id)
+                            .await
+                            .map_err(|err| Peer(err.into()))?
+                            .task
+                            .selected_size
+                            .is_some()
+                        {
+                            return Err(Peer(e));
+                        }
                     }
                 }
                 continue;
@@ -289,7 +342,7 @@ impl Driver {
                 &mut self.session,
                 epoch,
                 &mut changed,
-                &mut preferred,
+                &mut pool,
             )
             .await;
             match result {
@@ -329,7 +382,7 @@ impl Driver {
         session: &mut Session,
         epoch: u64,
         changed: &mut Changes,
-        preferred: &mut Option<Key>,
+        pool: &mut PeerPool,
     ) -> Result<Option<Metadata>> {
         ctx.activate(bound, session).await?;
         let transport = match &ctx.config.utp {
@@ -346,12 +399,51 @@ impl Driver {
             epoch,
             transport,
             matches!(bound, Bound::Pending(_)),
-            preferred,
+            pool,
         );
+        peers.refresh(&live);
         loop {
             let state = ctx.state().await?;
             if ctx.h.network().epoch() != epoch {
                 return Ok(None);
+            }
+            // 丢弃发现等待会取消在途通告和查询，但保留站点时钟及候选授权。
+            // Peer future 必须继续被轮询，才能释放窗口、读取 EOF 和响应强制关闭。
+            if state == BtState::Paused {
+                drop(live);
+                ctx.publish(state);
+                if let Some(plan) = ctx.h.bt.trackers.get(ctx.id)
+                    && let Err(e) = plan.flush(&ctx.h, ctx.id).await
+                {
+                    ctx.error(Peer(e.into()));
+                }
+                if matches!(bound, Bound::Pending(_)) {
+                    return Ok(None);
+                }
+                loop {
+                    if !peers.busy() || ctx.h.network().epoch() != epoch {
+                        return Ok(None);
+                    }
+                    let state = ctx.state().await?;
+                    if state != BtState::Paused {
+                        if !matches!(
+                            state,
+                            BtState::Downloading | BtState::Seeding | BtState::Blocked
+                        ) {
+                            return Ok(None);
+                        }
+                        break;
+                    }
+                    tokio::select! {
+                        r=changed.changed()=>r.map_err(|e|Peer(e.into()))?,
+                        result=peers.finished(true)=>{
+                            if let Err(e @ (BtError::Kernel(Error::FileChanged|Error::InvalidStore|Error::Storage)|BtError::HashConflict(_)))=result { return Err(Peer(e)); }
+                        }
+                    }
+                }
+                live = session.live().map_err(Peer)?;
+                peers.refresh(&live);
+                continue;
             }
             // stopped 的回包可能晚于重新允许分享的命令。只替换已结束的会话，
             // 其它寻址版本仍保留各自的重询期限。
@@ -368,7 +460,7 @@ impl Driver {
             let wake = match state {
                 BtState::Resolving | BtState::Downloading | BtState::Seeding => {
                     ctx.publish(state);
-                    peers.fill(&live, &ctx.config, &ctx.h)
+                    peers.fill(&ctx.config, &ctx.h)
                 }
                 // 已启动的站点按协议顺序通告 completed、stopped。停止期间不再发起新拨号。
                 BtState::Completed if live.has_tracker() || peers.busy() => {
@@ -385,12 +477,13 @@ impl Driver {
             tokio::select! {
                 r = changed.changed() => r.map_err(|e| Peer(e.into()))?,
                 event = live.changed() => {
+                    peers.refresh(&live);
                     match event {
                         Ok(_) | Err(Failure::Tracker(tracker::Failure::Closed) | Failure::Dht(dht::Failure::Closed)) => {}
                         Err(error) => ctx.error(error),
                     }
                 }
-                result = peers.finished() => match result {
+                result = peers.finished(false) => match result {
                     Ok(Some(metadata)) => return Ok(Some(metadata)),
                     Err(e @ BtError::Kernel(Error::FileChanged | Error::InvalidStore | Error::Storage))
                         | Err(e @ BtError::HashConflict(_)) => return Err(Peer(e)),

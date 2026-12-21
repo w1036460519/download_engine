@@ -2,6 +2,9 @@
 //! 只交换已通过握手的连接。来自网络的候选必须由应用选取并独立连接。
 mod book;
 mod channel;
+mod punch;
+pub(crate) use punch::Invitation;
+pub(super) use punch::{request, serve as serve_punches};
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -40,14 +43,15 @@ pub struct Settings {
 pub(super) struct Slot(Mutex<Weak<Core>>);
 
 struct Core {
-    settings: Settings,          // 用户为该任务提供的授权范围
-    net: Network,                // 拨号及地址版本由公共网络管理器掌握
-    task: TaskId,                // 只属于一个任务实例
-    epoch: u64,                  // 换网后原有会话不能继续转发
-    stop: CancellationToken,     // 撤销发现和从本会话建立的连接
-    book: Mutex<Book>,           // 不持锁调用外部地址策略或等待网络
+    punches: Option<bool>, // 未启用 µTP 时不协商打洞。被动邀请还要求宿主显式允许。
+    settings: Settings,    // 用户为该任务提供的授权范围
+    net: Network,          // 拨号及地址版本由公共网络管理器掌握
+    task: TaskId,          // 只属于一个任务实例
+    epoch: u64,            // 换网后原有会话不能继续转发
+    stop: CancellationToken, // 撤销发现和从本会话建立的连接
+    book: Mutex<Book>,     // 不持锁调用外部地址策略或等待网络
     topology: watch::Sender<()>, // 连接和协商变化，唤醒通告发送端
-    changed: watch::Sender<()>,  // 提示应用重新读取候选快照
+    changed: watch::Sender<()>, // 提示应用重新读取候选快照
 }
 impl Core {
     fn capacity(&self) -> Result<usize> {
@@ -76,6 +80,14 @@ impl Session {
     /// 为已经绑定元数据的公开任务开启交换。私有种子、删除中的任务、网络策略拒绝
     /// 或同一任务已有活动会话时失败。需在建立初始连接前调用。
     pub async fn new(task: &Task, settings: Settings) -> Result<Self> {
+        Self::configured(task, settings, None).await
+    }
+
+    pub(super) async fn configured(
+        task: &Task,
+        settings: Settings,
+        punches: Option<bool>,
+    ) -> Result<Self> {
         if task.torrent().is_private() {
             return Err(BtError::Private);
         }
@@ -94,6 +106,7 @@ impl Session {
         }
         let (tx, changed) = watch::channel(());
         let core = Arc::new(Core {
+            punches,
             settings,
             net,
             task: task.id(),
@@ -116,13 +129,19 @@ impl Session {
     pub fn peers(&self) -> Result<Vec<Peer>> {
         let limit = self.core.capacity()?;
         let settings = &self.core.settings;
-        let list = self.core.book.lock().unwrap().candidates();
+        let (list, invitations) = {
+            let mut book = self.core.book.lock().unwrap();
+            (book.candidates(), book.punch.invitations())
+        };
         let until = Instant::now() + Duration::from_secs(300);
-        Ok(list
+        let invited = invitations
             .into_iter()
-            .filter(|(_, a, _)| (settings.peer)(*a))
+            .map(|(swarm, addr, ticket)| (swarm, addr, ticket.valid.clone(), Some(ticket)));
+        Ok(invited
+            .chain(list.into_iter().map(|(s, a, t)| (s, a, t, None)))
+            .filter(|(_, a, _, _)| (settings.peer)(*a))
             .take(limit)
-            .map(|(swarm, address, token)| {
+            .map(|(swarm, address, token, invitation)| {
                 Peer::new(
                     Owner::Task(self.task.clone()),
                     swarm,
@@ -130,6 +149,7 @@ impl Session {
                     self.core.epoch,
                     settings.peer_id,
                     Grant {
+                        invitation,
                         source: Source::Pex,
                         remote: None,
                         until,

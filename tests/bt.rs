@@ -7,6 +7,8 @@ mod peer;
 #[path = "common/tls.rs"]
 mod tls;
 use peer::*;
+#[path = "bt/bitfield.rs"]
+mod bitfield;
 #[path = "bt/concurrency.rs"]
 mod concurrency;
 #[path = "bt/control.rs"]

@@ -197,6 +197,9 @@ async fn paused_restart_rejects_changed_files_and_preserves_the_first_verified_p
     ));
     quiet(&site).await;
     command(&app, Command::Resume(Target::Task(id))).await;
+    // 暂停前没有发 stopped，恢复后仍须遵守站点先前的通告间隔。
+    quiet(&site).await;
+    advance_peer_clock(61).await;
     assert!(announce(&site, &remote).await.contains("left=4&"));
     let mut s = socket(&remote, torrent().info_hash()).await;
     start(&mut s, 0xc0, 0x80).await;
@@ -326,18 +329,22 @@ async fn transfer_utp(tcp_first: bool, busy_port: bool) {
 }
 
 #[tokio::test]
-async fn denied_tracker_does_not_dial_or_lose_failure_diagnostics() {
+async fn failed_p2p_bt_denied_tracker_preserves_diagnostics_until_reauthorized() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let dir = tempfile::tempdir().unwrap();
     let app = open(&dir).await;
     let site = server().await;
+    let granted = Arc::new(AtomicBool::new(false));
+    let allowed = granted.clone();
     let mut denied = tracker::settings();
-    denied.tracker = Arc::new(|_, _| false);
+    denied.tracker = Arc::new(move |_, _| allowed.load(Ordering::Relaxed));
     let config = Arc::new(BtConfig {
         tracker: Some(Client::new(denied).unwrap()),
         ..settings()
     });
     let mut t = app
-        .add_bt(source(&dir, &site, true), config, false)
+        .add_bt(source(&dir, &site, true), config.clone(), false)
         .await
         .unwrap();
     let id = t.id();
@@ -346,12 +353,36 @@ async fn denied_tracker_does_not_dial_or_lose_failure_diagnostics() {
     ));
     wait(&mut t, expected).await;
     quiet(&site).await;
+    // 仅解除暂停不会重建已退出的驱动，错误的来源也不能清除失败信息。
+    granted.store(true, Ordering::Relaxed);
+    command(&app, Command::Resume(Target::Task(id))).await;
+    assert!(matches!(
+        app.restore_bt(id, source(&dir, &site, false), config.clone())
+            .await,
+        Err(BtError::Kernel(Error::Conflict))
+    ));
     assert_eq!(app.bt_state(id).await.unwrap(), expected);
+    assert_eq!(app.failed_p2p_tasks().await.unwrap(), [id].into());
+    command(&app, Command::Pause(Target::Task(id))).await;
     let mut t = app
-        .restore_bt(id, source(&dir, &site, true), Arc::new(settings()))
+        .restore_bt(id, source(&dir, &site, true), config.clone())
         .await
         .unwrap();
+    assert_eq!(t.id(), id);
+    wait(&mut t, BtState::Paused).await;
+    assert!(app.failed_p2p_tasks().await.unwrap().is_empty());
+    // 重复授权应复用同一驱动，两份观察者同时收到状态，Tracker 仅收到一次通告。
+    let mut again = app
+        .restore_bt(id, source(&dir, &site, true), config)
+        .await
+        .unwrap();
+    quiet(&site).await;
+    command(&app, Command::Resume(Target::Task(id))).await;
     assert!(reply(&site, &response(&[])).await.contains("event=started"));
+    wait(&mut t, BtState::Downloading).await;
+    wait(&mut again, BtState::Downloading).await;
+    assert_eq!(app.management().task_ids().await.unwrap(), vec![id]);
+    quiet(&site).await;
     command(&app, Command::Remove(id)).await;
     wait(&mut t, BtState::Removed).await;
     app.shutdown().await.unwrap();
@@ -456,6 +487,19 @@ async fn incoming_seed(via_utp: bool) {
         connections[0].path,
         if via_utp { Path::Utp } else { Path::Tcp }
     );
+    // 协议暂停拒绝新入站，已经完成 MSE 握手的连接继续由原会话持有。
+    let target = Target::Protocol(Protocol::Bt);
+    command(&app, Command::Pause(target)).await;
+    wait(&mut task, BtState::Paused).await;
+    quiet(&site).await;
+    let retained = app.management().connections(task.id()).await.unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].id, connections[0].id);
+    command(&app, Command::Resume(target)).await;
+    wait(&mut task, BtState::Seeding).await;
+    let resumed = app.management().connections(task.id()).await.unwrap();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].id, connections[0].id);
     let (result, ()) = tokio::join!(app.shutdown(), stopped(&site));
     result.unwrap();
     if let Some(udp) = udp {
@@ -557,4 +601,222 @@ async fn shared_listener_utp_half_open_tracks_pause_resume_and_network_epoch() {
     }
     let (result, ()) = tokio::join!(app.shutdown(), stopped(&site));
     result.unwrap();
+}
+
+#[tokio::test]
+async fn disabled_completed_announces_keep_upload_alive_and_can_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let (site, remote) = (server().await, server().await);
+    let mut t = app
+        .add_bt_with_announce(
+            source(&dir, &site, false),
+            Arc::new(settings()),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    announce(&site, &remote).await;
+    let hash = tracker::torrent(&[endpoint(&site)], false).info_hash();
+    let mut peer = socket(&remote, hash).await;
+    download(&mut peer).await;
+    finished(&site).await;
+    stopped(&site).await;
+    wait(&mut t, BtState::Seeding).await;
+    send(&mut peer, &[2]).await;
+    assert_eq!(read(&mut peer).await, [1]);
+    send(&mut peer, &request(6, 0, 0, 4)).await;
+    assert_eq!(read(&mut peer).await, piece(0, 0, b"data"));
+    quiet(&site).await;
+    app.update_bt_trackers(t.id(), vec![], Some(true))
+        .await
+        .unwrap();
+    let line = announce(&site, &remote).await;
+    assert!(line.contains("event=started") && line.contains("left=0&"));
+    // 服务端写完响应时，引擎可能还没有确认新会话。
+    timeout(TIME, async {
+        while app.bt_trackers(t.id()).await.unwrap()[0].successes < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (result, ()) = tokio::join!(app.shutdown(), stopped(&site));
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn tracker_increment_is_idempotent_wakes_waiter_and_restores_policy_and_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let (site, extra) = (server().await, server().await);
+    let cfg = Arc::new(settings());
+    let t = app
+        .add_bt(source(&dir, &site, false), cfg.clone(), false)
+        .await
+        .unwrap();
+    let id = t.id();
+    reply(&site, &response(&[])).await;
+    let r = app
+        .update_bt_trackers(
+            id,
+            vec![
+                endpoint(&site),
+                endpoint(&extra),
+                endpoint(&extra),
+                "bad".into(),
+            ],
+            Some(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!((r.added, r.duplicated, r.invalid, r.total), (1, 2, 1, 2));
+    reply(&extra, b"d14:failure reason6:secrete").await;
+    let s = timeout(TIME, async {
+        loop {
+            let rows = app.bt_trackers(id).await.unwrap();
+            if rows[1].failures == 1 {
+                break rows[1];
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(s.traffic.received > 0 && s.traffic.sent > 0);
+    let r = app
+        .update_bt_trackers(id, vec![endpoint(&extra)], None)
+        .await
+        .unwrap();
+    assert_eq!((r.added, r.duplicated), (0, 1));
+    assert_eq!(app.bt_trackers(id).await.unwrap()[1], s);
+    let (res, ()) = tokio::join!(app.shutdown(), stopped(&site));
+    res.unwrap();
+    let app = open(&dir).await;
+    app.restore_bt(id, source(&dir, &site, false), cfg)
+        .await
+        .unwrap();
+    let r = app.update_bt_trackers(id, vec![], None).await.unwrap();
+    assert!(!r.announce_after_complete);
+    assert_eq!(r.total, 2);
+    assert_eq!(app.bt_trackers(id).await.unwrap()[1], s);
+    reply(&site, &response(&[])).await;
+    quiet(&extra).await;
+    let (res, ()) = tokio::join!(app.shutdown(), stopped(&site));
+    res.unwrap();
+}
+
+/// 模拟一个持续传输的 Peer。第二个 Block 先返回，摘要和文件仍按原顺序提交。
+#[tokio::test]
+async fn pipelined_peer_outlives_initial_deadline_and_reorders_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (site, remote) = (server().await, server().await);
+    let payload = [vec![1u8; 16384], vec![2; 16384], vec![3; 37]].concat();
+    let data = single(&payload, 32768);
+    let torrent = Torrent::parse(&encoding::dict(&[
+        (b"announce", encoding::bytes(endpoint(&site).as_bytes())),
+        (b"info", data[7..data.len() - 1].to_vec()),
+    ]))
+    .unwrap();
+    let hash = torrent.info_hash();
+    let source = BtSource::Torrent {
+        torrent,
+        entries: files(&dir, payload.len() as u64),
+    };
+    let mut cfg = settings();
+    cfg.session_timeout = Duration::from_secs(2);
+    cfg.connection.idle_timeout = Duration::from_secs(20);
+    let app = open(&dir).await;
+    let mut task = app.add_bt(source, Arc::new(cfg), false).await.unwrap();
+    announce(&site, &remote).await;
+    let mut s = socket(&remote, hash).await;
+    start(&mut s, 0xc0, 0).await;
+    for offset in [0, 16384] {
+        assert_eq!(read(&mut s).await, request(6, 0, offset, 16384));
+    }
+    advance_peer_clock(3).await;
+    send(&mut s, &piece(0, 16384, &payload[16384..32768])).await;
+    send(&mut s, &piece(0, 0, &payload[..16384])).await;
+    assert_eq!(read(&mut s).await, [4, 0, 0, 0, 0]);
+    assert_eq!(read(&mut s).await, request(6, 1, 0, 37));
+    send(&mut s, &piece(1, 0, &payload[32768..])).await;
+    finished(&site).await;
+    wait(&mut task, BtState::Seeding).await;
+    assert_eq!(fs::read(dir.path().join("out")).unwrap(), payload);
+    // 做种时暂停只收回上传资格，恢复后可以继续在原连接提供已验证数据。
+    assert_eq!(read(&mut s).await, [4, 0, 0, 0, 1]);
+    assert_eq!(read(&mut s).await, [3]);
+    send(&mut s, &[2]).await;
+    assert_eq!(read(&mut s).await, [1]);
+    command(&app, Command::Pause(Target::Task(task.id()))).await;
+    wait(&mut task, BtState::Paused).await;
+    assert_eq!(read(&mut s).await, [0]);
+    let paused = app.management().session().await.unwrap();
+    assert_eq!(paused.network.connected, 1);
+    assert_eq!(paused.windows, Default::default());
+    assert_eq!(paused.active.uploads, 0);
+    command(&app, Command::Resume(Target::Task(task.id()))).await;
+    wait(&mut task, BtState::Seeding).await;
+    assert_eq!(read(&mut s).await, [1]);
+    send(&mut s, &request(6, 1, 0, 37)).await;
+    assert_eq!(read(&mut s).await, piece(1, 0, &payload[32768..]));
+    command(&app, Command::Remove(task.id())).await;
+    assert_eq!(
+        app.management().session().await.unwrap().network.connected,
+        0
+    );
+    app.shutdown().await.unwrap();
+}
+
+/// 反复收到控制帧也不能延长请求截止时间。暂停、继续不能让故障节点跳过冷却。
+#[tokio::test]
+async fn stalled_peer_cools_down_across_pause_and_releases_the_piece() {
+    let dir = tempfile::tempdir().unwrap();
+    let (site, remote) = (server().await, server().await);
+    let mut cfg = settings();
+    cfg.connection.idle_timeout = Duration::from_secs(10);
+    let app = open(&dir).await;
+    let mut task = app
+        .add_bt(source(&dir, &site, false), Arc::new(cfg), false)
+        .await
+        .unwrap();
+    let hash = tracker::torrent(&[endpoint(&site)], false).info_hash();
+    announce(&site, &remote).await;
+    let mut s = socket(&remote, hash).await;
+    start(&mut s, 0x80, 0).await;
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
+    advance_peer_clock(6).await;
+    send(&mut s, &[]).await;
+    advance_peer_clock(5).await;
+    assert_eq!(read(&mut s).await, request(8, 0, 0, 4));
+    timeout(TIME, async {
+        while !matches!(
+            task.last_error(),
+            Some(download_kernel::bt::discovery::Failure::Peer(
+                BtError::Timeout
+            ))
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    command(&app, Command::Pause(Target::Task(task.id()))).await;
+    wait(&mut task, BtState::Paused).await;
+    command(&app, Command::Resume(Target::Task(task.id()))).await;
+    wait(&mut task, BtState::Downloading).await;
+    advance_peer_clock(15).await;
+    quiet(&remote).await;
+    advance_peer_clock(19).await;
+    let mut peer = socket(&remote, hash).await;
+    download(&mut peer).await;
+    finished(&site).await;
+    wait(&mut task, BtState::Seeding).await;
+    app.set_online(false).await.unwrap();
+    let view = app.management().session().await.unwrap();
+    assert_eq!(view.network.occupied, 0);
+    assert_eq!(view.network.discoveries, 0);
+    quiet(&site).await;
+    app.shutdown().await.unwrap();
 }

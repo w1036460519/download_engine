@@ -2,22 +2,32 @@
 use super::*;
 
 impl Managed {
-    pub(super) fn slot_file(&self) -> Result<&OwnedFile, Error> {
+    pub(super) fn parts_file(&self) -> Result<&OwnedFile, Error> {
         self.manifest.cross_file.as_ref().ok_or(Error::InvalidStore)
     }
 
-    pub(super) fn write_slot(
+    pub(in crate::storage) fn compact_parts(
         &self,
-        state: &mut Ledger,
-        offset: u64,
-        data: &[u8],
+        dest: &OwnedFile,
+        units: &[Unit],
     ) -> Result<(), Error> {
-        let file = self.slot_file()?;
+        let state = self.ledger.lock().map_err(|_| Error::Storage)?;
+        self.current(&state, None)?;
+        self.cross
+            .copy_committed(self.parts_file()?, dest, units, Some(&state.records))
+    }
+
+    fn write_padding(&self, state: &mut Ledger, offset: u64, data: &[u8]) -> Result<(), Error> {
+        let file = self.parts_file()?;
         let mut writer = file.open_at(offset, true)?;
-        let result = writer.write_all(data);
+        let result =
+            writer
+                .write_all(data)
+                .storage_at("write_parts", &file.path, offset, data.len() as u64);
         // 磁盘满时可能发生部分写入。允许在同一位置重试，但不登记已写区间。
+        drop(writer);
         state.cross_version = Some(file.stamp()?);
-        result.map_err(|_| Error::Storage)
+        result
     }
 
     pub(super) fn fill_padding(
@@ -34,14 +44,14 @@ impl Managed {
             let mut pos = span.start;
             while pos < span.end {
                 let size = (span.end - pos).min(ZERO.len() as u64) as usize;
-                self.write_slot(state, base + (pos - range.start), &ZERO[..size])?;
+                self.write_padding(state, base + (pos - range.start), &ZERO[..size])?;
                 pos += size as u64;
             }
         }
         Ok(())
     }
 
-    // 调用前已验证整片。从同一个槽定位各输出范围，复核时只修复身份未变的托管文件。
+    // 调用前已验证整片。从同一条记录定位各输出范围，复核时只修复身份未变的托管文件。
     pub(super) fn project(
         &self,
         state: &mut Ledger,
@@ -49,7 +59,8 @@ impl Managed {
         range: &Range<u64>,
         recover: bool,
     ) -> Result<(), Error> {
-        let mut input = self.slot_file()?.open_at(base, false)?;
+        let parts = self.parts_file()?;
+        let mut input = parts.open_at(base, false)?;
         let mut source = [0u8; 32 * 1024];
         let mut target = [0u8; 32 * 1024];
         let first = self
@@ -69,50 +80,84 @@ impl Managed {
             let mut output = file.open_at(pos - part.span.start, !recover)?;
             input
                 .seek(SeekFrom::Start(base + (pos - range.start)))
-                .map_err(|_| Error::Storage)?;
+                .storage_at("seek_parts", &parts.path, base + (pos - range.start), 0)?;
             let mut dirty = false;
-            while pos < end {
-                let n = (end - pos).min(source.len() as u64) as usize;
-                input
-                    .read_exact(&mut source[..n])
-                    .map_err(|_| Error::Storage)?;
-                let offset = pos - part.span.start;
-                let matches = if recover {
-                    match output.read_exact(&mut target[..n]) {
-                        Ok(()) => target[..n] == source[..n],
-                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
-                        Err(_) => return Err(Error::Storage),
+            let result = (|| {
+                while pos < end {
+                    let n = (end - pos).min(source.len() as u64) as usize;
+                    input.read_exact(&mut source[..n]).storage_at(
+                        "read_parts",
+                        &parts.path,
+                        base + (pos - range.start),
+                        n as u64,
+                    )?;
+                    let offset = pos - part.span.start;
+                    let matches = if recover {
+                        match output.read_exact(&mut target[..n]) {
+                            Ok(()) => target[..n] == source[..n],
+                            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+                            Err(e) => {
+                                return Err(e).storage_at(
+                                    "read_output",
+                                    &file.path,
+                                    offset,
+                                    n as u64,
+                                );
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if !matches {
+                        if recover && !dirty {
+                            output = file.open_at(offset, true)?;
+                        }
+                        output.seek(SeekFrom::Start(offset)).storage_at(
+                            "seek_output",
+                            &file.path,
+                            offset,
+                            0,
+                        )?;
+                        dirty = true;
+                        output.write_all(&source[..n]).storage_at(
+                            "write_output",
+                            &file.path,
+                            offset,
+                            n as u64,
+                        )?;
+                        output.seek(SeekFrom::Start(offset)).storage_at(
+                            "seek_output",
+                            &file.path,
+                            offset,
+                            0,
+                        )?;
+                        output.read_exact(&mut target[..n]).storage_at(
+                            "read_output",
+                            &file.path,
+                            offset,
+                            n as u64,
+                        )?;
+                        if target[..n] != source[..n] {
+                            return Err(std::io::ErrorKind::InvalidData.into()).storage_at(
+                                "verify_output",
+                                &file.path,
+                                offset,
+                                n as u64,
+                            );
+                        }
                     }
-                } else {
-                    false
-                };
-                if !matches {
-                    if recover && !dirty {
-                        output = file.open_at(offset, true)?;
-                    }
-                    output
-                        .seek(SeekFrom::Start(offset))
-                        .map_err(|_| Error::Storage)?;
-                    let result = output.write_all(&source[..n]);
-                    state.versions[i] = Some(file.stamp()?);
-                    result.map_err(|_| Error::Storage)?;
-                    dirty = true;
-                    output
-                        .seek(SeekFrom::Start(offset))
-                        .map_err(|_| Error::Storage)?;
-                    output
-                        .read_exact(&mut target[..n])
-                        .map_err(|_| Error::Storage)?;
-                    if target[..n] != source[..n] {
-                        return Err(Error::Storage);
-                    }
+                    pos += n as u64;
                 }
-                pos += n as u64;
-            }
+                if dirty {
+                    output.sync_all().storage("sync_output", &file.path)?;
+                }
+                Ok(())
+            })();
+            drop(output);
             if dirty {
-                output.sync_all().map_err(|_| Error::Storage)?;
                 state.versions[i] = Some(file.stamp()?);
             }
+            result?;
         }
         Ok(())
     }

@@ -5,7 +5,7 @@ use download_kernel::{
     bt::{self, Torrent, dht, pex, tracker},
     ed2k::{self, kad, server},
     runtime::{BtConfig, BtDht, BtUtp, Ed2kConfig, Ed2kKad, Ed2kServer},
-    storage::Entry,
+    storage::{Entry, StorageResult},
     transfer::DiskId,
 };
 use std::{
@@ -62,22 +62,33 @@ impl Sources {
                 let _ = kernel.listen_bt_utp(cfg.clone()).await;
             }
             bt = "unavailable";
-            if let (Some(cfg), Some(port)) = (&self.public, settings.bt_port)
-                && let Ok(socket) = TcpListener::bind((ip, port.get())).await
-                && kernel
-                    .listen_bt(socket, cfg.clone(), Arc::new(move |a| allowed(local, a)))
-                    .is_ok()
-            {
-                bt = "listening";
+            if let (Some(cfg), Some(port)) = (&self.public, settings.bt_port) {
+                let addr = (ip, port.get()).into();
+                let allow: bt::PeerPolicy = Arc::new(move |a| allowed(local, a));
+                if settings.start_offline {
+                    if kernel.defer_bt(addr, cfg.clone(), allow).is_ok() {
+                        bt = "waiting";
+                    }
+                } else if let Ok(socket) = TcpListener::bind(addr).await
+                    && kernel.listen_bt(socket, cfg.clone(), allow).is_ok()
+                {
+                    bt = "listening";
+                }
             }
         }
         if settings.ed2k_inbound {
             ed = "unavailable";
-            if let Some(cfg) = &self.ed2k
-                && let Ok(socket) = TcpListener::bind((ip, cfg.connection.port.get())).await
-                && kernel.listen_ed2k(socket, cfg.clone()).await.is_ok()
-            {
-                ed = "listening";
+            if let Some(cfg) = &self.ed2k {
+                let addr = (ip, cfg.connection.port.get()).into();
+                if settings.start_offline {
+                    if kernel.defer_ed2k(addr, cfg.clone()).await.is_ok() {
+                        ed = "waiting";
+                    }
+                } else if let Ok(socket) = TcpListener::bind(addr).await
+                    && kernel.listen_ed2k(socket, cfg.clone()).await.is_ok()
+                {
+                    ed = "listening";
+                }
             }
         }
         serde_json::json!({"bt":bt,"ed2k":ed})
@@ -103,7 +114,7 @@ impl Sources {
             .map_err(|_| -3)?;
             let utp = BtUtp::after_tcp(bind(local).into(), peer.clone());
             let utp = Arc::new(if s.bt_inbound {
-                utp.prefer_port(port)
+                utp.prefer_port(port).accept_holepunches()
             } else {
                 utp
             });
@@ -112,7 +123,7 @@ impl Sources {
                     connection: bt::Config {
                         peer_id,
                         expected_peer: None,
-                        idle_timeout: IDLE,
+                        idle_timeout: Duration::from_secs(180),
                         disk: DISK,
                         encryption: Default::default(),
                     },
@@ -131,7 +142,8 @@ impl Sources {
                     }),
                     pex: (!private).then(|| pex::Settings {
                         peer_id,
-                        port: None,
+                        // 只在用户开启入站后声明监听端口。运行时还会核对 UDP 绑定结果。
+                        port: s.bt_inbound.then_some(port),
                         peer: peer.clone(),
                         forward: Arc::new(|_, _| false),
                     }),
@@ -203,13 +215,21 @@ fn ed_config(s: &Settings, port: NonZeroU16) -> Result<Ed2kConfig, i32> {
 pub async fn torrent(path: PathBuf) -> Result<Torrent, Error> {
     const MAX: u64 = 16 * 1024 * 1024;
     tokio::task::spawn_blocking(move || {
-        if !path.is_absolute() || !path.is_file() {
+        if !path.is_absolute()
+            || !path
+                .metadata()
+                .storage("torrent_metadata", &path)
+                .map_err(|_| Error::InvalidInput)?
+                .is_file()
+        {
             return Err(Error::InvalidInput);
         }
         let mut data = Vec::new();
-        std::fs::File::open(path)
-            .and_then(|f| f.take(MAX + 1).read_to_end(&mut data))
-            .map_err(|_| Error::Storage)?;
+        std::fs::File::open(&path)
+            .storage("open_torrent", &path)?
+            .take(MAX + 1)
+            .read_to_end(&mut data)
+            .storage("read_torrent", &path)?;
         Torrent::parse(&data).map_err(|_| Error::InvalidInput)
     })
     .await

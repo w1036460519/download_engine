@@ -1,5 +1,13 @@
 //! 只经应用入口添加任务。在独立回环端检查实际通告、握手和正文。
 use super::*;
+#[path = "runtime/holepunch.rs"]
+mod holepunch;
+#[path = "runtime/holepunch_relay.rs"]
+mod holepunch_relay;
+#[path = "runtime/peer_lifecycle.rs"]
+mod peer_lifecycle;
+#[path = "runtime/pex_priority.rs"]
+mod pex_priority;
 #[path = "runtime/transfer.rs"]
 mod transfer;
 use download_kernel::{
@@ -13,6 +21,14 @@ use tracker::{compact, endpoint, reply, response, server};
 #[path = "../common/runtime.rs"]
 mod app;
 use app::command;
+
+// 仅推进时钟，回环套接字的实际收发仍使用正常时钟。
+async fn advance_peer_clock(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
 pub(crate) async fn open(dir: &TempDir) -> Runtime {
     let mut limits = common::limits();
     limits.inbound = 4;
@@ -272,12 +288,14 @@ async fn gates_reuse_announce_until_network_rotation_and_removal_blocks_late_res
     assert_eq!(read(&mut s).await, [5, 0]);
     command(&app, Command::Pause(Target::Protocol(Protocol::Bt))).await;
     wait(&mut task, BtState::Paused).await;
-    assert_eq!(timeout(TIME, s.read(&mut [0])).await.unwrap().unwrap(), 0);
+    let peer = app.management().connections(id).await.unwrap()[0].id;
     command(&app, Command::Resume(Target::Protocol(Protocol::Bt))).await;
-    let mut second = socket(&remote, hash).await;
-    assert_eq!(read(&mut second).await, [5, 0]);
+    wait(&mut task, BtState::Downloading).await;
+    assert_eq!(app.management().connections(id).await.unwrap()[0].id, peer);
+    quiet(&remote).await;
     quiet(&site).await;
     app.set_online(false).await.unwrap();
+    assert_eq!(timeout(TIME, s.read(&mut [0])).await.unwrap().unwrap(), 0);
     wait(&mut task, BtState::Offline).await;
     app.set_online(true).await.unwrap();
     let (mut delayed, _) = timeout(TIME, site.accept()).await.unwrap().unwrap();
@@ -359,17 +377,19 @@ async fn pasted_magnet_downloads_from_next_tracker_after_empty_announce() {
     finished(&site).await;
     wait(&mut task, BtState::Seeding).await;
     assert_eq!(std::fs::read(dir.path().join("out")).unwrap(), b"data");
-    quiet(&empty).await;
-    let (result, ()) = tokio::join!(app.shutdown(), stopped(&site));
+    // 两站均已 Started，即使候选为空也必须独立收尾。
+    finished(&empty).await;
+    let (result, (), ()) = tokio::join!(app.shutdown(), stopped(&site), stopped(&empty));
     result.unwrap();
 }
 
-#[tokio::test]
-async fn magnet_waits_for_authorization_keeps_tracker_and_restores_a_seed_without_completed() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = open(&dir).await;
-    let (site, remote) = (server().await, server().await);
-    let cfg = Arc::new(settings());
+async fn pending_magnet(
+    app: &Runtime,
+    dir: &TempDir,
+    site: &TcpListener,
+    remote: &TcpListener,
+    cfg: Arc<BtConfig>,
+) -> (BtTask, String, [u8; 20]) {
     let raw = single(b"data", 4);
     let info = &raw[7..raw.len() - 1];
     let hash: [u8; 20] = Sha1::digest(info).into();
@@ -385,20 +405,73 @@ async fn magnet_waits_for_authorization_keeps_tracker_and_restores_a_seed_withou
                 magnet: magnet(),
                 directory: dir.path().into(),
             },
-            cfg.clone(),
+            cfg,
             false,
         )
         .await
         .unwrap();
-    let id = task.id();
-    assert!(announce(&site, &remote).await.contains("left=1&"));
-    let mut s = magnet::wire::handshake_on(&remote, hash).await;
+    assert!(announce(site, remote).await.contains("left=1&"));
+    let mut s = magnet::wire::handshake_on(remote, hash).await;
     send(&mut s, &magnet::wire::greeting(7, info.len())).await;
     assert_eq!(read(&mut s).await, b"\x14\x07d8:msg_typei0e5:piecei0ee");
     send(&mut s, &magnet::wire::body(0, info.len(), info)).await;
     wait(&mut task, BtState::AwaitingLayout).await;
     let metadata = task.metainfo().unwrap();
     assert_eq!(&*metadata, raw);
+    (task, uri, hash)
+}
+
+#[tokio::test]
+async fn committed_magnet_leaves_awaiting_layout_when_driver_cannot_load_units() {
+    let dir = tempfile::tempdir().unwrap();
+    open(&dir).await.shutdown().await.unwrap();
+    // 仅在临时库发布文件归属时注入不可解码的分片凭证，使错误发生于布局提交之后。
+    rusqlite::Connection::open(dir.path().join("kernel-trial/tasks.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER bad_unit AFTER DELETE ON staged_layouts
+             BEGIN INSERT INTO units(task,start,proof) SELECT id,zeroblob(8),X'00' FROM tasks; END;",
+        )
+        .unwrap();
+    let app = open(&dir).await;
+    let (site, remote) = (server().await, server().await);
+    let (mut task, uri, _) = pending_magnet(&app, &dir, &site, &remote, Arc::new(settings())).await;
+    let archive = Torrent::parse(&task.metainfo().unwrap()).unwrap();
+    let error = BtError::Kernel(Error::InvalidStore);
+    assert_eq!(task.bind_files(files(&dir, 4)).await, Err(error));
+    wait(
+        &mut task,
+        BtState::Failed(download_kernel::bt::discovery::Failure::Peer(error)),
+    )
+    .await;
+    assert_eq!(app.failed_p2p_tasks().await.unwrap(), [task.id()].into());
+    let magnet = Magnet::parse(&uri).unwrap();
+    assert_eq!(
+        app.bound_magnet_outputs(task.id(), &magnet, dir.path(), &archive)
+            .await
+            .unwrap(),
+        [Some(dir.path().join("out"))]
+    );
+    quiet(&remote).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn magnet_waits_for_authorization_keeps_tracker_and_restores_a_seed_without_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let (site, remote) = (server().await, server().await);
+    let cfg = Arc::new(settings());
+    let (mut task, uri, hash) = pending_magnet(&app, &dir, &site, &remote, cfg.clone()).await;
+    let magnet = || Magnet::parse(&uri).unwrap();
+    let id = task.id();
+    let metadata = task.metainfo().unwrap();
+    let archive = Torrent::parse(&metadata).unwrap();
+    assert!(matches!(
+        app.bound_magnet_outputs(id, &magnet(), dir.path(), &archive)
+            .await,
+        Err(BtError::Kernel(Error::Conflict))
+    ));
     assert_eq!(task.bind_files(files(&dir, 3)).await, Err(BtError::Layout));
     assert!(!dir.path().join("out").exists());
     quiet(&remote).await;
@@ -429,6 +502,30 @@ async fn magnet_waits_for_authorization_keeps_tracker_and_restores_a_seed_withou
         entries: files(&dir, 4),
     };
     let wrong = Magnet::parse(&(uri.clone() + "&dn=other")).unwrap();
+    // 模拟绑定后、宿主保存新记录前退出。只读找回映射不应授权来源或重新通告。
+    assert!(matches!(
+        app.bound_magnet_outputs(id, &wrong, dir.path(), &archive)
+            .await,
+        Err(BtError::Kernel(Error::Conflict))
+    ));
+    assert!(matches!(
+        app.bound_magnet_outputs(id, &magnet(), &dir.path().join("other"), &archive)
+            .await,
+        Err(BtError::Kernel(Error::Conflict))
+    ));
+    let foreign = Torrent::parse(&single(b"else", 4)).unwrap();
+    assert!(matches!(
+        app.bound_magnet_outputs(id, &magnet(), dir.path(), &foreign)
+            .await,
+        Err(BtError::Identity)
+    ));
+    assert_eq!(
+        app.bound_magnet_outputs(id, &magnet(), dir.path(), &archive)
+            .await
+            .unwrap(),
+        [Some(dir.path().join("out"))]
+    );
+    assert_eq!(app.bt_state(id).await.unwrap(), BtState::AwaitingSource);
     assert!(matches!(
         app.restore_bt(id, saved(wrong), cfg.clone()).await,
         Err(BtError::Kernel(Error::Conflict))

@@ -5,6 +5,7 @@ use download_kernel::{
     http,
     network::{Limits, Policy},
     runtime::{self, RetryPolicy},
+    storage::StorageResult,
     transfer::WindowConfig,
 };
 use serde::Deserialize;
@@ -29,6 +30,9 @@ pub struct Settings {
     pub max_retries: u8,
     #[serde(default)]
     pub loopback_only: bool,
+    /// 宿主在任务恢复和网络策略确认前不开放外部端口。
+    #[serde(default)]
+    pub start_offline: bool,
     pub bt_port: Option<NonZeroU16>,
     #[serde(default)]
     pub bt_inbound: bool,
@@ -60,7 +64,12 @@ impl Settings {
             || s.client_id.trim().is_empty()
             || s.client_id.len() > 256
             || !s.document_path.is_absolute()
-            || !s.document_path.is_dir()
+            || !s
+                .document_path
+                .metadata()
+                .storage("document_metadata", &s.document_path)
+                .map_err(|_| -3)?
+                .is_dir()
             || s.max_concurrent_downloads.get() > 256
             || (s.bt_inbound && s.bt_port.is_none_or(|port| port.get() < 1024))
             || (s.ed2k_inbound && s.ed2k_port.is_none_or(|port| port.get() < 1024))

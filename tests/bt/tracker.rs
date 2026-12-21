@@ -143,7 +143,7 @@ async fn empty_public_magnet_sites_respect_each_interval_and_do_not_spin() {
 }
 
 #[tokio::test]
-async fn stalled_magnet_supplements_sources_without_reannouncing_or_extending_grants() {
+async fn parallel_magnet_merges_sources_without_reannouncing_or_extending_grants() {
     use download_kernel::bt::discovery::{Session as Discovery, Source};
     let f = Fixture::new().await;
     let (a, b) = (server().await, server().await);
@@ -168,17 +168,8 @@ async fn stalled_magnet_supplements_sources_without_reannouncing_or_extending_gr
         reply(&a, &first)
     );
     r.unwrap();
-    jump(50).await;
-    assert!(
-        timeout(
-            Duration::from_millis(25),
-            discovery.next(source, Instant::now() + TIME)
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(statuses(&f.h, task.id())[1].state, Reachability::Unchecked);
-    jump(11).await;
+    // 第二站已并发请求，不需要等待第一个站点的补源定时器。
+    assert!(statuses(&f.h, task.id())[1].in_flight);
     let second = response(&compact(b.local_addr().unwrap()));
     let (r, head) = tokio::join!(
         discovery.next(source, Instant::now() + TIME),
@@ -191,7 +182,7 @@ async fn stalled_magnet_supplements_sources_without_reannouncing_or_extending_gr
     let peers = discovery.peers().await.unwrap();
     assert_eq!(peers.len(), 1);
     assert_eq!(peers[0].address(), a.local_addr().unwrap());
-    jump(180).await;
+    jump(240).await;
     assert!(discovery.peers().await.unwrap().is_empty());
     f.close().await;
 }
@@ -665,5 +656,70 @@ async fn partial_selection_and_padding_never_report_full_seed_or_send_completed(
     let (report, request) = announce(&l, &mut session, &response(&[])).await;
     assert_eq!(report.event, Event::Regular);
     assert!(request.contains("&downloaded=3&left=4&"));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn ten_network_grants_slide_without_waiting_for_the_slowest_tracker() {
+    let f = Fixture::new().await;
+    let mut limits = common::limits();
+    limits.connections = 32;
+    limits.per_task = 24;
+    limits.per_ip = 24;
+    limits.per_origin = 24;
+    limits.dialing = 16;
+    f.h.network().configure(limits, Default::default()).unwrap();
+    let listener = server().await;
+    let mut link = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
+    for i in 0..12 {
+        link.push_str(&format!(
+            "&tr=http://{}/{i}",
+            listener.local_addr().unwrap()
+        ));
+    }
+    let task = magnet::add(&f, &link, false).await;
+    let mut session = Client::new(settings())
+        .unwrap()
+        .public_magnet(&task, Swarm::V1)
+        .unwrap();
+    let mut requests = vec![];
+    let mut sent = 0usize;
+    let mut received = 0usize;
+    let body = response(&[]);
+    let size =
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).len() + body.len();
+    for batch in 0..12 {
+        let (result, ()) = tokio::join!(session.next(Instant::now() + TIME), async {
+            let target = (12 - batch).min(10);
+            while requests.len() < target {
+                let (mut socket, _) = timeout(TIME, listener.accept()).await.unwrap().unwrap();
+                sent += head(&mut socket).await.len();
+                requests.push(socket);
+            }
+            if batch < 3 {
+                assert_eq!(f.h.network().usage().discoveries, 10);
+                assert!(
+                    timeout(Duration::from_millis(20), listener.accept())
+                        .await
+                        .is_err()
+                );
+            }
+            write_reply(&mut requests.pop().unwrap(), &body).await;
+            received += size;
+        });
+        assert_eq!(result.unwrap().event, Event::Started);
+    }
+    let sites = statuses(&f.h, task.id());
+    assert_eq!(sites.len(), 12);
+    assert!(sites.iter().all(|s| s.successes == 1 && !s.in_flight));
+    assert_eq!(
+        sites.iter().map(|s| s.traffic.sent).sum::<u128>(),
+        sent as u128
+    );
+    assert_eq!(
+        sites.iter().map(|s| s.traffic.received).sum::<u128>(),
+        received as u128
+    );
+    assert_eq!(f.h.network().usage().discoveries, 0);
     f.close().await;
 }

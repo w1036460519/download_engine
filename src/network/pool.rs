@@ -26,6 +26,8 @@ pub(super) struct Pending {
     pub done: CancellationToken,
 }
 pub(super) struct Connection {
+    /// 仅在完成握手且由托管会话确认可暂停后创建。双向流共享同一暂停状态。
+    pub pause: Option<tokio::sync::watch::Sender<bool>>,
     pub source: Source,
     pub address: SocketAddr,
     pub path: Path,
@@ -41,7 +43,7 @@ pub(super) struct Admission {
     pub cancel: CancellationToken,
 }
 
-/// 任务通道引用。克隆共用同一条流，最后一个引用释放后才完成暂停、删除或关闭。
+/// 任务通道引用。托管 BT 会话可以暂停并保留连接，删除或关闭仍需等待全部引用释放。
 #[derive(Clone)]
 #[must_use]
 pub struct ChannelLease(pub(super) Arc<Grant>);
@@ -69,6 +71,26 @@ impl Drop for Grant {
     }
 }
 impl ChannelLease {
+    /// 托管 BT 会话在开始收发正文前登记。未完成握手的连接和底层独立调用仍随暂停关闭。
+    pub(crate) fn retain_bt(&self) -> Result<tokio::sync::watch::Receiver<bool>> {
+        let mut state = self.0.net.inner.lock().unwrap();
+        if self.0.source.protocol != Protocol::Bt || self.is_cancelled() {
+            return Err(NetworkError::Stale);
+        }
+        let id = state
+            .streams
+            .get(&self.0.id)
+            .and_then(|s| s.connection)
+            .ok_or(NetworkError::Stale)?;
+        let link = state.live.get_mut(&id).ok_or(NetworkError::Stale)?;
+        if link.source != self.0.source || link.pause.is_some() {
+            return Err(NetworkError::Policy);
+        }
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        link.pause = Some(tx);
+        Ok(rx)
+    }
+
     pub(crate) fn wake_discovery(&self) {
         self.0.net.wake_discovery();
     }
@@ -250,6 +272,7 @@ impl Incoming {
             .and_then(|id| s.pending.get(&id))
             .map_or(direct, |p| p.path);
         let c = Connection {
+            pause: None,
             source,
             address: a.address,
             path,
@@ -263,12 +286,24 @@ impl Incoming {
 }
 
 impl Network {
-    pub(crate) fn claim(&self, source: Source, direction: Direction) -> Result<ChannelLease> {
+    pub(crate) fn claim(
+        &self,
+        source: Source,
+        direction: Direction,
+        download: Option<&ChannelLease>,
+    ) -> Result<ChannelLease> {
         let mut s = self.inner.lock().unwrap();
         let limits = s.limits()?;
         s.sweep();
         let b = s.sources.get(&source).ok_or(NetworkError::Stale)?;
-        b.eligible()?;
+        // 地址到期只禁止新连接。反向上传必须绑定仍存活的同一任务、同一来源的下载连接。
+        if !(download.is_some()
+            && source.protocol == Protocol::Bt
+            && direction == Direction::Upload
+            && b.spec.expires <= Instant::now())
+        {
+            b.eligible()?;
+        }
         if source.protocol == Protocol::Http && direction == Direction::Upload {
             return Err(NetworkError::Policy);
         }
@@ -311,13 +346,18 @@ impl Network {
                 fallback: false,
             },
         );
-        Ok(ChannelLease(Arc::new(Grant {
+        drop(s);
+        let channel = ChannelLease(Arc::new(Grant {
             net: self.clone(),
             id,
             source,
             direction,
             cancel,
-        })))
+        }));
+        if let Some(main) = download {
+            channel.join_download(main)?;
+        }
+        Ok(channel)
     }
 
     /// 入站握手前申请物理连接许可。仅匹配本网络在途 ED2K 回调的请求可用预留名额。
@@ -357,6 +397,11 @@ impl Network {
         } else {
             s.remaining_reserve(l, true)
         };
+        if callback.is_none() && l.per_ip > 0 {
+            let capacity = s.ordinary_capacity(l);
+            let ip = (s.address_count(address.ip(), None) >= l.per_ip).then_some(address.ip());
+            s.release_paused(capacity, ip, Some(l.inbound - reserved));
+        }
         if s.inbound_count() >= l.inbound - reserved
             || (callback.is_none() && s.total() >= s.ordinary_capacity(l))
             || s.address_count(address.ip(), callback) >= l.per_ip

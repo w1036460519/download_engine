@@ -16,7 +16,7 @@ use tokio::sync::watch;
 
 #[derive(Clone, Default)]
 pub(crate) struct Registry {
-    pub(super) trackers: super::tracker::Registry, // 同一实例只保留一套通告时序和来源授权
+    pub(crate) trackers: super::tracker::Registry, // 同一实例只保留一套通告时序和来源授权
     pub(super) metadata: super::magnet::Budget,    // 每引擎并行解析数量，独立于正文名额
     tasks: Arc<Mutex<HashMap<TaskId, Weak<Shared>>>>, // 当前引擎内同一任务共用选片表
     pub(super) handshakes: super::mse::Counters,   // 按引擎统计握手结果，释放任务不会重复计算
@@ -112,6 +112,15 @@ impl Torrent {
         self.install(h, entries, Install::Restore(id)).await
     }
 
+    pub(crate) fn fingerprint(&self) -> String {
+        let version = match &self.hashes {
+            super::meta::Hashes::V1(_) => ProofKind::V1_KEY,
+            super::meta::Hashes::V2(_) => ProofKind::V2_KEY,
+            super::meta::Hashes::Hybrid { .. } => ProofKind::HYBRID_KEY,
+        };
+        format!("{version}:{}", hex::encode(self.swarm))
+    }
+
     pub(super) async fn install(
         self,
         h: &EngineHandle,
@@ -139,11 +148,6 @@ impl Torrent {
             };
             include_file(&mut slots, self.size, &f.span, selected, share);
         }
-        let version = match &self.hashes {
-            super::meta::Hashes::V1(_) => ProofKind::V1_KEY,
-            super::meta::Hashes::V2(_) => ProofKind::V2_KEY,
-            super::meta::Hashes::Hybrid { .. } => ProofKind::HYBRID_KEY,
-        };
         let mut layout = Vec::with_capacity(entries.len());
         let mut end = 0;
         for (file, entry) in self.files.iter().zip(entries) {
@@ -155,7 +159,7 @@ impl Torrent {
         }
         let key = TaskKey {
             protocol: Protocol::Bt,
-            fingerprint: format!("{version}:{}", hex::encode(self.swarm)),
+            fingerprint: self.fingerprint(),
             destination: destination.ok_or(BtError::Layout)?,
         };
         let id = target
@@ -292,15 +296,15 @@ impl Task {
     pub(super) fn changes(&self) -> watch::Receiver<()> {
         self.shared.changes.subscribe()
     }
-    pub(super) fn publications(&self, from: usize) -> Vec<u32> {
-        self.shared
-            .book
-            .lock()
-            .unwrap()
-            .published
-            .get(from..)
-            .unwrap_or_default()
-            .to_vec()
+    pub(super) fn publication_count(&self) -> usize {
+        self.shared.book.lock().unwrap().published.len()
+    }
+    /// 同一会话内索引只追加。短暂持锁按区间复制，避免发送位图或 HAVE 时持有选片锁。
+    pub(super) fn publications(&self, range: Range<usize>, batch: &mut Vec<u32>) -> Result<()> {
+        let book = self.shared.book.lock().unwrap();
+        batch.clear();
+        batch.extend_from_slice(book.published.get(range).ok_or(Error::Stale)?);
+        Ok(())
     }
     pub(super) fn shareable(&self, index: u32) -> bool {
         self.shared

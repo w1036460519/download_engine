@@ -35,7 +35,9 @@ use crate::{Error, network::NetworkError, transfer::DiskId};
 use std::{io, time::Duration};
 
 /// 指定拨号时使用的寻址版本。混合种子的 v1 握手允许对端按 BEP 52 升级。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Swarm {
     V1, // 发送原始 info 字典的 SHA-1
     V2, // 发送完整 SHA-256 的前 20 字节
@@ -47,8 +49,8 @@ pub struct Config {
     pub peer_id: [u8; 20],               // 调用方为本客户端生成的本机标识
     pub expected_peer: Option<[u8; 20]>, // 若已知，握手必须匹配。此字段不能证明对端身份
     pub disk: DiskId,                    // 存储层分配的实际磁盘编号
-    pub idle_timeout: Duration,          // 握手总时限及会话空闲上限，正文等待本地令牌不计空闲
-    pub encryption: Encryption,          // 当前连接的 MSE/PE 协商策略
+    pub idle_timeout: Duration, // 握手总时限及会话空闲上限，托管连接按正文进展和暂停状态计时
+    pub encryption: Encryption, // 当前连接的 MSE/PE 协商策略
 }
 
 /// 错误不包含远端提供的路径、地址、种子内容或原始报文。

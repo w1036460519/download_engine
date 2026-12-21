@@ -44,7 +44,7 @@ impl Network {
             return Err(NetworkError::Policy);
         }
         s.sweep();
-        if s.kad.is_some() || s.total() >= s.ordinary_capacity(l) {
+        if s.kad.is_some() || !s.ordinary_room(l) {
             return Err(NetworkError::Capacity);
         }
         let close = CancellationToken::new();
@@ -263,7 +263,7 @@ impl KadRound {
             return Err(NetworkError::Policy);
         }
         state.sweep();
-        if state.kad_dialing() != 0 || state.total() >= state.ordinary_capacity(l) {
+        if state.kad_dialing() != 0 || !state.ordinary_room(l) {
             return Err(NetworkError::Capacity);
         }
         state.debit(address, None)?;

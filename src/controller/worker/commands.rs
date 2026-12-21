@@ -90,7 +90,9 @@ impl Worker {
                 let layout = layout.clone();
                 let disk = self
                     .database(Change::Stable, move |db| {
-                        db.create_layout(op, task, layout, &key, Some(fingerprint))
+                        crate::storage::with_task(task, || {
+                            db.create_layout(op, task, layout, &key, Some(fingerprint))
+                        })
                     })
                     .await?;
                 self.engine.attach(task, disk)?;
@@ -117,7 +119,10 @@ impl Worker {
                 let op = pending.id;
                 let disk = self
                     .database(Change::Stable, move |db| {
-                        db.create_layout(op, TaskId(op.0, op.1), layout, &layout_key, None)
+                        let id = TaskId(op.0, op.1);
+                        crate::storage::with_task(id, || {
+                            db.create_layout(op, id, layout, &layout_key, None)
+                        })
                     })
                     .await?;
                 let id = TaskId(pending.id.0, pending.id.1);
@@ -177,6 +182,8 @@ impl Worker {
                 }
             }
             Command::Pause(target) => {
+                // 先通知托管 Peer，随后撤销正文许可。等待首帧的会话可及时归还窗口。
+                let draining = self.network.pause(target);
                 if !started {
                     match target {
                         Target::All => {
@@ -194,10 +201,7 @@ impl Worker {
                     matches!(op.command, Command::Finalize(id,_) if op.started &&
                         self.engine.snapshot(id).is_ok_and(|s|target.matches(id,s.protocol)))
                 });
-                if self.network.stop(target, false)
-                    || self.scheduler.active(target, false)
-                    || checking
-                {
+                if draining || self.scheduler.active(target, false) || checking {
                     return Err(Error::Draining);
                 }
             }
@@ -242,7 +246,9 @@ impl Worker {
                         .await
                     {
                         Ok(plan) => {
-                            pending.verification = Some(self.in_background(move || plan.check()));
+                            pending.verification = Some(self.in_background(move || {
+                                crate::storage::with_task(id, || plan.check())
+                            }));
                             return Err(Error::Draining);
                         }
                         Err(error) => Err(error),
@@ -299,7 +305,7 @@ impl Worker {
                     let owner = self.store.clone().ok_or(Error::Unsupported)?;
                     pending.cleanup = Some(self.in_background(move || {
                         let _owner = owner;
-                        plan.run()
+                        crate::storage::with_task(id, || plan.run())
                     }));
                     return Err(Error::Draining);
                 }

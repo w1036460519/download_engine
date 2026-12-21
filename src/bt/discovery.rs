@@ -26,15 +26,20 @@ pub enum Source {
 
 #[derive(Clone)]
 pub(super) struct Grant {
-    pub source: Source,             // 单个会话的授权，不在不同任务和版本之间合并
-    pub remote: Option<[u8; 20]>,   // Tracker 普通列表中的预期握手标识
-    pub until: Instant,             // 只限制新拨号
-    pub session: CancellationToken, // 关闭发现会话同时撤销关联连接
-    pub referral: Option<CancellationToken>, // PEX 最后一个引荐方离开时撤销尚未完成的握手
-    pub allow: PeerPolicy,          // 实际拨号前复查对应来源的地址策略
+    pub invitation: Option<super::pex::Invitation>, // BEP 55 一次性连接通知，不能作为普通直连授权
+    pub source: Source,                             // 单个会话的授权，不在不同任务和版本之间合并
+    pub remote: Option<[u8; 20]>,                   // Tracker 普通列表中的预期握手标识
+    pub until: Instant,                             // 只限制新拨号
+    pub session: CancellationToken,                 // 关闭发现会话同时撤销关联连接
+    pub referral: Option<CancellationToken>,        // PEX 最后一个引荐方离开时撤销尚未完成的握手
+    pub allow: PeerPolicy,                          // 实际拨号前复查对应来源的地址策略
 }
 
 impl Grant {
+    fn available(&self, now: Instant) -> bool {
+        self.until > now && self.live() && self.invitation.as_ref().is_none_or(|t| t.available(now))
+    }
+
     fn live(&self) -> bool {
         !self.session.is_cancelled()
             && !self
@@ -64,22 +69,35 @@ impl Drop for Reservation<'_> {
 /// 绑定任务和网络的候选快照。每条来源独立检查权限和时限，拨号后不自动扩大授权范围。
 #[derive(Clone)]
 pub struct Peer {
-    owner: Owner,           // 只允许访问原任务实例
-    swarm: Swarm,           // 不能把 v1 和 v2 的相同地址视为同一授权
-    address: SocketAddr,    // 仅合并完全相同的数字地址和端口
-    epoch: u64,             // 旧网络上的候选禁止复用
-    local: [u8; 20],        // 本机身份必须与发现时相同
-    grants: Vec<Grant>,     // 同一候选最多各有一条 Tracker、DHT 和 PEX 授权
+    owner: Owner,        // 只允许访问原任务实例
+    swarm: Swarm,        // 不能把 v1 和 v2 的相同地址视为同一授权
+    address: SocketAddr, // 仅合并完全相同的数字地址和端口
+    epoch: u64,          // 旧网络上的候选禁止复用
+    local: [u8; 20],     // 本机身份必须与发现时相同
+    grants: Vec<Grant>,  // 同一候选最多各有一条 Tracker、DHT 和 PEX 授权
+    /// 仅运行时调度的连接回报握手及整片验证结果。
+    pub(crate) activity: Option<Arc<Activity>>,
     active: Option<Active>, // 联合发现的所有快照共用，单来源 API 继续独立工作
 }
 
+/// 连接退出后用于重置相应阶段的连续失败次数。
+#[derive(Default)]
+pub(crate) struct Activity {
+    pub connected: std::sync::atomic::AtomicBool,
+    pub verified: std::sync::atomic::AtomicBool,
+}
+
 pub(super) struct Origin<'a> {
+    pub activity: Option<Arc<Activity>>,
     pub epoch: u64,                        // 拨号绑定的网络版本
     grants: Vec<&'a Grant>,                // 本次通过检查的授权
     _reservation: Option<Reservation<'a>>, // 成功、失败、暂停和丢弃 future 均释放占位
 }
 
 impl Origin<'_> {
+    pub(super) fn sources(&self) -> Vec<Source> {
+        self.grants.iter().map(|g| g.source).collect()
+    }
     pub(super) async fn withdrawn(&self) {
         join_all(self.grants.iter().map(|g| g.withdrawn())).await;
     }
@@ -161,9 +179,24 @@ impl Owner {
 }
 
 impl Peer {
-    pub(in crate::bt) fn current(&self) -> bool {
+    pub(crate) fn current(&self) -> bool {
         let now = Instant::now();
-        self.grants.iter().any(|g| g.live() && g.until > now)
+        self.grants.iter().any(|g| g.available(now))
+    }
+
+    /// 调度只读来源快照，实际建连时仍须重新核验授权和地址策略。
+    pub(crate) fn has_pex(&self) -> bool {
+        let now = Instant::now();
+        self.grants
+            .iter()
+            .any(|g| g.source == Source::Pex && g.available(now))
+    }
+
+    pub(crate) fn invited(&self) -> bool {
+        let now = Instant::now();
+        self.grants
+            .iter()
+            .any(|g| g.invitation.is_some() && g.available(now))
     }
 
     /// 获取候选所属的寻址版本。混合任务按该版本发起握手。
@@ -191,6 +224,7 @@ impl Peer {
             epoch,
             local,
             grants: vec![grant],
+            activity: None,
             active: None,
         }
     }
@@ -212,21 +246,30 @@ impl Peer {
         let mut sources: Vec<_> = self
             .grants
             .iter()
-            .filter(|g| g.live() && g.until > Instant::now() && (g.allow)(self.address))
+            .filter(|g| g.available(Instant::now()) && (g.allow)(self.address))
             .map(|g| g.source)
             .collect();
         sources.sort_unstable();
+        sources.dedup();
         sources
     }
 
-    fn authorize(&self, mut config: Config) -> super::Result<(Config, Origin<'_>)> {
+    fn authorize(&self, config: Config) -> super::Result<(Config, Origin<'_>)> {
+        self.authorize_route(config, false)
+    }
+
+    fn authorize_route(
+        &self,
+        mut config: Config,
+        invited: bool,
+    ) -> super::Result<(Config, Origin<'_>)> {
         if self.epoch != self.owner.handle().network().epoch() {
             return Err(BtError::Cancelled);
         }
         let mut grants = Vec::new();
         let mut denied = false;
         for g in &self.grants {
-            if !g.live() || Instant::now() >= g.until {
+            if g.invitation.is_some() != invited || !g.available(Instant::now()) {
                 continue;
             }
             if !(g.allow)(self.address) {
@@ -262,6 +305,7 @@ impl Peer {
         Ok((
             config,
             Origin {
+                activity: self.activity.clone(),
                 epoch: self.epoch,
                 grants,
                 _reservation: reservation,
@@ -302,6 +346,64 @@ impl Peer {
             Some(origin),
         )
         .await
+    }
+
+    /// 直连已经失败才调用。来源快照可能早于 PEX 到达，因此按当前在线的引荐方复核。
+    pub(crate) async fn rendezvous(&self, deadline: Instant) -> Option<super::pex::Invitation> {
+        let Owner::Task(task) = &self.owner else {
+            return None;
+        };
+        if !self.current()
+            || self.epoch != task.h.network().epoch()
+            || self
+                .activity
+                .as_ref()
+                .is_some_and(|a| a.connected.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return None;
+        }
+        super::pex::request(task, self.swarm, self.address, deadline).await
+    }
+
+    /// 打洞只允许一次握手。收到 CONNECT 的 C 使用一次性邀请，A 使用原候选和 B 的答复。
+    pub(crate) async fn punch(
+        &self,
+        endpoint: &UtpEndpoint,
+        config: Config,
+        deadline: Instant,
+        reply: Option<&super::pex::Invitation>,
+    ) -> super::Result<()> {
+        let Owner::Task(task) = &self.owner else {
+            return Err(BtError::Unsupported);
+        };
+        let (config, origin) = self.authorize_route(config, reply.is_none())?;
+        let ticket = reply
+            .or_else(|| origin.grants.iter().find_map(|g| g.invitation.as_ref()))
+            .ok_or(BtError::Cancelled)?;
+        if !ticket.claim() {
+            return Err(BtError::Cancelled);
+        }
+        let round = ticket.round;
+        let result = task
+            .drive(
+                self.swarm,
+                Route::Punch(self.address, endpoint, ticket),
+                config,
+                deadline,
+                Some(origin),
+            )
+            .await;
+        if !self
+            .activity
+            .as_ref()
+            .is_some_and(|a| a.connected.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            super::bt_log!(
+                "punch.failed task={} round={round} result={result:?}",
+                task.id().1
+            );
+        }
+        result
     }
 
     /// 为已明确允许公开发现的磁力任务取回元数据。解析出私有标志会拒绝继续。

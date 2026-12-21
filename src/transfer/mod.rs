@@ -159,6 +159,38 @@ impl RequestLease {
             .await
     }
 
+    /// 收齐后归还在途请求名额，正文缓冲和文件区间由窗口继续持有。
+    fn advance(&mut self, n: usize) {
+        self.offset += n as u64;
+        if self.offset == self.demand.range.end {
+            self.lease.pool.received(self.demand.task);
+        }
+    }
+
+    /// BT 已匹配到正文帧，连接层单独限制远端读取等待。令牌等待仅由任务撤销中断。
+    pub(crate) async fn bt_transfer(
+        &mut self,
+        max: usize,
+        read: impl FnOnce(usize) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        if !self.demand.download || self.lease.run.protocol() != crate::Protocol::Bt {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let remaining = (self.demand.range.end - self.offset) as usize;
+        let n = self
+            .lease
+            .run
+            .transfer_checked(
+                self.offset,
+                max.min(remaining),
+                std::future::ready(Ok(())),
+                read,
+            )
+            .await?;
+        self.advance(n);
+        Ok(n)
+    }
+
     pub(crate) async fn transfer_ready(
         &mut self,
         max: usize,
@@ -167,10 +199,7 @@ impl RequestLease {
     ) -> io::Result<usize> {
         let remaining = (self.demand.range.end - self.offset) as usize;
         let n = self.meter(max.min(remaining), before_io, try_io).await?;
-        self.offset += n as u64;
-        if self.offset == self.demand.range.end {
-            self.lease.pool.received(self.demand.task);
-        }
+        self.advance(n);
         Ok(n)
     }
 

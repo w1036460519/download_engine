@@ -11,7 +11,7 @@ use std::{
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-/// 控制消息必须整条提交。首次配置从空桶开始，最大报文不能超过突发容量。
+/// 首次配置从空桶开始。单次申请不能超过突发容量，普通控制消息必须整条提交。
 #[derive(Debug, Clone, Copy)]
 pub struct ControlBudget {
     pub bytes_per_second: NonZeroU32,
@@ -101,44 +101,101 @@ impl Bandwidth {
         cancel: &CancellationToken,
         try_io: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut request = Message {
-            owner: &self.control[direction as usize],
-            length,
-            queued: None,
-            held: false,
-            sent: false,
-        };
-        loop {
-            if cancel.is_cancelled() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let delay = request.acquire()?;
-            if request.held {
-                break;
-            }
-            wait_for_turn(request.queued.as_ref().unwrap(), cancel, delay).await?;
-        }
-        if cancel.is_cancelled() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
+        let mut request = Message::new(&self.control[direction as usize], length, Part::Whole);
+        request.reserve(cancel).await?;
         try_io()?;
         request.sent = true;
         Ok(())
     }
+
+    /// 仅供协议已独立校验总长度的流式控制帧。首段扣一条消息，每段重新排队竞争字节。
+    pub(crate) fn control_frame(&self, direction: Direction, length: usize) -> ControlFrame<'_> {
+        ControlFrame {
+            owner: &self.control[direction as usize],
+            remaining: 0..length,
+            cancel: CancellationToken::new(),
+        }
+    }
+}
+
+pub(crate) struct ControlFrame<'a> {
+    owner: &'a Mutex<Control>,
+    remaining: std::ops::Range<usize>,
+    cancel: CancellationToken,
+}
+
+impl ControlFrame<'_> {
+    /// 返回本次获准的帧内字节区间。和单条流式控制消息一样，按获准长度计费。
+    pub(crate) async fn next(&mut self) -> io::Result<Option<std::ops::Range<usize>>> {
+        if self.remaining.is_empty() {
+            return Ok(None);
+        }
+        let start = self.remaining.start;
+        let part = if start == 0 { Part::First } else { Part::Tail };
+        let mut request = Message::new(self.owner, self.remaining.len(), part);
+        request.reserve(&self.cancel).await?;
+        request.sent = true;
+        self.remaining.start += request.length;
+        Ok(Some(start..self.remaining.start))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Whole,
+    First,
+    Tail,
 }
 
 struct Message<'a> {
     owner: &'a Mutex<Control>,
     length: usize,
+    part: Part,
     queued: Option<Arc<Notify>>,
     held: bool,
     sent: bool,
 }
 
-impl Message<'_> {
+impl<'a> Message<'a> {
+    fn new(owner: &'a Mutex<Control>, length: usize, part: Part) -> Self {
+        Self {
+            owner,
+            length,
+            part,
+            queued: None,
+            held: false,
+            sent: false,
+        }
+    }
+
+    async fn reserve(&mut self, cancel: &CancellationToken) -> io::Result<()> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let delay = self.acquire()?;
+            if self.held {
+                break;
+            }
+            wait_for_turn(self.queued.as_ref().unwrap(), cancel, delay).await?;
+        }
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+
+    fn message_count(&self) -> usize {
+        usize::from(self.part != Part::Tail)
+    }
+
     fn acquire(&mut self) -> io::Result<Option<Duration>> {
         let mut c = self.owner.lock().unwrap();
         let budget = c.budget.ok_or(io::ErrorKind::InvalidInput)?;
+        // 排队期间热改上限，只允许可分段帧缩短本次申请，普通消息仍须整条通过。
+        if self.part != Part::Whole {
+            self.length = self.length.min(budget.max_message.get() as usize);
+        }
         if self.length == 0 || self.length > budget.max_message.get() as usize {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -164,11 +221,11 @@ impl Message<'_> {
         let delay = c
             .bytes
             .wait(self.length)
-            .zip(c.messages.wait(1))
+            .zip(c.messages.wait(self.message_count()))
             .map(|(a, b)| a.max(b));
         if delay == Some(Duration::ZERO) {
             c.bytes.reserve(self.length);
-            c.messages.reserve(1);
+            c.messages.reserve(self.message_count());
             self.held = true;
             self.queued = None;
             c.waiting.pop_front();
@@ -189,10 +246,67 @@ impl Drop for Message<'_> {
             c.messages.refill(now);
             let used = usize::from(self.sent);
             c.bytes.settle(self.length, self.length * used);
-            c.messages.settle(1, used);
+            c.messages
+                .settle(self.message_count(), self.message_count() * used);
         } else {
             return;
         }
         c.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Direction::Upload;
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_control_frame_adapts_to_smaller_cap_and_cancellation() {
+        let bw = Bandwidth::new();
+        let mut budget = ControlBudget {
+            bytes_per_second: 8.try_into().unwrap(),
+            burst_bytes: 8.try_into().unwrap(),
+            messages_per_second: 1.try_into().unwrap(),
+            burst_messages: 1.try_into().unwrap(),
+            max_message: 8.try_into().unwrap(),
+            max_waiters: 1.try_into().unwrap(),
+        };
+        bw.set_control(Upload, budget).unwrap();
+        let mut frame = bw.control_frame(Upload, 15);
+        assert_eq!(frame.next().await.unwrap(), Some(0..8));
+        let start = Instant::now();
+        {
+            let next = frame.next();
+            tokio::pin!(next);
+            tokio::select! {
+                biased;
+                _ = &mut next => panic!("首段已耗尽字节额度"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(bw.control_usage(Upload).waiting, 1);
+            budget.max_message = 4.try_into().unwrap();
+            budget.burst_bytes = budget.max_message;
+            bw.set_control(Upload, budget).unwrap();
+            assert_eq!(next.await.unwrap(), Some(8..12));
+        }
+        tokio::select! {
+            biased;
+            _ = frame.next() => panic!("尾段也必须排队"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(bw.control_usage(Upload).waiting, 0);
+        assert_eq!(frame.next().await.unwrap(), Some(12..15));
+        assert_eq!(frame.next().await.unwrap(), None);
+        // 两段共竞争七个字节，原消息令牌尚未补足，不能为尾段再扣消息。
+        assert!((Duration::from_millis(875)..Duration::from_secs(1)).contains(&start.elapsed()));
+        let usage = bw.control_usage(Upload);
+        assert_eq!(
+            (usage.bytes.transferred, usage.messages.transferred),
+            (15, 1)
+        );
+        assert_eq!(
+            (usage.bytes.held, usage.messages.held, usage.waiting),
+            (0, 0, 0)
+        );
     }
 }

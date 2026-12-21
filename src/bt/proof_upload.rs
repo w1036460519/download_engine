@@ -12,6 +12,7 @@ use crate::{
 use tokio::{sync::mpsc, time::Instant};
 
 pub(super) struct Job {
+    pub gate: super::session::Gate,
     pub query: Query,          // 完整保留对端的五个字段，拒绝时也须原样返回
     pub channel: ChannelLease, // 不得借用下载方向读取文件
 }
@@ -136,15 +137,21 @@ pub(super) async fn serve(
     config: Config,
     mut rx: mpsc::Receiver<Job>,
     writer: Writer,
-    deadline: Instant,
+    clock: &super::session::Clock,
 ) -> Result<()> {
     while let Some(job) = rx.recv().await {
+        if job.gate.changed() || job.gate.paused() {
+            continue;
+        }
+        let mut gate = job.gate.clone();
+        let deadline = clock.deadline(config.idle_timeout);
         let response = tokio::select! {
             biased;
+            _ = gate.next()=>continue,
             _ = job.channel.cancelled() => None,
             result = job.answer(task, config, deadline) => match result {
                 Ok(nodes) => nodes,
-                Err(BtError::Cancelled | BtError::Kernel(Error::SharingStopped | Error::Blocked | Error::Busy)) => None,
+                Err(BtError::Cancelled | BtError::Kernel(Error::SharingStopped | Error::Blocked | Error::Busy | Error::Paused | Error::Stale)) => None,
                 Err(err) => return Err(err),
             }
         };
@@ -157,7 +164,18 @@ pub(super) async fn serve(
             }
             _ => job.query.frame(23, &[]),
         };
-        writer.control::<BtError>(&data, None).await?;
+        // 等待写锁期间暂停或撤权时，不得将旧请求的证明发送到恢复后的会话。
+        let cancel = tokio_util::sync::CancellationToken::new();
+        writer
+            .optional_control(
+                &data,
+                &cancel,
+                async {
+                    let _ = gate.next().await;
+                },
+                || !job.gate.changed() && !job.channel.is_cancelled(),
+            )
+            .await?;
     }
     Ok(())
 }

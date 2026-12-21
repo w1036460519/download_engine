@@ -140,7 +140,7 @@ struct State {
     ed2k_paused: bool,            // 全局或 ED2K 暂停期间关闭 Server 并禁止重拨
     server_owner: Option<CancellationToken>, // 当前网络唯一的 Server 驱动
     server_link: Option<server::Link>, // 从准入到套接字实际释放一直计费
-    discoveries: HashMap<TaskId, discovery::Request>,
+    discoveries: HashMap<(TaskId, u8), discovery::Request>,
     disabled: HashSet<TaskId>,
     privacy: HashMap<TaskId, bool>,
     private_torrents: HashSet<TaskId>, // 由已验证的元数据锁定，通用来源登记不能自行声明授权
@@ -402,12 +402,35 @@ impl Network {
         self.inner.lock().unwrap().live.get(&id).map(|c| c.path)
     }
 
+    /// 暂停只保留显式登记的 BT 长连接。返回 true 表示仍需等待其他工作收尾。
+    pub(crate) fn pause(&self, target: Target) -> bool {
+        self.drain(target, false, true)
+    }
+
     pub(crate) fn stop(&self, target: Target, uploads: bool) -> bool {
+        self.drain(target, uploads, false)
+    }
+
+    fn drain(&self, target: Target, uploads: bool, pause: bool) -> bool {
+        let mut s = self.inner.lock().unwrap();
+        // 不使用任务号豁免所有流，半开连接和未完成握手的尝试仍须撤销。
+        let mut retained = HashSet::new();
+        if pause {
+            for (&id, conn) in &s.live {
+                if let Some(signal) = &conn.pause
+                    && target.matches(conn.source.task, conn.source.protocol)
+                    && !signal.is_closed()
+                {
+                    signal.send_if_modified(|paused| !std::mem::replace(paused, true));
+                    retained.insert(id);
+                }
+            }
+        }
         let matches = |u: &Stream| {
             target.matches(u.source.task, u.source.protocol)
                 && (!uploads || u.direction == Direction::Upload)
+                && !u.connection.is_some_and(|id| retained.contains(&id))
         };
-        let mut s = self.inner.lock().unwrap();
         s.cancel_where(matches);
         if !uploads {
             s.invalidate_hints(target);
@@ -426,8 +449,12 @@ impl Network {
             })
     }
 
-    pub(crate) fn reconcile(&self, allowed: impl Fn(TaskId, Direction) -> bool) {
+    pub(crate) fn reconcile(
+        &self,
+        access: impl Fn(TaskId, Direction) -> std::result::Result<(), Error>,
+    ) {
         let mut s = self.inner.lock().unwrap();
+        let allowed = |id, direction| access(id, direction).is_ok();
         s.hints.retain(|&id, token| {
             if allowed(id, Direction::Download) {
                 return true;
@@ -435,16 +462,35 @@ impl Network {
             token.cancel();
             false
         });
-        for (&task, request) in &s.discoveries {
+        for (&(task, _), request) in &s.discoveries {
             if request.publishing && !allowed(task, Direction::Upload) {
                 request.cancel.cancel();
             }
         }
-        if s.streams
-            .values()
-            .any(|u| !u.cancel.is_cancelled() && !allowed(u.source.task, u.direction))
-        {
-            s.cancel_where(|u| !allowed(u.source.task, u.direction));
+        let mut revoked = false;
+        for stream in s.streams.values().filter(|u| !u.cancel.is_cancelled()) {
+            let result = access(stream.source.task, stream.direction);
+            if let Some(signal) = stream
+                .connection
+                .and_then(|id| s.live.get(&id))
+                .and_then(|c| c.pause.as_ref())
+                && !signal.is_closed()
+            {
+                // 各暂停范围相互独立，只有控制器确认所有闸门打开时才继续。
+                if result == Err(Error::Paused) {
+                    continue;
+                }
+                if result.is_ok() {
+                    signal.send_if_modified(std::mem::take);
+                }
+            }
+            if result.is_err() {
+                stream.cancel.cancel();
+                revoked = true;
+            }
+        }
+        if revoked {
+            s.reap();
         }
     }
 

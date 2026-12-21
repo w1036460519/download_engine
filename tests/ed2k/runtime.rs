@@ -187,6 +187,69 @@ async fn paused_duplicate_restarts_without_authority_and_only_restores_original_
 }
 
 #[tokio::test]
+async fn failed_p2p_ed2k_write_restores_same_task_after_permission_is_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = site().await;
+    let out = dir.path().join("out");
+    let cfg = Arc::new(Ed2kConfig {
+        direct: vec![addr(&peer)],
+        ..settings()
+    });
+    let app = open(&dir).await;
+    let mut task = app
+        .add_ed2k(link(b"data"), out.clone(), cfg.clone(), true)
+        .await
+        .unwrap();
+    let id = task.id();
+    wait(&mut task, State::Paused).await;
+    let original = fs::metadata(&out).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&out, read_only).unwrap();
+    // 特权用户可能绕过文件权限，无法模拟写入失败。
+    if fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&out)
+        .is_ok()
+    {
+        fs::set_permissions(&out, original).unwrap();
+        app.shutdown().await.unwrap();
+        eprintln!("SKIP: 当前进程仍能写入只读文件，无法模拟 ED2K 写入失败");
+        return;
+    }
+    command(&app, Command::Resume(Target::Task(id))).await;
+    serve(&peer, b"data").await;
+    let failed = State::Failed(Ed2kError::Kernel(Error::Storage));
+    wait(&mut task, failed).await;
+    fs::set_permissions(&out, original).unwrap();
+    assert_eq!(
+        app.management().snapshot(id).await.unwrap().task.verified,
+        0
+    );
+    assert!(matches!(
+        app.restore_ed2k(id, link(b"oops"), out.clone(), cfg.clone())
+            .await,
+        Err(Ed2kError::Kernel(Error::Conflict))
+    ));
+    assert_eq!(app.ed2k_state(id).await.unwrap(), failed);
+    assert_eq!(app.failed_p2p_tasks().await.unwrap(), [id].into());
+    quiet(&peer).await;
+    let mut recovered = app
+        .restore_ed2k(id, link(b"data"), out.clone(), cfg)
+        .await
+        .unwrap();
+    assert_eq!(recovered.id(), id);
+    assert!(app.failed_p2p_tasks().await.unwrap().is_empty());
+    command(&app, Command::Resume(Target::Task(id))).await;
+    serve(&peer, b"data").await;
+    wait(&mut recovered, State::Sharing).await;
+    assert_eq!(fs::read(&out).unwrap(), b"data");
+    assert_eq!(app.management().task_ids().await.unwrap(), vec![id]);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn never_dials_link_hints_or_denied_addresses_and_rejects_invalid_config_before_creation() {
     let dir = tempfile::tempdir().unwrap();
     let app = open(&dir).await;

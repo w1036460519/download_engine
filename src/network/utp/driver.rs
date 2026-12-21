@@ -1,7 +1,7 @@
 //! 单连接的传输任务。握手前不应答入站 SYN，关闭等待已经提交的字节获得确认。
 use super::send::Receipt;
 use super::{
-    Arrival, Key, Router,
+    Arrival, Key, Punch, Router,
     flow::{Receive, SendWindow},
     stream::Pipe,
     wire::{Kind, MSS, Packet},
@@ -21,9 +21,10 @@ pub(super) struct Driver {
     pub router: Arc<Router>,          // 当前网络上的共享 UDP 套接字
     pub key: Key,                     // 远端地址和本地接收编号
     pub pipe: Arc<Pipe>,              // 对接 BT 有界字节流
-    generation: u64,                  // 暂停后废弃旧会话
+    generation: u64,                  // 握手后托管路由保留初始代号
     inbound: mpsc::Receiver<Arrival>, // 仅接收地址和编号匹配的包
     syn: Option<Arrival>,             // 入站首次请求
+    punch: Option<Punch>,             // 只在 BEP 55 的 SYN 协商阶段持有
     send_id: u16,                     // 对端接收编号
     tx: SendWindow,                   // 出站队列与拥塞状态
     rx: Receive,                      // 乱序和累计确认
@@ -39,6 +40,7 @@ impl Driver {
         generation: u64,
         inbound: mpsc::Receiver<Arrival>,
         syn: Option<Arrival>,
+        punch: Option<Punch>,
     ) -> Self {
         Self {
             router,
@@ -46,6 +48,7 @@ impl Driver {
             generation,
             inbound,
             syn,
+            punch,
             pipe: Default::default(),
             send_id: key.1,
             tx: SendWindow::new(1, 0),
@@ -105,45 +108,86 @@ impl Driver {
             self.pipe.writer.wake();
         }
     }
-    pub async fn start(&mut self) -> io::Result<()> {
-        if let Some(syn) = self.syn.take() {
-            self.measure(&syn);
-            self.send_id = syn.packet.id;
-            self.rx = Receive::new(syn.packet.seq);
-            let initial = getrandom::u32().map_err(|_| io::ErrorKind::Other)? as u16;
-            self.tx = SendWindow::new(initial, syn.packet.window);
-            self.state().await?;
-        } else {
-            let mut connected = false;
-            for seconds in [1, 2, 4, 8] {
-                self.send(Kind::Syn, 1, Bytes::new()).await?;
-                let reply = timeout(Duration::from_secs(seconds), async {
-                    while let Some(p) = self.inbound.recv().await {
-                        if p.packet.kind == Kind::Reset {
-                            return Err(io::ErrorKind::ConnectionRefused);
-                        }
-                        if p.packet.kind == Kind::State && p.packet.ack == 1 {
-                            return Ok(p);
-                        }
+    async fn acknowledge_syn(&mut self, syn: Arrival) -> io::Result<()> {
+        self.measure(&syn);
+        self.send_id = syn.packet.id;
+        self.rx = Receive::new(syn.packet.seq);
+        let initial = getrandom::u32().map_err(|_| io::ErrorKind::Other)? as u16;
+        self.tx = SendWindow::new(initial, syn.packet.window);
+        self.state().await
+    }
+
+    async fn initiate(&mut self) -> io::Result<()> {
+        let mut punch = self.punch.take();
+        let seq = punch.as_ref().map_or(1, |p| p.sequence);
+        let mut saw_syn = false;
+        for seconds in [1, 2, 4, 8] {
+            self.send(Kind::Syn, seq, Bytes::new()).await?;
+            let reply = timeout(Duration::from_secs(seconds), async {
+                while let Some(p) = self.inbound.recv().await {
+                    if p.generation != self.generation {
+                        return Err(io::ErrorKind::Interrupted);
                     }
-                    Err(io::ErrorKind::Interrupted)
-                })
-                .await;
-                let Ok(response) = reply else {
-                    continue;
-                };
-                let response = response?;
-                self.measure(&response);
-                self.send_id = self.key.1.wrapping_add(1);
-                // 与 libtorrent 一致，纯 STATE 中的 seq 是对端下一次发送的数据序号。
-                self.rx = Receive::new(response.packet.seq.wrapping_sub(1));
-                self.tx = SendWindow::new(2, response.packet.window);
-                connected = true;
-                break;
+                    match p.packet.kind {
+                        Kind::Reset => return Err(io::ErrorKind::ConnectionRefused),
+                        Kind::State if p.packet.ack == seq => return Ok(p),
+                        Kind::Syn => {
+                            saw_syn = true;
+                            if punch.as_ref().is_some_and(|q| q.prefer_remote(&p)) {
+                                return Ok(p);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(io::ErrorKind::Interrupted)
+            })
+            .await;
+            let Ok(response) = reply else {
+                continue;
+            };
+            let mut response = response?;
+            let mut queued = None;
+            if let Some(punch) = &mut punch {
+                // libtorrent 可能同时回应本机 SYN 并发起出站连接。若 STATE 先到，
+                // 限时等下一包，避免重复连接裁决丢掉已选中的方向。普通拨号不等待。
+                if !saw_syn
+                    && let Ok(Some(next)) =
+                        timeout(Duration::from_millis(100), self.inbound.recv()).await
+                {
+                    if next.generation != self.generation {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    if next.packet.kind == Kind::Syn {
+                        if punch.prefer_remote(&next) {
+                            response = next;
+                        }
+                    } else {
+                        queued = Some(next);
+                    }
+                }
+                if response.packet.kind == Kind::Syn {
+                    self.key = punch.adopt(&self.pipe, &response)?;
+                    return self.acknowledge_syn(response).await;
+                }
             }
-            if !connected {
-                return Err(io::ErrorKind::TimedOut.into());
+            self.measure(&response);
+            self.send_id = self.key.1.wrapping_add(1);
+            // 与 libtorrent 一致，纯 STATE 中的 seq 是对端下一次发送的数据序号。
+            self.rx = Receive::new(response.packet.seq.wrapping_sub(1));
+            self.tx = SendWindow::new(seq.wrapping_add(1), response.packet.window);
+            if let Some(next) = queued {
+                self.receive(next).await?;
             }
+            return Ok(());
+        }
+        Err(io::ErrorKind::TimedOut.into())
+    }
+
+    pub async fn start(&mut self) -> io::Result<()> {
+        match self.syn.take() {
+            Some(syn) => self.acknowledge_syn(syn).await?,
+            None => self.initiate().await?,
         }
         self.update_credit();
         Ok(())
@@ -152,6 +196,10 @@ impl Driver {
     async fn receive(&mut self, item: Arrival) -> io::Result<()> {
         if item.generation != self.generation {
             return Err(io::ErrorKind::Interrupted.into());
+        }
+        // 切换到交叉 SYN 选定的接收编号后，队列中可能仍有旧路径的 ACK 或 RESET。
+        if item.packet.kind != Kind::Syn && item.packet.id != self.key.1 {
+            return Ok(());
         }
         self.measure(&item);
         let p = item.packet;
@@ -221,7 +269,9 @@ impl Driver {
 
     pub async fn run(&mut self) -> io::Result<()> {
         loop {
-            if self.rx.eof && self.tx.is_empty() {
+            // 双方同时发送 FIN 时，对端可能收到本机 STATE 后直接退出。
+            // emit 只在所有正文都已确认后发送 FIN，交叉关闭无须再等空 FIN 的 ACK。
+            if self.rx.eof && (self.tx.is_empty() || self.fin) {
                 let drained = {
                     let b = self.pipe.buffers.lock().unwrap();
                     b.closing && b.pending.is_empty()

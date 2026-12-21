@@ -19,15 +19,16 @@ use tokio::time::{Instant, sleep_until};
 const MINUTE: Duration = Duration::from_secs(60);
 
 pub(in crate::bt) struct Channel {
-    core: Arc<Core>,       // 保留注册表，关闭会话时由撤销信号终止交换
-    id: ConnectionId,      // 唯一的物理连接
-    last: Option<Instant>, // 接收窗口起点，重复握手不重置
-    strikes: u8,           // 短时间连续发送时拒绝该对端
+    pub(super) core: Arc<Core>,  // 保留注册表，关闭会话时由撤销信号终止交换
+    pub(super) id: ConnectionId, // 唯一的物理连接
+    last: Option<Instant>,       // 接收窗口起点，重复握手不重置
+    strikes: u8,                 // 短时间连续发送时拒绝该对端
 }
 
 impl Drop for Channel {
     fn drop(&mut self) {
         let mut book = self.core.book.lock().unwrap();
+        book.punch.remove(self.id);
         book.live.remove(&self.id);
         book.withdraw(self.id);
         drop(book);
@@ -82,12 +83,14 @@ impl Channel {
             return;
         }
         let mut book = self.core.book.lock().unwrap();
+        let changed = book.punch.negotiate(self.id, ext.holepunch);
         let Some(contact) = book.live.get_mut(&self.id) else {
             return;
         };
         let disabled = contact.extension.is_some() && ext.pex.is_none();
-        if (contact.extension, contact.port, contact.encrypted)
-            == (ext.pex, ext.port, ext.encrypted)
+        if !changed
+            && (contact.extension, contact.port, contact.encrypted)
+                == (ext.pex, ext.port, ext.encrypted)
         {
             return;
         }
@@ -135,6 +138,13 @@ impl Channel {
                     && settings.port.is_some_and(|p| p.get() == addr.port()))
                 && (settings.peer)(addr)
         });
+        crate::bt::bt_log!(
+            "peer.pex task={} via={:?} added={} dropped={}",
+            self.core.task.1,
+            self.id,
+            delta.added.len(),
+            delta.dropped.len()
+        );
         self.core.book.lock().unwrap().apply(self.id, delta, limit);
         self.core.changed.send_replace(());
         Ok(())
@@ -170,7 +180,7 @@ impl Sender {
         Some((snapshot.code, live))
     }
 
-    async fn run(&self, writer: &Writer) -> Result<()> {
+    async fn run(&self, writer: &Writer, mut gate: crate::bt::session::Gate) -> Result<()> {
         let mut changes = self.core.topology.subscribe();
         let mut sent = BTreeSet::new();
         let mut due = Instant::now();
@@ -179,6 +189,12 @@ impl Sender {
                 biased;
                 _=self.core.stop.cancelled()=>return Ok(()),
                 _=sleep_until(due)=>{}
+            }
+            if gate.paused() {
+                tokio::select! {
+                    _=self.core.stop.cancelled()=>return Ok(()),
+                    state=gate.next()=>{state?;continue;}
+                }
             }
             changes.borrow_and_update();
             // 对端关闭再开启时从空快照重新公告，仍然沿用上一条成功消息的限频时间。
@@ -201,6 +217,7 @@ impl Sender {
                 tokio::select! {
                     _=self.core.stop.cancelled()=>return Ok(()),
                     _=changes.changed()=>{},
+                    state=gate.next()=>{state?;},
                     _=tokio::time::sleep(MINUTE)=>{}
                 }
                 continue;
@@ -214,9 +231,11 @@ impl Sender {
                         let _ = changes.changed().await;
                     },
                     || {
-                        self.current()
-                            .and_then(|(id, live)| wire::diff(id, &sent, &live))
-                            .is_some_and(|new| new.packet == batch.packet)
+                        !gate.paused()
+                            && self
+                                .current()
+                                .and_then(|(id, live)| wire::diff(id, &sent, &live))
+                                .is_some_and(|new| new.packet == batch.packet)
                     },
                 )
                 .await;
@@ -234,9 +253,13 @@ impl Sender {
 }
 
 // 可选扩展停用只结束交换，不能抢先结束正文会话。
-pub(in crate::bt) async fn serve(sender: Option<Sender>, writer: Writer) -> Result<()> {
+pub(in crate::bt) async fn serve(
+    sender: Option<Sender>,
+    writer: Writer,
+    gate: crate::bt::session::Gate,
+) -> Result<()> {
     if let Some(sender) = sender {
-        sender.run(&writer).await?;
+        sender.run(&writer, gate).await?;
     }
     std::future::pending().await
 }

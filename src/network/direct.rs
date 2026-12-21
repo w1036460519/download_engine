@@ -25,6 +25,10 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     type Data: Send;
     type Socket: Send;
     fn path(&self) -> Path;
+    /// 一次性的会合授权不复用普通直连的失败记录，仍走统一的拨号与容量检查。
+    fn coordinated(&self) -> bool {
+        false
+    }
     fn dial(
         &self,
         address: SocketAddr,
@@ -147,9 +151,9 @@ async fn register<'a>(
     direction: Direction,
     spec: SourceSpec,
 ) -> Result<(ChannelLease, IncomingSource<'a>), NetworkError> {
-    let incoming = spec.scope & 1 != 0;
+    let temporary = spec.scope & (1 | COORDINATED) != 0;
     let source = h.register_at(id, phase, spec).await?;
-    let provisional = IncomingSource(network, incoming.then_some(source));
+    let provisional = IncomingSource(network, temporary.then_some(source));
     Ok((h.channel(source, direction).await?, provisional))
 }
 
@@ -160,6 +164,8 @@ pub(crate) struct Admission {
     pub address: SocketAddr,
     pub deadline: Instant,
 }
+
+const COORDINATED: u64 = 1 << 2;
 
 fn direct_scope(incoming: bool, path: Path) -> u64 {
     u64::from(incoming) | (u64::from(path == Path::Utp) << 1)
@@ -239,7 +245,12 @@ impl<S> Target<S> {
             SourceSpec {
                 epoch,
                 endpoint: endpoint.clone(),
-                scope: direct_scope(incoming.is_some(), path),
+                scope: direct_scope(incoming.is_some(), path)
+                    | if protocol.coordinated() {
+                        COORDINATED
+                    } else {
+                        0
+                    },
                 routes: vec![Route { path, address }],
                 expires: deadline,
                 private: phase == crate::controller::SourcePhase::PrivateTracker,

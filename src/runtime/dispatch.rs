@@ -281,6 +281,11 @@ impl Dispatcher {
                         self.bt.request(request, &self.h, self.config.network).await;
                         continue;
                     }
+                    Some(Request::FailedP2p(reply)) => {
+                        let failed = self.bt.failed_ids().chain(self.ed2k.jobs.failed_ids()).collect();
+                        let _ = reply.send(failed);
+                        continue;
+                    }
                     Some(Request::State(id,reply)) => {
                         let _ = reply.send(self.state(id).await);
                         continue;

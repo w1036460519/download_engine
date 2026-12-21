@@ -58,6 +58,10 @@ impl<S: Status> Default for Jobs<S> {
 }
 
 impl<S: Status> Jobs<S> {
+    pub fn failed_ids(&self) -> impl Iterator<Item = TaskId> + '_ {
+        self.failed.keys().copied()
+    }
+
     pub fn active(&self) -> bool {
         !self.tasks.is_empty()
     }

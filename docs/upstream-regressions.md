@@ -89,6 +89,20 @@
 
 在 macOS arm64 使用[独立 libtorrent 2.1.3 进程](../tests/interop/libtorrent.cpp)验证 [v1 双向交换](../tests/interop/reference.rs)。一个场景由参考端经 PEX 找到 Rust 做种端并用 MSE 下载文件，另一个场景由 Rust 接收参考端通告并验证断开后的候选清理。仅监听回环地址，无公共引导和外部 Tracker。纯 v2 完整下载由 Rust 三节点验证。独立客户端的 v2 PEX、IPv6 实际传输及大规模变化尚待验收。
 
+### B5.4.1 BEP 55 会合与 PEX 引荐
+
+[协议报文](https://www.bittorrent.org/beps/bep_0055.html)和 [libtorrent 2.1.3 的发送代码](https://github.com/arvidn/libtorrent/blob/v2.1.3/src/bt_peer_connection.cpp#L1588-L1625)存在长度差异。本地发送标准格式，接收端只为非错误消息额外接受省略零码的完整短帧。错误报文必须给出非零错误码。见[报文边界测试](../src/bt/pex/punch/wire.rs)。
+
+| 实际触发的问题 | 验收方法 |
+| --- | --- |
+| Tracker 先返回大量候选，后到的 PEX 引荐长时间排在队尾 | [单个空闲名额](../tests/bt/runtime/pex_priority.rs)先服务到期的新引荐，下一次仍给普通候选机会。重复地址不重置已发生的失败退避。 |
+| 在直连失败、等待 B 答复时暂停，恢复后可能立即重拨 | [暂停并回放迟到响应](../tests/bt/runtime/holepunch.rs)，确认未因暂停丢失已发生的直连失败，未授权的地址收不到 SYN。 |
+| 两端同时发送 SYN，或先收到 STATE 后才收到对方的 SYN | [传输回归](../src/network/utp/punch/tests.rs)检查双方只保留一条通道、编号回绕、非授权源和取消回收。另用独立 libtorrent 进程交换带 MSE 的 49,191 字节样本，正常与乱序场景均双向核对内容。 |
+| 双方同时结束，正文已经确认，空 FIN 的确认仍可能丢失 | [交叉关闭回归](../src/network/utp/punch/tests.rs)核对有序 FIN、正文确认与末次 ACK 重放。曾在 28 轮互通里出现 2 次收尾超时，修复后 28 轮通过。 |
+| B 也可能持有数据，使任务完成不能证明 A 通过 C 获得正文 | [三个独立内核](../tests/bt/runtime/three_peers.rs)确认 A 与 C 完成握手后先让 B 离线，最后才让 C 从样本端读取数据。分别验证 TCP 直连和 BEP 55 协调的 µTP。 |
+
+本地回环使用受控的直接连接失败。独立 libtorrent 对照仅验证交叉拨号与数据传输。上述结果均不能推断公网 NAT 成功率。
+
 ## B5.5 µTP 双向传输
 
 按 [BEP 29](https://www.bittorrent.org/beps/bep_0029.html) 实现 v1 包头、双向连接编号、选择确认和窗口。协议中的示意图容易让人误把纯 STATE 当成消耗序号的包。[libtorrent 2.1.3 的序号检查](https://github.com/arvidn/libtorrent/blob/v2.1.3/src/utp_stream.cpp#L2617-L2628)和[接入逻辑](https://github.com/arvidn/libtorrent/blob/v2.1.3/src/utp_stream.cpp#L2879-L2944)使用下一数据包的序号。已用[独立进程](../tests/interop/libtorrent.cpp)禁用 TCP，强制双向 MSE/RC4，核对两端 v1 文件内容。
@@ -102,7 +116,7 @@
 
 [本机故障注入](../tests/bt/utp.rs)另复现并修正了两个独立问题。丢弃首个 FIN 和最终 ACK 曾使发起关闭的一端超时。配置三倍分享并连续上传三份文件时，达到目标的做种端可能先退出，导致下载端最后一条 HAVE 收不到确认。回归测试分别检查重传后双方正常结束、三份文件逐字节相等和分享量恰好达标。
 
-使用三个 Rust 实例从纯 `btmh` 经 DHT、µTP 和 MSE 取回完整身份、片层与正文，再保留原连接并给第三个实例供源。[独立纯 v2 互通](../tests/interop/reference.rs)使用两个仅启用 µTP 和强制 MSE 的 libtorrent 进程。Rust 从第一个进程下载完整文件，再在同一端口接收第二个进程的请求。核对 Rust 下载内容、第二个进程下载内容和实际上传计数。公网高延迟、持续拥塞、跨平台和长期资源用量留给 T2。本批未开启 BEP 55 或自有服务会合。
+使用三个 Rust 实例从纯 `btmh` 经 DHT、µTP 和 MSE 取回完整身份、片层与正文，再保留原连接并给第三个实例供源。[独立纯 v2 互通](../tests/interop/reference.rs)使用两个仅启用 µTP 和强制 MSE 的 libtorrent 进程。Rust 从第一个进程下载完整文件，再在同一端口接收第二个进程的请求。核对 Rust 下载内容、第二个进程下载内容和实际上传计数。公网高延迟、持续拥塞、跨平台和长期资源用量留给 T2。该组用例直接连接，BEP 55 另见 B5.4.1。
 
 ## B5.6 联合发现和授权撤销
 

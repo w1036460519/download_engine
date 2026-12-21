@@ -1,57 +1,123 @@
-//! BEP 12 与 BEP 27。按任务串行通告，定时等待不占连接。暂停恢复时重新计算是否到期。
+//! 公开磁链按站点独立调度，种子的原始分层和私有授权保持串行故障切换。
 use super::*;
-use crate::bt::bt_log;
-use crate::bt::discovery::{Grant, Source};
-use crate::{Direction, Download, Scope, Snapshot, network::Discovery};
-use std::collections::HashSet;
-use tokio::{
-    net::lookup_host,
-    time::{sleep_until, timeout_at},
+use crate::{
+    Direction, Download, Scope, Snapshot,
+    bt::{
+        bt_log,
+        discovery::{Grant, Source},
+    },
 };
-use url::{Host, Url};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::{Arc, Mutex},
+};
+use tokio::time::{sleep_until, timeout_at};
+use url::Url;
 
-const NO_PROGRESS: Duration = Duration::from_secs(60);
-
+/// 一个站点在当前寻址版本下的通告状态。Hybrid 的两个版本各自计时。
 struct Site {
-    index: usize,           // 在原始去重列表中的稳定编号
-    failures: u8,           // 仅统计已确认的站点失败
-    url: Url,               // 不可记录到日志
-    id: Option<Vec<u8>>,    // 仅属于当前 URL
-    retry: Option<Instant>, // 失败退避或磁链站点给出的最早重询时间
-    started: bool,          // 已接收本轮开始事件
-    completed: bool,        // 本轮无需再发完成事件
+    /// 可能包含访问参数，诊断日志只输出站点编号。
+    url: Arc<Url>,
+    /// 与管理层共享该站点的状态和套接字计数，换网后仍保留累计量。
+    sample: Arc<Mutex<health::Sample>>,
+    /// 常规通告最早时间，成功取服务端间隔，失败取本站退避期限。单次网络超时另行控制。
+    next: Instant,
+    /// 服务端签发的 tracker id，只回送给原站点，换网后清除。
+    id: Option<Vec<u8>>,
+    /// 本站已确认开始通告，收尾时才需要向它发送 stopped。
+    started: bool,
+    /// 本轮不再需要发送 completed，包括启动时已经拥有整份资源的情况。
+    completed: bool,
+    /// 已获网络许可的事件。请求结束或取消前，重建队列必须跳过此站。
+    pending: Option<Event>,
+    /// 当前会话禁止调度该地址，区别于有截止时间的失败退避。
+    disabled: bool,
 }
 
-/// 公开任务的每个寻址版本各有一个活动会话，私有任务只允许一个活动会话。持续调用 next 驱动重询，退出前用 stop 主动结束。
-/// 丢弃会撤销候选和相关连接，不启动隐式网络请求。
+/// 由任务快照推导通告行为。停止定期通告和结束分享可以独立发生。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct Mode {
+    /// 整份种子已完成。仅完成所选文件时可能仍为 false。
+    complete: bool,
+    /// 不再发常规通告。已启动站点仍需处理完成和停止事件。
+    silent: bool,
+    /// 分享已结束。收尾后可关闭会话并撤销候选授权。
+    finished: bool,
+}
+
+/// 一次异步通告返回的快照，由会话串行处理，避免多个网络请求同时修改调度表。
+struct Outcome {
+    /// sites 的零基下标，对外展示时加一。
+    index: usize,
+    /// 发出时选定的事件，结算时不能用最新任务状态重新推断。
+    event: Event,
+    /// 发出请求时的剩余字节数。响应回来时任务可能已经完成。
+    left: u64,
+    /// 本次请求执行耗时，包括解析和各地址尝试，不含等待站点到期的时间。
+    elapsed: Duration,
+    /// 本次网络许可允许保留的候选数量上限。
+    limit: usize,
+    /// 协议解析结果，尚未执行会话级候选筛选。
+    reply: Result<Reply>,
+}
+
+/// 按完成顺序交付单站结果，慢站点不会阻塞已就绪的回复。
+type Flights = FuturesUnordered<BoxFuture<'static, Outcome>>;
+
+/// 单个任务、单个寻址版本的通告调度器。由调用方循环调用 next 推进。
+/// 每个站点最多有一个在途请求。网络层统一限制同一任务的并发，两个版本共享额度。
 pub struct Session {
-    registration: Registration,              // 引擎内的唯一通告权
-    pub(in crate::bt) candidates: Vec<Peer>, // 单来源磁力过渡和联合发现共用同一轮候选
-    client: Client,                          // 访问策略及本地身份
-    owner: Owner,                            // 实例号固定，不随删除后重加而变更
-    swarm: Swarm,                            // 同一次会话使用同一寻址版本
-    hash: [u8; 20],                          // 20 字节的寻址值
-    key: u32,                                // BEP 7 会话标识
-    groups: Vec<Vec<Site>>,                  // 同层随机排序，最近一次成功的站点移至层首
-    active: Option<usize>,                   // 当前成功站点在该层首位
-    magnet_hints: bool,                      // 仅公开磁链允许跨站补源，绑定后保留
-    supplement: Option<Instant>,             // 首字节迟迟未到时尝试其他站点
-    next: Instant,                           // 重询时限或失败后的退避期限
-    epoch: u64,                              // 上一次成功时的网络版本
-    failures: u32,                           // 连续整轮失败次数
-    grant: CancellationToken,                // 授权结束时立即撤销相关对端
-    stop_pending: bool,                      // 已准入的停止请求尚未得到结果
-    closed: bool,                            // 停止后不再接受重询
+    /// 防止同一任务重复注册通告会话。私有任务跨版本互斥。
+    registration: Registration,
+    /// 向发现模块提供的有界候选快照，候选仍受来源授权和有效期约束。
+    pub(in crate::bt) candidates: Vec<Peer>,
+    /// 为各站点提供一致的本机身份、访问策略和 TLS 配置。
+    client: Client,
+    /// 当前任务绑定，磁链获取元数据后可切换为文件任务。
+    owner: Owner,
+    /// 本会话的寻址版本，同时用于区分统计和候选来源。
+    swarm: Swarm,
+    /// 当前寻址版本的 20 字节通告值，v2 使用完整哈希的前 20 字节。
+    hash: [u8; 20],
+    /// 客户端生成的会话标识，各站共用。与服务端返回的 Site.id 分开维护。
+    key: u32,
+    /// 网络代号。换网后不得接纳旧请求的结果。
+    epoch: u64,
+    /// 签发给这一轮候选的授权令牌，撤销时使相关授权一起失效。
+    grant: CancellationToken,
+    /// 会话已结束时拒绝继续推进，避免再次发出通告。
+    closed: bool,
+    /// 同一任务各寻址版本共享的地址、策略及统计。
+    plan: Arc<Plan>,
+    /// 接收管理层已保存的配置变化，包括追加地址和完成后通告开关。
+    options: tokio::sync::watch::Receiver<health::Options>,
+    /// 下标在会话内保持稳定，排序只改变队列中的索引。
+    sites: Vec<Site>,
+    /// 分层种子和私有任务按 BEP 12 / 27 选择单站。
+    /// 原始种子的分层访问顺序，同层打乱。后续追加的公开地址独立调度。
+    tiers: Vec<usize>,
+    /// 分层模式下当前成功的站点，失败后才重新选站。
+    active: Option<usize>,
+    /// 按单调时钟的到期时间排序，站点下标用于区分同时到期的请求。
+    queue: BTreeSet<(Instant, usize)>,
+    /// 等待任意一站完成即可补位。仅通过可变借用推进，不在网络等待期间持锁。
+    flights: Mutex<Flights>,
+    /// 最近一次根据任务快照计算的通告模式。
+    mode: Mode,
 }
 
 impl Drop for Session {
+    /// 同步释放在途请求、候选授权和注册键。销毁时不会主动发送 stopped。
     fn drop(&mut self) {
+        self.cancel_pending();
         self.revoke();
         self.owner.handle().bt.trackers.remove(self.registration);
     }
 }
 
 impl Session {
+    /// 选择通告哈希并登记会话。保留种子的分层规则，公开磁链的地址可并行调度。
     pub(super) fn new(
         client: Client,
         owner: Owner,
@@ -62,88 +128,190 @@ impl Session {
     ) -> Result<Self> {
         let hash = match swarm {
             Swarm::V1 => v1,
-            Swarm::V2 => v2.map(|h| {
-                let mut short = [0; 20];
-                short.copy_from_slice(&h[..20]);
-                short
-            }),
+            Swarm::V2 => v2.map(|h| h[..20].try_into().unwrap()),
         }
         .ok_or(Failure::Unsupported)?;
-        let mut groups = Vec::new();
-        let mut statuses = Vec::new();
-        for tier in tiers {
-            let mut group: Vec<_> = tier
-                .into_iter()
-                .filter_map(|url| {
-                    let index = statuses.len() + 1;
-                    let allowed = wire::valid(&url) && (client.settings.tracker)(&url, None);
-                    statuses.push(TrackerStatus {
-                        index,
-                        swarm,
-                        state: if allowed {
-                            Reachability::Unchecked
-                        } else {
-                            Reachability::Blocked
-                        },
-                        peers: 0,
-                        elapsed_ms: None,
-                    });
-                    allowed.then_some(Site {
-                        index,
-                        failures: 0,
-                        url,
-                        id: None,
-                        retry: None,
-                        started: false,
-                        completed: false,
-                    })
-                })
-                .collect();
-            if group.is_empty() {
-                continue;
+        let registration = (owner.id(), (!owner.private()).then_some(swarm));
+        let registry = &owner.handle().bt.trackers;
+        let managed = registry.get(owner.id());
+        let plan = managed
+            .clone()
+            .unwrap_or_else(|| Plan::unmanaged(owner.private()));
+        let mut order = Vec::new();
+        let mut urls = Vec::new();
+        for group in tiers {
+            let start = urls.len();
+            urls.extend(group.into_iter().map(Arc::new));
+            order.extend(start..urls.len());
+            for i in (start + 1..urls.len()).rev() {
+                order.swap(i, start + random()? as usize % (i + 1 - start));
             }
-            for i in (1..group.len()).rev() {
-                group.swap(i, random()? as usize % (i + 1));
-            }
-            groups.push(group);
         }
-        bt_log!(
-            "tracker.session task={} swarm={swarm:?} tiers={}",
-            owner.id().1,
-            groups.len()
-        );
-        if groups.is_empty() {
+        if !owner.private() && !matches!(&owner,Owner::Task(t) if t.torrent().tiered) {
+            order.clear();
+        }
+        let options = plan.options.subscribe();
+        if managed.is_some() {
+            urls = options.borrow().urls.clone();
+        }
+        // 托管的公开任务允许空列表，后续可通过配置更新唤醒会话。
+        if !(urls.is_empty() && managed.is_some() && !owner.private())
+            && !urls
+                .iter()
+                .any(|u| wire::valid(u) && (client.settings.tracker)(u, None))
+        {
             return Err(Failure::Untrusted);
         }
         let key = random()?;
         let (epoch, grant) = owner.handle().network().bt_grant();
-        let registration = (owner.id(), (!owner.private()).then_some(swarm));
-        owner
-            .handle()
-            .bt
-            .trackers
-            .register(registration, epoch, statuses)?;
-        Ok(Self {
+        registry.register(registration, epoch, plan.clone())?;
+        let mut session = Self {
             registration,
-            candidates: Vec::new(),
-            magnet_hints: matches!(owner, Owner::Magnet(_)) && groups.len() > 1,
-            supplement: None,
+            candidates: vec![],
             client,
             owner,
             swarm,
             hash,
             key,
-            groups,
-            active: None,
-            next: Instant::now(),
             epoch,
-            failures: 0,
             grant,
-            stop_pending: false,
             closed: false,
-        })
+            plan,
+            options,
+            sites: vec![],
+            tiers: order,
+            active: None,
+            queue: Default::default(),
+            flights: Default::default(),
+            mode: Mode::default(),
+        };
+        session.extend(urls);
+        Ok(session)
     }
 
+    /// 只追加尚未加载的地址，重复通知不会重置原站点的退避和会话标识。
+    /// 恢复时将 Unix 时间换算为剩余等待时长，运行期间使用单调时钟。
+    fn extend(&mut self, urls: Vec<Arc<Url>>) {
+        let now = Instant::now();
+        let timestamp = health::wall_ms();
+        for url in urls.into_iter().skip(self.sites.len()) {
+            let i = self.sites.len();
+            let sample = self.plan.sample(self.swarm, i + 1);
+            let disabled = !wire::valid(&url) || !(self.client.settings.tracker)(&url, None);
+            let next = {
+                let mut s = sample.lock().unwrap();
+                if disabled {
+                    s.status.state = Reachability::Blocked;
+                }
+                let ms = s
+                    .status
+                    .next_at_ms
+                    .unwrap_or_default()
+                    .saturating_sub(timestamp);
+                now + Duration::from_millis(ms.min(604800000))
+            };
+            self.sites.push(Site {
+                url,
+                sample,
+                next,
+                id: None,
+                started: false,
+                completed: false,
+                pending: None,
+                disabled,
+            });
+        }
+        self.rebuild();
+    }
+
+    /// 在配置、网络或生命周期变化后重建队列。已获准的请求不重复入队。
+    /// 完成和停止事件可提前发送，常规请求仍遵守各站点的 next。
+    fn rebuild(&mut self) {
+        self.queue.clear();
+        let now = Instant::now();
+        let tier = self.active.or_else(|| {
+            self.tiers
+                .iter()
+                .copied()
+                .filter(|&i| !self.sites[i].disabled)
+                .min_by_key(|&i| self.sites[i].next)
+        });
+        for (i, s) in self.sites.iter().enumerate() {
+            if s.disabled || s.pending.is_some() || i < self.tiers.len() && Some(i) != tier {
+                continue;
+            }
+            if s.started && (self.mode.silent || self.mode.complete && !s.completed) {
+                self.queue.insert((now, i));
+            } else if !self.mode.silent {
+                self.queue.insert((s.next, i));
+            }
+        }
+    }
+
+    /// 首次通告优先。已启动站点需要同时完成和停止时，先发送 completed。
+    fn event(&self, i: usize) -> Event {
+        let site = &self.sites[i];
+        if !site.started {
+            Event::Started
+        } else if self.mode.complete && !site.completed {
+            Event::Completed
+        } else if self.mode.silent {
+            Event::Stopped
+        } else {
+            Event::Regular
+        }
+    }
+
+    /// 释放在途请求及其网络许可。已发出的 stopped 可能已送达，取消后避免重复发送。
+    pub(in crate::bt) fn cancel_pending(&mut self) {
+        if self.flights.get_mut().unwrap().is_empty() {
+            return;
+        }
+        self.flights.get_mut().unwrap().clear();
+        for site in &mut self.sites {
+            if let Some(event) = site.pending.take() {
+                if event == Event::Stopped {
+                    site.started = false;
+                    site.id = None;
+                }
+                site.sample.lock().unwrap().status.in_flight = false;
+            }
+        }
+        self.plan.changed();
+        self.rebuild();
+    }
+
+    /// 网络换代时撤销旧候选，重新生成会话标识并清除旧站点的重询限制。
+    fn reset(&mut self) -> Result<()> {
+        self.cancel_pending();
+        self.revoke();
+        (self.epoch, self.grant) = self.owner.handle().network().bt_grant();
+        self.owner
+            .handle()
+            .bt
+            .trackers
+            .reset(self.registration, self.epoch);
+        self.key = random()?;
+        self.candidates.clear();
+        self.active = None;
+        for site in &mut self.sites {
+            site.started = false;
+            site.completed = false;
+            site.id = None;
+            site.next = Instant::now();
+            let mut stats = site.sample.lock().unwrap();
+            let s = &mut stats.status;
+            s.next_at_ms = None;
+            s.consecutive_failures = 0;
+            if !site.disabled {
+                s.state = Reachability::Unchecked;
+                s.peers = 0;
+                s.elapsed_ms = None;
+            }
+        }
+        self.rebuild();
+        Ok(())
+    }
     /// 将当前公开磁力会话直接过渡到正文下载，保留重询时间、身份和授权。
     /// 接收校验通过的元数据及同序文件授权，返回原任务和仍有效的候选。失败时不发布新候选。
     pub async fn bind(
@@ -154,19 +322,19 @@ impl Session {
         if self.closed {
             return Err(BtError::Cancelled);
         }
+        self.cancel_pending();
         self.owner
             .bind(&mut self.candidates, metadata, entries)
             .await
     }
 
-    // 保持通告标识、当前站点和重询期限，绑定后不重复发送 started。
+    /// 把磁链会话绑定到文件任务，保留通告标识和重询期限，避免重复发送 started。
     pub(in crate::bt) fn promote(&mut self, task: &Task) {
+        self.cancel_pending();
         self.owner.promote(task, &mut self.candidates);
-        if self.supplement.is_some() && !self.candidates.is_empty() {
-            self.supplement = Some(Instant::now() + NO_PROGRESS);
-        }
     }
 
+    /// 撤销本轮候选授权。私有资源切换站点时还需断开旧来源的连接。
     fn revoke(&self) {
         self.grant.cancel();
         if self.owner.private() {
@@ -177,14 +345,15 @@ impl Session {
         }
     }
 
+    /// 返回整份资源的剩余字节数。元数据未知时用非零占位值避免误报做种。
     fn left(&self) -> u64 {
-        // 磁力元数据未知时使用非零占位值，不能把自己发布成完整种子。
         match &self.owner {
             Owner::Task(t) => t.left(),
             Owner::Magnet(_) => 1,
         }
     }
 
+    /// 从任务正文计数生成请求快照。Tracker 自身的协议流量不计入分享量。
     fn message(&self, event: Event) -> Announce {
         let bandwidth = self.owner.handle().bandwidth();
         let bytes = |dir| {
@@ -205,35 +374,103 @@ impl Session {
         }
     }
 
-    fn event(&self, task: &Snapshot) -> Option<Event> {
-        let finished = task.download == Download::Completed;
-        let stopping = task.sharing_finished();
-        let Some(i) = self.active else {
-            return (!stopping).then_some(Event::Started);
-        };
-        if finished && self.left() == 0 && !self.groups[i][0].completed {
-            return Some(Event::Completed);
+    /// 按到期顺序向网络层申请许可，成功后才将站点从队列移到在途集合。
+    /// 返回下一次唤醒时间。额度不足时保留队首，等待重试，不能给站点记一次失败。
+    async fn start_due(&mut self) -> Result<Option<Instant>> {
+        while let Some(&(at, i)) = self.queue.first() {
+            if at > Instant::now() {
+                return Ok(Some(at));
+            }
+            let h = self.owner.handle();
+            let lease = match h.discover(self.owner.id(), self.owner.phase()).await {
+                Ok(l) => l,
+                Err(NetworkError::Capacity) => {
+                    return Ok(Some(
+                        h.network()
+                            .dial_retry()
+                            .unwrap_or_else(|| Instant::now() + Duration::from_millis(200)),
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if lease.epoch != self.epoch || self.grant.is_cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            self.queue.pop_first();
+            let event = self.event(i);
+            let message = self.message(event);
+            let site = &mut self.sites[i];
+            let mut sample = site.sample.lock().unwrap();
+            sample.status.in_flight = true;
+            let request = scheduler::Request {
+                task: self.owner.id(),
+                index: i + 1,
+                url: site.url.clone(),
+                id: site.id.clone(),
+                meter: sample.meter.clone(),
+                client: self.client.clone(),
+                handle: h.clone(),
+            };
+            site.pending = Some(event);
+            let limit = lease.limits.sources;
+            self.flights.get_mut().unwrap().push(Box::pin(async move {
+                let begin = Instant::now();
+                let left = message.left;
+                let reply = request.run(lease, message).await;
+                Outcome {
+                    index: i,
+                    event,
+                    left,
+                    limit,
+                    elapsed: begin.elapsed(),
+                    reply,
+                }
+            }));
         }
-        Some(if stopping {
-            Event::Stopped
-        } else {
-            Event::Regular
-        })
+        Ok(None)
     }
 
-    /// 等待至重询到期或任务完成，尝试一次分组通告。deadline 包括暂停和退避时间。
-    /// 返回成功报告，整轮失败后保留退避。调用方超时可用新截止时间继续，暂停和删除不发请求。
+    /// 分别检查所选文件和整份种子的完成情况。关闭完成后通告不改变 Peer 分享策略。
+    fn update_mode(&mut self, t: &Snapshot) {
+        let finished = t.sharing_finished();
+        let done = t.download == Download::Completed;
+        let mode = Mode {
+            complete: done && self.left() == 0,
+            silent: finished || done && !self.options.borrow().announce,
+            finished,
+        };
+        if self.mode != mode {
+            self.mode = mode;
+            self.rebuild();
+        }
+    }
+
+    /// 一个结果即可唤醒 Peer 调度；其余已获准请求在下一次轮询中继续。
     pub async fn next(&mut self, deadline: Instant) -> Result<Report> {
         if self.closed {
             return Err(Failure::Closed);
         }
-        timeout_at(deadline, self.wait())
+        /// 保护本次等待。第二个字段仅在成功返回报告时为真，允许下次继续轮询其余请求。
+        struct Guard<'a>(&'a mut Session, bool);
+        impl Drop for Guard<'_> {
+            /// 超时、出错或调用方丢弃等待中的 Future 时释放在途许可。
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.cancel_pending();
+                }
+            }
+        }
+        let mut guard = Guard(self, false);
+        let r = timeout_at(deadline, guard.0.wait())
             .await
-            .map_err(|_| Failure::Timeout)?
+            .unwrap_or(Err(Failure::Timeout));
+        guard.1 = r.is_ok();
+        r
     }
 
+    /// 等待请求结果、最近到期时间或网络状态变化。暂停时不保留在途请求。
     async fn wait(&mut self) -> Result<Report> {
-        let net = self.owner.handle().network();
+        let net = self.owner.handle().network().clone();
         let mut changes = net.changes();
         loop {
             changes.borrow_and_update();
@@ -245,383 +482,272 @@ impl Session {
             if task.selected_size.is_none() != (self.owner.phase() == SourcePhase::Magnet) {
                 return Err(Failure::Closed);
             }
-            if task.paused || view.global_paused || view.protocol_paused {
+            if view.paused_or_deleting() {
+                self.cancel_pending();
                 changes.changed().await.map_err(|_| Failure::Closed)?;
                 continue;
             }
             if self.grant.is_cancelled() || self.epoch != net.epoch() {
-                // 换网或重新启用 P2P 后需重新通告，不能重放上一轮的站点标识。
-                let key = random()?;
+                self.reset()?;
+            }
+            if self.options.has_changed().unwrap_or(false) {
+                let urls = self.options.borrow_and_update().urls.clone();
+                self.extend(urls);
+            }
+            self.update_mode(&task);
+            let wake = match self.start_due().await {
+                Ok(at) => at,
+                Err(Failure::Cancelled | Failure::Kernel(crate::Error::Paused)) => continue,
+                Err(e) => return Err(e),
+            };
+            let flights = self.flights.get_mut().unwrap();
+            if flights.is_empty() && self.queue.is_empty() && self.mode.finished {
+                self.closed = true;
                 self.revoke();
-                (self.epoch, self.grant) = net.bt_grant();
-                self.owner
-                    .handle()
-                    .bt
-                    .trackers
-                    .reset(self.registration, self.epoch);
-                self.key = key;
-                self.candidates.clear();
-                self.next = Instant::now();
-                self.supplement = None;
-                self.failures = 0;
-                self.stop_pending = false;
-                if let Some(i) = self.active.take()
-                    && self.owner.private()
-                {
-                    self.groups.swap(0, i);
-                }
-                for site in self.groups.iter_mut().flatten() {
-                    site.failures = 0;
-                    site.id = None;
-                    site.retry = None;
-                    site.started = false;
-                    site.completed = false;
-                }
+                return Err(Failure::Closed);
             }
-            let event = self.event(&task).ok_or(Failure::Closed)?;
-            if task.written > 0 || task.verified > 0 {
-                self.magnet_hints = false;
-                self.supplement = None;
-            }
-            let due = self.due();
-            if due > Instant::now() && (event == Event::Regular || self.failures != 0) {
-                tokio::select! {
-                    _=sleep_until(due)=>{},
-                    result=changes.changed()=>{result.map_err(|_|Failure::Closed)?;}
-                }
+            let outcome = tokio::select! {
+                Some(r)=flights.next(),if !flights.is_empty()=>r,
+                _=async{if let Some(at)=wake{sleep_until(at).await}},if wake.is_some()=>continue,
+                r=changes.changed()=>{r.map_err(|_|Failure::Closed)?;continue;}
+            };
+            if net.epoch() != self.epoch || self.grant.is_cancelled() {
+                self.reset()?;
                 continue;
             }
-            match self.round(event).await {
-                Err(Failure::Network(NetworkError::Capacity) | Failure::Busy) => {
-                    // 同一批恢复只占用空闲的发现和拨号预算，不给站点记失败。
-                    let at = net
-                        .dial_retry()
-                        .unwrap_or_else(|| Instant::now() + Duration::from_millis(200));
-                    sleep_until(at).await;
-                }
-                Err(Failure::Kernel(crate::Error::Paused) | Failure::Cancelled) => continue,
-                result => return result,
+            match self.finish(outcome) {
+                Ok(Some(report)) => return Ok(report),
+                Ok(None) => continue,
+                Err(e) => return Err(e),
             }
         }
     }
 
-    fn due(&self) -> Instant {
-        self.supplement.map_or(self.next, |at| at.min(self.next))
-    }
-
-    /// 仅向当前已启动的站点发停止事件。暂停、失效或超时均结束本地授权，不触发故障切换。
-    pub async fn stop(&mut self, deadline: Instant) -> Result<()> {
-        if self.closed {
-            return Ok(());
-        }
-        // 退出会丢弃 next 的等待。停止事件可能已送达，不能因尚未读取回复再发一轮。
-        let result = if self.active.is_some() && !self.grant.is_cancelled() && !self.stop_pending {
-            timeout_at(deadline, self.round(Event::Stopped))
-                .await
-                .unwrap_or(Err(Failure::Timeout))
-                .map(|_| ())
-        } else {
-            Ok(())
-        };
-        self.revoke();
-        self.closed = true;
-        result
-    }
-
-    async fn round(&mut self, event: Event) -> Result<Report> {
-        let discovery = self
-            .owner
-            .handle()
-            .discover(self.owner.id(), self.owner.phase())
-            .await?;
-        if self.grant.is_cancelled() || self.epoch != discovery.epoch {
-            return Err(Failure::Cancelled);
-        }
-        let mut last = Failure::Untrusted;
-        let mut order: Vec<_> = (0..self.groups.len()).collect();
-        if let Some(i) = self.active
-            && (self.owner.private() || event != Event::Regular)
-        {
-            order.remove(i);
-            order.insert(0, i);
-        } else if let Some(i) = self.active
-            && self.supplement.is_some()
-        {
-            // 空回复或候选一直无法提供内容时，从下一个提示开始。
-            order.rotate_left(i + 1);
-        }
-        for i in order {
-            for j in 0..self.groups[i].len() {
-                let current = self.active == Some(i) && j == 0;
-                if event == Event::Stopped && !current {
-                    continue;
+    /// 结算单站请求，更新统计、重询时间和候选授权。
+    /// 返回 Some 时上层可立即消费本次候选，None 表示继续等待其他请求或重试。
+    fn finish(&mut self, r: Outcome) -> Result<Option<Report>> {
+        let now = Instant::now();
+        let i = r.index;
+        let site = &mut self.sites[i];
+        site.pending = None;
+        let mut sample = site.sample.lock().unwrap();
+        let stats = &mut sample.status;
+        stats.in_flight = false;
+        self.plan.changed();
+        let mut state = Reachability::Available;
+        let mut peers = vec![];
+        let mut failure = None;
+        match r.reply {
+            Err(
+                Failure::Network(NetworkError::Capacity)
+                | Failure::Busy
+                | Failure::Cancelled
+                | Failure::Kernel(crate::Error::Paused),
+            ) => {
+                drop(sample);
+                // 本地额度不足或操作被取消，不代表远端不可用。短暂让出调度机会。
+                self.queue.insert((now + Duration::from_millis(200), i));
+                return Ok(None);
+            }
+            Err(e @ (Failure::Network(_) | Failure::Kernel(_) | Failure::Random)) => {
+                drop(sample);
+                self.rebuild();
+                return Err(e);
+            }
+            Err(e) => {
+                state = Reachability::failure(e).unwrap_or(Reachability::Unreachable);
+                stats.consecutive_failures = stats.consecutive_failures.saturating_add(1);
+                stats.failures += 1;
+                stats.timeouts += u64::from(e == Failure::Timeout);
+                // 连续失败从 15 秒起翻倍，最长等待一小时。成功回复会清零连续失败次数。
+                let delay = (15u64 << (stats.consecutive_failures - 1).min(8)).min(3600);
+                site.next = now + Duration::from_secs(delay);
+                if state == Reachability::Blocked {
+                    site.disabled = true;
                 }
-                let site = &self.groups[i][j];
-                if (!current || event == Event::Regular)
-                    && site.retry.is_some_and(|t| t > Instant::now())
-                {
-                    continue;
-                }
-                let send = if !site.started {
-                    Event::Started
-                } else if current {
-                    event
-                } else {
-                    Event::Regular
-                };
-                let message = self.message(send);
-                let index = site.index;
-                let start = Instant::now();
-                let result = tokio::select! {
-                    biased;
-                    _=discovery.cancel.cancelled()=>return Err(Failure::Cancelled),
-                    result=self.contact(&discovery,i,j,&message)=>result,
-                };
-                if discovery.cancel.is_cancelled()
-                    || discovery.epoch != self.owner.handle().network().epoch()
-                {
-                    return Err(Failure::Cancelled);
-                }
-                let elapsed = start.elapsed();
-                match result {
-                    Ok(reply) => {
-                        let empty = reply.peers.is_empty();
-                        let report = self.publish(i, j, message, reply, &discovery);
-                        if send != Event::Stopped {
-                            let state = if empty {
-                                Reachability::Empty
-                            } else if report.peers.is_empty() {
-                                Reachability::Filtered
-                            } else {
-                                Reachability::Available
-                            };
-                            self.record(index, state, report.peers.len(), elapsed);
-                        }
-                        return Ok(report);
+                failure = Some(e);
+            }
+            Ok(reply) => {
+                stats.successes += 1;
+                stats.consecutive_failures = 0;
+                stats.peers_received += reply.peers.len() as u64;
+                if r.event != Event::Stopped {
+                    site.next = now + reply.delay;
+                    site.started = true;
+                    site.completed |=
+                        r.left == 0 && matches!(r.event, Event::Started | Event::Completed);
+                    if reply.id.is_some() {
+                        site.id = reply.id;
                     }
-                    Err(
-                        e @ (Failure::Network(_)
-                        | Failure::Busy
-                        | Failure::Cancelled
-                        | Failure::Random),
-                    ) => return Err(e),
-                    Err(e) => {
-                        last = e;
-                        if let Some(state) = Reachability::failure(e)
-                            && event != Event::Stopped
-                        {
-                            self.record(index, state, 0, elapsed);
+                    let settings = &self.client.settings;
+                    let empty = reply.peers.is_empty();
+                    for (address, remote) in reply.peers {
+                        if peers.len() >= r.limit {
+                            break;
                         }
-                        let site = &mut self.groups[i][j];
-                        let delay = Duration::from_secs(15 << site.failures.min(6));
-                        site.failures = site.failures.saturating_add(1);
-                        site.retry = Some(Instant::now() + delay);
-                        if current && self.owner.private() && event != Event::Stopped {
-                            self.revoke();
-                            self.grant = self.owner.handle().network().bt_grant().1;
-                            self.active = None;
-                            let site = &mut self.groups[i][j];
-                            site.started = false;
-                            site.completed = false;
+                        if remote == Some(settings.peer_id) || !(settings.peer)(address) {
+                            continue;
                         }
+                        peers.push(Peer::new(
+                            self.owner.clone(),
+                            self.swarm,
+                            address,
+                            self.epoch,
+                            settings.peer_id,
+                            Grant {
+                                invitation: None,
+                                source: Source::Tracker(self.swarm),
+                                referral: None,
+                                remote,
+                                until: site.next,
+                                session: self.grant.clone(),
+                                allow: settings.peer.clone(),
+                            },
+                        ));
+                    }
+                    stats.peers_accepted += peers.len() as u64;
+                    if peers.is_empty() {
+                        state = if empty {
+                            Reachability::Empty
+                        } else {
+                            Reachability::Filtered
+                        };
                     }
                 }
             }
         }
-        self.supplement = None;
-        self.next = Instant::now() + Duration::from_secs(15 << self.failures.min(6));
-        self.failures = self.failures.saturating_add(1);
-        Err(last)
-    }
-
-    fn record(&self, index: usize, state: Reachability, peers: usize, elapsed: Duration) {
-        self.owner
-            .handle()
-            .bt
-            .trackers
-            .update(self.registration, index, state, peers, elapsed);
-        bt_log!(
-            "tracker.result task={} index={index} state={state:?} elapsed_ms={} peers={peers}",
-            self.owner.id().1,
-            elapsed.as_millis()
+        // 完成事件一旦结算就不再重复发送，远端失败也会走到这里。
+        if r.event == Event::Completed {
+            site.completed = true;
+        }
+        // 停止事件结算后丢弃旧身份。失败时保留退避期限，成功则允许立即重新启动。
+        if r.event == Event::Stopped {
+            site.started = false;
+            site.completed = false;
+            site.id = None;
+            // 已确认 stopped 结束本次会话。重新启用时发送新的 started。
+            if failure.is_none() {
+                site.next = now;
+            }
+        }
+        stats.requests += 1;
+        stats.next_at_ms = Some(
+            health::wall_ms()
+                .saturating_add(site.next.saturating_duration_since(now).as_millis() as u64),
         );
-    }
-
-    fn publish(
-        &mut self,
-        i: usize,
-        j: usize,
-        message: Announce,
-        reply: Reply,
-        discovery: &Discovery,
-    ) -> Report {
-        let send = message.event;
-        self.groups[i].swap(0, j);
-        let site = &mut self.groups[i][0];
-        site.failures = 0;
-        site.retry = None;
-        site.started = true;
-        site.completed |= message.left == 0 && matches!(send, Event::Started | Event::Completed);
-        if reply.id.is_some() {
-            site.id = reply.id;
+        stats.elapsed_ms = Some(r.elapsed.as_millis() as u64);
+        if r.event != Event::Stopped || failure.is_some() {
+            stats.state = state;
+            stats.peers = peers.len();
         }
-        self.active = Some(i);
-        self.next = Instant::now() + reply.delay;
-        self.failures = 0;
-        self.epoch = discovery.epoch;
-        let mut peers = Vec::new();
-        if send == Event::Stopped {
-            self.closed = true;
-            self.revoke();
-        } else {
-            let settings = &self.client.settings;
-            for (address, remote) in reply.peers {
-                if peers.len() >= discovery.limits.sources {
-                    break;
+        bt_log!(
+            "tracker.result task={} index={} state={state:?} elapsed_ms={} peers={}",
+            self.owner.id().1,
+            i + 1,
+            r.elapsed.as_millis(),
+            peers.len()
+        );
+        drop(sample);
+        if i < self.tiers.len() {
+            if failure.is_none() {
+                self.active = Some(i);
+            } else if self.active == Some(i) && r.event != Event::Stopped {
+                self.active = None;
+                if self.owner.private() {
+                    self.revoke();
+                    self.grant = self.owner.handle().network().bt_grant().1;
+                    self.sites[i].id = None;
+                    self.sites[i].started = false;
+                    self.candidates.clear();
                 }
-                if remote == Some(settings.peer_id) || !(settings.peer)(address) {
-                    continue;
-                }
-                peers.push(Peer::new(
-                    self.owner.clone(),
-                    self.swarm,
-                    address,
-                    self.epoch,
-                    settings.peer_id,
-                    Grant {
-                        source: Source::Tracker(self.swarm),
-                        referral: None,
-                        remote,
-                        until: self.next,
-                        session: self.grant.clone(),
-                        allow: settings.peer.clone(),
-                    },
-                ));
             }
         }
-        self.supplement = None;
-        if !self.closed && self.magnet_hints {
-            // 下一站补源不缩短本站重询间隔，也不改变现有候选的授权期限。
-            self.groups[i][0].retry = Some(self.next);
-            let now = Instant::now();
-            let earliest = if peers.is_empty() {
-                now
-            } else {
-                now + NO_PROGRESS
-            };
-            self.supplement = self
-                .groups
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| *index != i)
-                .map(|(_, tier)| tier[0].retry.unwrap_or(now).max(earliest))
-                .min();
+        if self.tiers.is_empty()
+            && !self.mode.silent
+            && (!self.mode.complete || self.sites[i].completed)
+        {
+            if !self.sites[i].disabled {
+                self.queue.insert((self.sites[i].next, i));
+            }
+        } else {
+            self.rebuild();
+        }
+        let more = !self.flights.get_mut().unwrap().is_empty()
+            || self.queue.first().is_some_and(|(at, _)| *at <= now);
+        if let Some(e) = failure {
+            if more || self.mode.silent {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+        if r.event != Event::Stopped {
+            // 独立保留尚未到期的其他站点候选。合并上限只取全局来源预算。
             let mut seen: HashSet<_> = peers.iter().map(Peer::address).collect();
             let mut combined = peers.clone();
             combined.extend(
                 self.candidates
                     .drain(..)
                     .filter(|p| p.current() && seen.insert(p.address()))
-                    .take(discovery.limits.sources.saturating_sub(peers.len())),
+                    .take(r.limit.saturating_sub(peers.len())),
             );
             self.candidates = combined;
+        }
+        if self.mode.finished && self.queue.is_empty() && self.flights.get_mut().unwrap().is_empty()
+        {
+            self.closed = true;
+            self.revoke();
+        }
+        let next = if self.closed {
+            None
+        } else if more {
+            Some(now)
         } else {
-            self.candidates.clone_from(&peers);
-        }
-        bt_log!(
-            "tracker.accepted task={} tier={} peers={} next_ms={}",
-            self.owner.id().1,
-            i + 1,
-            peers.len(),
-            self.due()
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-        );
-        Report {
-            event: send,
+            Some(
+                self.queue
+                    .first()
+                    .map(|k| k.0)
+                    .unwrap_or(self.sites[i].next),
+            )
+        };
+        Ok(Some(Report {
+            event: r.event,
             peers,
-            next: (!self.closed).then_some(self.due()),
-        }
+            next,
+        }))
     }
 
-    async fn contact(
-        &mut self,
-        lease: &Discovery,
-        i: usize,
-        j: usize,
-        message: &Announce,
-    ) -> Result<Reply> {
-        let site = &self.groups[i][j];
-        let url = &site.url;
-        let policy = &self.client.settings.tracker;
-        if !policy(url, None) {
-            return Err(Failure::Untrusted);
+    /// 在同一个截止时间内尽力通知已启动的站点。超时后释放本地资源，不保证远端收到。
+    pub async fn stop(&mut self, deadline: Instant) -> Result<()> {
+        if self.closed {
+            return Ok(());
         }
-        // 拨号窗口已满时，不要在本地等待期间反复查询 DNS 或把排队记成网络请求。
-        let network = self.owner.handle().network();
-        if network.usage().dialing >= lease.limits.dialing || network.dial_retry().is_some() {
-            return Err(Failure::Network(NetworkError::Capacity));
-        }
-        let host = match url.host().ok_or(Failure::Untrusted)? {
-            Host::Domain(s) => s.to_owned(),
-            Host::Ipv4(a) => a.to_string(),
-            Host::Ipv6(a) => a.to_string(),
+        self.cancel_pending();
+        self.mode = Mode {
+            silent: true,
+            finished: true,
+            complete: false,
         };
-        let port = url.port_or_known_default().ok_or(Failure::Untrusted)?;
-        let budget = self.owner.handle().bandwidth();
-        let timeout = lease.limits.attempt_timeout;
-        let addresses = tokio::time::timeout(timeout, lookup_host((host.as_str(), port)))
-            .await
-            .map_err(|_| Failure::Timeout)??;
-        let mut error = Failure::Untrusted;
-        for addr in addresses.take(lease.limits.routes) {
-            if !policy(url, Some(addr)) {
-                continue;
-            }
-            lease.dial(addr)?;
-            bt_log!(
-                "tracker.request task={} index={} tier={} site={} scheme={} event={:?}",
-                self.owner.id().1,
-                site.index,
-                i + 1,
-                j + 1,
-                url.scheme(),
-                message.event
-            );
-            // 地址和拨号额度均已批准。若调用方在收发期间撤销等待，保留标记供 stop 判断。
-            self.stop_pending = message.event == Event::Stopped;
-            let exchange = async {
-                if url.scheme() == "udp" {
-                    return udp::send(url, addr, message, &budget, &lease.cancel).await;
+        self.rebuild();
+        let result = timeout_at(deadline, async {
+            while !self.grant.is_cancelled() {
+                let wake = self.start_due().await?;
+                if self.flights.get_mut().unwrap().is_empty() {
+                    if let Some(at) = wake {
+                        sleep_until(at).await;
+                        continue;
+                    }
+                    break;
                 }
-                let target = message.http(url, site.id.as_deref());
-                let response = http::control_get(
-                    &target,
-                    addr,
-                    &self.client.tls,
-                    budget.clone(),
-                    timeout,
-                    wire::MAX_BODY,
-                )
-                .await
-                .map_err(|e| match e {
-                    http::HttpError::Io(io::ErrorKind::WouldBlock) => Failure::Busy,
-                    http::HttpError::Io(kind) => Failure::Io(kind),
-                    http::HttpError::Timeout => Failure::Timeout,
-                    http::HttpError::Status(_) => Failure::Rejected,
-                    _ => Failure::Malformed,
-                })?;
-                Reply::parse(&response)
-            };
-            let result = tokio::time::timeout(timeout, exchange)
-                .await
-                .unwrap_or(Err(Failure::Timeout));
-            self.stop_pending = false;
-            match result {
-                Err(e @ (Failure::Io(_) | Failure::Timeout)) => error = e,
-                result => return result,
+                let r = self.flights.get_mut().unwrap().next().await.unwrap();
+                self.finish(r)?;
             }
-        }
-        Err(error)
+            Ok(())
+        })
+        .await
+        .unwrap_or(Err(Failure::Timeout));
+        self.cancel_pending();
+        self.revoke();
+        self.closed = true;
+        result
     }
 }

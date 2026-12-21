@@ -120,6 +120,8 @@ pub enum Outcome {
 #[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
 pub struct TaskView {
     pub task: Snapshot,
+    /// 输出卷无法读写，启动复核未完成。修复文件访问权限后需重新打开任务库。
+    pub recovery_blocked: bool,
     pub global_paused: bool,
     pub protocol_paused: bool,
     pub priority: u8,
@@ -127,7 +129,11 @@ pub struct TaskView {
 
 impl TaskView {
     pub(crate) fn paused_or_deleting(&self) -> bool {
-        self.task.deleting || self.task.paused || self.protocol_paused || self.global_paused
+        self.task.deleting
+            || self.task.paused
+            || self.protocol_paused
+            || self.global_paused
+            || self.recovery_blocked
     }
 }
 
@@ -151,6 +157,7 @@ pub(crate) trait PublicationIndex: Send + Sync {
 }
 
 enum Message {
+    TrackerResume(TaskId, Option<Vec<u8>>, Reply<Option<Vec<u8>>>),
     ServerLease(
         std::sync::Weak<dyn PublicationIndex>,
         Reply<Result<crate::network::ServerLease, NetworkError>>,
@@ -166,7 +173,12 @@ enum Message {
     ),
     HttpOutput(TaskId, Reply<std::path::PathBuf>),
     CheckHttp(TaskId, String, Reply<()>),
-    CheckP2pSource(TaskId, TaskKey, Option<crate::storage::Layout>, Reply<()>),
+    CheckP2pSource(
+        TaskId,
+        TaskKey,
+        Option<crate::storage::Layout>,
+        Reply<Option<Arc<crate::storage::Managed>>>,
+    ),
     Ed2kHashes(TaskId, Option<Vec<u8>>, Reply<Option<Vec<u8>>>),
     HttpProbe(TaskId, String, Reply<Probe>),
     HttpBody(Lease, u64, Option<u64>, Reply<()>),
@@ -179,6 +191,7 @@ enum Message {
     Channel(
         Source,
         crate::Direction,
+        Option<ChannelLease>,
         Reply<Result<ChannelLease, NetworkError>>,
     ),
     Unit(Lease, Box<crate::storage::Unit>, Reply<()>),
@@ -202,12 +215,13 @@ enum Message {
 }
 
 impl EngineHandle {
+    // 在同一次控制器查询中核对来源和实例，返回该时刻的不可变布局。未绑定的磁链没有磁盘清单。
     pub(crate) async fn check_p2p_source(
         &self,
         id: TaskId,
         key: TaskKey,
         layout: Option<crate::storage::Layout>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Arc<crate::storage::Managed>>, Error> {
         self.call(|tx| Message::CheckP2pSource(id, key, layout, tx))
             .await
     }
@@ -259,6 +273,14 @@ impl EngineHandle {
     pub(crate) async fn dht_lease(&self) -> Result<crate::network::DhtLease, NetworkError> {
         self.call(Message::DhtLease).await?
     }
+    pub(crate) async fn tracker_resume(
+        &self,
+        id: TaskId,
+        data: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.call(|tx| Message::TrackerResume(id, data, tx)).await
+    }
+
     pub(crate) async fn discover(
         &self,
         task: TaskId,
@@ -293,8 +315,20 @@ impl EngineHandle {
         source: Source,
         direction: crate::Direction,
     ) -> Result<ChannelLease, NetworkError> {
-        self.call(|tx| Message::Channel(source, direction, tx))
+        self.call(|tx| Message::Channel(source, direction, None, tx))
             .await?
+    }
+
+    /// 只向已验证的下载连接附加反向上传，不把过期的拨号授权用于新地址。
+    pub(crate) async fn reverse_upload(
+        &self,
+        source: Source,
+        download: &ChannelLease,
+    ) -> Result<ChannelLease, NetworkError> {
+        self.call(|tx| {
+            Message::Channel(source, crate::Direction::Upload, Some(download.clone()), tx)
+        })
+        .await?
     }
 
     /// 由网络管理器报告当前可服务状态。离线立即撤销上传并冻结分享计时，不改手动分享意图。
@@ -422,7 +456,7 @@ impl EngineHandle {
             if guard.is_cancelled() {
                 return Err(Error::Stale);
             }
-            let result = block.sync(&database);
+            let result = crate::storage::with_task(guard.run.task_id(), || block.sync(&database));
             drop(guard);
             result
         })

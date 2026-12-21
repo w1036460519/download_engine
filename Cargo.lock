@@ -259,6 +259,7 @@ dependencies = [
  "aws-lc-rs",
  "bytes",
  "crypto-bigint",
+ "download-windows-sparse",
  "futures-util",
  "getrandom 0.4.4",
  "h2",
@@ -308,6 +309,13 @@ dependencies = [
  "httparse",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "download-windows-sparse"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

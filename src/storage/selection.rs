@@ -1,4 +1,4 @@
-//! BT 改选。旧布局一直有效到新整片、输出和归属一起提交。只在文件集合改变时搬迁槽位。
+//! BT 改选。旧布局一直有效到新整片、输出和归属一起提交。增加跨文件片时复用现有记录，删除跨文件片时才压缩。
 use super::{
     Database, Entry, Layout, Managed, Manifest, RecoveredTask, TaskState,
     database::{decode, encode},
@@ -8,11 +8,7 @@ use super::{
 };
 use crate::{Error, Protocol, controller::OperationId};
 use rusqlite::{OptionalExtension, params};
-use std::{
-    io::{self, Read},
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
 impl Database {
     pub fn reselect(
@@ -37,9 +33,12 @@ impl Database {
             self.choose_files(&mut plan, outputs, &mut created)?;
             let before = Parts::new(&old);
             let after = Parts::new(&plan);
-            let repack = before.ids != after.ids;
+            let repack = before
+                .ids
+                .iter()
+                .any(|id| after.ids.binary_search(id).is_err());
             let mut retired = Vec::new();
-            if repack {
+            if repack || plan.cross_file.is_none() {
                 retired.extend(plan.cross_file.take());
                 if !after.ids.is_empty() {
                     let f = plan.create_parts(id, |p| self.free_path(p))?;
@@ -47,6 +46,7 @@ impl Database {
                     plan.cross_file = Some(f);
                 }
             }
+            plan.indexed_parts = plan.cross_file.is_some();
             plan.validate(Protocol::Bt)?;
             self.conn.execute(
                 "INSERT INTO staged_layouts(operation,manifest) VALUES(?1,?2)",
@@ -62,28 +62,13 @@ impl Database {
                 keep
             });
             if repack && let Some(dest) = &plan.cross_file {
-                for unit in &units {
-                    let r = &unit.range;
-                    let Some(to) = after.offset(r)? else { continue };
-                    let from = before.offset(r)?.ok_or(Error::InvalidStore)?;
-                    let source = old.cross_file.as_ref().ok_or(Error::InvalidStore)?;
-                    let mut reader = source.open_at(from, false)?.take(r.end - r.start);
-                    let mut writer = dest.open_at(to, true)?;
-                    if io::copy(&mut reader, &mut writer).map_err(|_| Error::Storage)?
-                        != r.end - r.start
-                    {
-                        return Err(Error::FileChanged);
-                    }
-                }
-                dest.open_at(0, true)?
-                    .sync_all()
-                    .map_err(|_| Error::Storage)?;
+                previous.compact_parts(dest, &units)?;
             }
             let disk = Managed::new(plan.clone(), &state.key)?;
             let mut done = 0;
             let mut ranges = Vec::with_capacity(units.len());
             for unit in &units {
-                if after.offset(&unit.range)?.is_some() {
+                if after.record(&unit.range)?.is_some() {
                     disk.verify(Protocol::Bt, unit, true)?;
                 } else {
                     disk.inherit_unchanged(previous, unit)?;
@@ -132,6 +117,7 @@ impl Database {
                 state,
                 ranges,
                 managed: Some(Arc::new(disk)),
+                recovery_blocked: false,
             })
         })();
         if result.is_err() {

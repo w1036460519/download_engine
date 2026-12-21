@@ -426,9 +426,11 @@ pub(crate) async fn control_get(
     bandwidth: Bandwidth,
     idle: Duration,
     limit: usize,
+    meter: &crate::bandwidth::Meter,
 ) -> Result<Vec<u8>> {
     let socket = tokio::net::TcpStream::connect(address).await?;
     let socket = crate::bandwidth::Counted::new(socket, &bandwidth.sockets.tracker_http);
+    let socket = crate::bandwidth::Counted::new(socket, meter);
     let stream: Box<dyn Socket> = match url.scheme() {
         "https" => {
             use tokio_rustls::rustls::pki_types::ServerName;

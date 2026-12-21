@@ -1,4 +1,5 @@
 //! 独立试用只接受应用私有目录。旧 App 的 application/db 与偏好设置都不参与查找。
+use super::StorageResult;
 use crate::Error;
 use std::{fs, io, path::PathBuf};
 
@@ -7,7 +8,7 @@ pub(crate) async fn trial_database(root: PathBuf) -> Result<PathBuf, Error> {
         return Err(Error::InvalidInput);
     }
     tokio::task::spawn_blocking(move || {
-        let root = root.canonicalize().map_err(|_| Error::Storage)?;
+        let root = root.canonicalize().storage("resolve_root", &root)?;
         let dir = root.join("kernel-trial");
         #[cfg(unix)]
         let created = {
@@ -19,10 +20,10 @@ pub(crate) async fn trial_database(root: PathBuf) -> Result<PathBuf, Error> {
         match created {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Err(Error::Storage),
+            Err(e) => return Err(e).storage("create_dir", &dir),
         }
-        let meta = fs::symlink_metadata(&dir).map_err(|_| Error::Storage)?;
-        if !meta.is_dir() || dir.canonicalize().map_err(|_| Error::Storage)? != dir {
+        let meta = fs::symlink_metadata(&dir).storage("metadata", &dir)?;
+        if !meta.is_dir() || dir.canonicalize().storage("resolve_root", &dir)? != dir {
             return Err(Error::InvalidStore);
         }
         let path = dir.join("tasks.sqlite3");
@@ -40,7 +41,7 @@ pub(crate) async fn trial_database(root: PathBuf) -> Result<PathBuf, Error> {
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(Error::Storage),
+            Err(e) => return Err(e).storage("metadata", &path),
         }
         Ok(path)
     })

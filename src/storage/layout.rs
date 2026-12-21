@@ -1,5 +1,5 @@
 //! 文件布局采用协议的逻辑偏移。进度、完成条件和倍率只使用用户选中的实际内容。
-use super::{Identity, files};
+use super::{Identity, RecoveryError, StorageResult, files, sparse};
 use crate::{Error, Protocol};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,7 +16,7 @@ pub enum Layout {
     Stream(PathBuf),
     /// 按逻辑顺序排列。仅 BT 支持多个条目、私有分片区及虚拟填充。
     Files(Vec<Entry>),
-    /// BT 协议布局。片长和原始文件顺序共同决定整片文件的槽位。
+    /// BT 协议布局。片长和原始文件顺序共同决定哪些片需要整片保存。
     Torrent {
         piece_length: u32,
         entries: Vec<Entry>,
@@ -64,6 +64,9 @@ pub(crate) struct Manifest {
     pub parts: Vec<Part>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_file: Option<OwnedFile>,
+    // 无此标记的历史清单按旧布局一次性转换，不能检查正文猜测格式。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub indexed_parts: bool,
     // 取消选择不会删除已有用户文件。再次选中同一路径必须同时核实原身份和分享授权。
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub retained: std::collections::BTreeMap<usize, (OwnedFile, bool)>,
@@ -241,6 +244,7 @@ impl Manifest {
                 parts: vec![part],
                 retained: Default::default(),
                 cross_file: None,
+                indexed_parts: false,
                 selected,
                 length,
             });
@@ -250,7 +254,7 @@ impl Manifest {
             if let Some(path) = path {
                 *path = files::canonical(path)?;
                 check_path(path)?;
-                if !paths.insert(path.clone()) || path.symlink_metadata().is_ok() {
+                if !paths.insert(path.clone()) || files::occupied(path)? {
                     return Err(Error::Conflict);
                 }
             }
@@ -279,17 +283,21 @@ impl Manifest {
             parts: created,
             retained: Default::default(),
             cross_file: None,
+            indexed_parts: false,
             selected,
             length,
         };
         if !result.cross_index().is_empty() {
             match result.create_parts(id, check_path) {
-                Ok(file) => result.cross_file = Some(file),
+                Ok(file) => {
+                    result.cross_file = Some(file);
+                    result.indexed_parts = true;
+                }
                 Err(error) => {
                     for file in result.files() {
                         let _ = file.unlink_empty();
                     }
-                    return Err(error);
+                    return Err(error.into());
                 }
             }
         }
@@ -330,7 +338,7 @@ impl OwnedFile {
     pub(super) fn numbered(
         path: PathBuf,
         check: impl Fn(&std::path::Path) -> Result<(), Error>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, RecoveryError> {
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -346,12 +354,17 @@ impl OwnedFile {
             } else {
                 path.with_file_name(format!("{stem} ({index}){suffix}"))
             };
-            match check(&candidate).and_then(|()| Self::create(candidate)) {
+            // 归属查询访问数据库，创建文件访问输出卷，二者失败时的恢复策略不同。
+            match check(&candidate) {
                 Err(Error::Conflict) => continue,
-                result => return result,
+                result => result?,
+            }
+            match Self::create(candidate) {
+                Err(Error::Conflict) => continue,
+                result => return result.map_err(RecoveryError::output),
             }
         }
-        Err(Error::Conflict)
+        Err(Error::Conflict.into())
     }
 
     pub(super) fn create(path: PathBuf) -> Result<Self, Error> {
@@ -362,29 +375,30 @@ impl OwnedFile {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(&path).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::AlreadyExists {
-                Error::Conflict
-            } else {
-                Error::Storage
-            }
-        })?;
-        let identity = Identity::of(&file.metadata().map_err(|_| Error::Storage)?)?;
+        let file = match options.open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Error::Conflict),
+            result => result.storage("create", &path)?,
+        };
+        sparse::prepare(&file, &path);
+        let identity = Identity::of(&file.metadata().storage("metadata", &path)?)?;
         if !identity.matches(&path)? {
             return Err(Error::FileChanged);
         }
-        file.sync_all().map_err(|_| Error::Storage)?;
-        files::sync_parent(&path)?;
-        Ok(Self { path, identity })
+        let owned = Self { path, identity };
+        if let Err(error) = file
+            .sync_all()
+            .storage("sync_create", &owned.path)
+            .and_then(|()| files::sync_parent(&owned.path))
+        {
+            drop(file);
+            let _ = owned.unlink_empty();
+            return Err(error);
+        }
+        Ok(owned)
     }
 
     pub fn check(&self) -> Result<bool, Error> {
-        if self.path.is_absolute()
-            && self
-                .path
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
+        if self.path.is_absolute() && !files::occupied(&self.path)? {
             return Ok(false);
         }
         if !self.path.is_absolute() || files::canonical(&self.path)? != self.path {
@@ -398,7 +412,7 @@ impl OwnedFile {
     }
 
     pub fn unlink_empty(&self) -> Result<(), Error> {
-        if self.check()? && self.path.metadata().map_err(|_| Error::Storage)?.len() == 0 {
+        if self.check()? && self.path.metadata().storage("metadata", &self.path)?.len() == 0 {
             self.unlink()?;
         }
         Ok(())
@@ -406,7 +420,7 @@ impl OwnedFile {
 
     pub fn unlink(&self) -> Result<(), Error> {
         if self.check()? {
-            fs::remove_file(&self.path).map_err(|_| Error::Storage)?;
+            fs::remove_file(&self.path).storage("remove", &self.path)?;
             files::sync_parent(&self.path)?;
         }
         Ok(())

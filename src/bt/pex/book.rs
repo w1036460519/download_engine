@@ -21,7 +21,7 @@ pub(super) struct Contact {
     pub encrypted: bool,       // 仅转发对端的偏好
 }
 impl Contact {
-    fn endpoint(&self) -> Option<SocketAddr> {
+    pub(super) fn endpoint(&self) -> Option<SocketAddr> {
         if self.incoming {
             Some(SocketAddr::new(self.remote.ip(), self.port?))
         } else {
@@ -29,9 +29,9 @@ impl Contact {
         }
     }
 }
-struct Lead {
-    reporters: HashSet<ConnectionId>, // 保留每个独立来源，一方退出不撤销其他来源
-    grant: CancellationToken,         // 最后一个引荐方离开时撤销在途拨号
+pub(super) struct Lead {
+    pub(super) reporters: HashSet<ConnectionId>, // 保留每个独立来源，一方退出不撤销其他来源
+    grant: CancellationToken,                    // 最后一个引荐方离开时撤销在途拨号
 }
 
 pub(super) struct Outbound {
@@ -43,11 +43,13 @@ pub(super) struct Outbound {
 #[derive(Default)]
 pub(super) struct Book {
     pub live: HashMap<ConnectionId, Contact>, // 完成握手且尚未退出的连接
-    leads: HashMap<(Swarm, SocketAddr), Lead>, // 已筛选且未撤回的地址
+    pub(super) punch: super::punch::State,
+    pub(super) leads: HashMap<(Swarm, SocketAddr), Lead>, // 已筛选且未撤回的地址
 }
 
 impl Book {
     pub fn withdraw(&mut self, id: ConnectionId) {
+        self.punch.withdraw(id, None);
         self.leads.retain(|_, lead| {
             lead.reporters.remove(&id);
             if lead.reporters.is_empty() {
@@ -64,6 +66,7 @@ impl Book {
         };
         let swarm = sender.swarm;
         for addr in delta.dropped {
+            self.punch.withdraw(id, Some(addr));
             let key = (swarm, addr);
             if let Some(lead) = self.leads.get_mut(&key) {
                 lead.reporters.remove(&id);
@@ -114,7 +117,12 @@ impl Book {
         let active: HashSet<_> = self
             .live
             .values()
-            .filter_map(|c| Some((c.swarm, c.endpoint()?)))
+            .flat_map(|c| {
+                [c.endpoint(), c.observed()]
+                    .into_iter()
+                    .flatten()
+                    .map(|addr| (c.swarm, addr))
+            })
             .collect();
         let mut result: Vec<_> = self
             .leads
@@ -130,11 +138,18 @@ impl Book {
         let to = self.live.get(&id)?;
         let extension = to.extension?;
         let mut list = Vec::new();
-        for peer in self.live.values() {
+        for (peer_id, peer) in &self.live {
             if peer.swarm != to.swarm || peer.identity == to.identity {
                 continue;
             }
-            let Some(addr) = peer.endpoint() else {
+            // 协调时 B 必须能按同一 UDP 映射反查 C，不能改用握手里不同的 TCP 端口。
+            let punch = self.punch.supports(peer_id);
+            let endpoint = if punch {
+                peer.observed()
+            } else {
+                peer.endpoint()
+            };
+            let Some(addr) = endpoint else {
                 continue;
             };
             if Some(addr) == to.endpoint()
@@ -147,6 +162,7 @@ impl Book {
             }
             let flags = u8::from(peer.encrypted)
                 | (u8::from(peer.utp) << 2)
+                | (u8::from(punch) << 3)
                 | if peer.incoming { 0 } else { 0x10 };
             list.push((addr, flags));
         }

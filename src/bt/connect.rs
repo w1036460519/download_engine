@@ -19,6 +19,7 @@ const UPGRADE: u8 = 0x10;
 
 #[derive(Clone)]
 pub(super) struct Connector {
+    punch: bool,              // 只有收到有效 Connect 的本次拨号允许匹配交叉 SYN
     utp: Option<UtpEndpoint>, // 重拨继续使用已授权的传输端口
     counters: mse::Counters,  // 已完成及中断的握手按连接分类
     workers: mse::Workers,    // 重拨共用引擎计算上限
@@ -56,6 +57,7 @@ impl Connector {
             return Err(BtError::Unsupported);
         }
         Ok(Self {
+            punch: false,
             utp: None,
             counters: h.bt.handshakes.clone(),
             workers: mse::Workers(h.crypto.clone()),
@@ -99,6 +101,9 @@ impl Connector {
 impl Protocol for Connector {
     type Data = mse::Negotiated;
     type Socket = Stream;
+    fn coordinated(&self) -> bool {
+        self.punch
+    }
     fn path(&self) -> Path {
         if self.utp.is_some() {
             Path::Utp
@@ -108,6 +113,7 @@ impl Protocol for Connector {
     }
     async fn dial(&self, address: SocketAddr) -> std::result::Result<Stream, Failure> {
         match &self.utp {
+            Some(ep) if self.punch => ep.punch(address).map(Stream::Utp),
             Some(ep) => ep.outgoing(address).map(Stream::Utp),
             None => TcpStream::connect(address)
                 .await
@@ -143,6 +149,8 @@ impl Protocol for Connector {
         until: Instant,
     ) -> Result<Self::Data> {
         stream.start().await?;
+        // 交叉 SYN 可能让本端变成应答方，只改变握手方向，不扩大原候选授权。
+        let incoming = incoming || self.punch && stream.utp().is_some_and(|s| s.accepted_syn());
         let mut attempt = mse::Attempt {
             counters: &self.counters,
             incoming,
@@ -178,6 +186,9 @@ impl Protocol for Connector {
             return Err(BtError::HandshakeInterrupted);
         }
         let (swarm, extended, peer_id) = result?;
+        if self.punch && self.initial == Swarm::V2 && swarm != Swarm::V2 {
+            return Err(BtError::Handshake);
+        }
         let mut data = channel.finish(swarm);
         data.peer_id = peer_id;
         data.incoming = incoming;
@@ -244,6 +255,7 @@ impl Connector {
 
 pub(super) enum Route<'a> {
     Dial(SocketAddr, Option<&'a UtpEndpoint>),
+    Punch(SocketAddr, &'a UtpEndpoint, &'a super::pex::Invitation),
     Incoming(Stream, Option<&'a UtpEndpoint>),
 }
 impl Task {
@@ -354,8 +366,7 @@ impl Task {
         loop {
             changes.borrow_and_update();
             let view = self.h.snapshot(self.id).await?;
-            if view.task.deleting || view.task.paused || view.global_paused || view.protocol_paused
-            {
+            if view.paused_or_deleting() {
                 return Err(BtError::Cancelled);
             }
             changes.changed().await.map_err(|_| BtError::Cancelled)?;
@@ -373,7 +384,13 @@ impl Task {
         if deadline <= Instant::now() {
             return Err(BtError::Timeout);
         }
+        let punch = if let Route::Punch(_, _, ticket) = &route {
+            Some(*ticket)
+        } else {
+            None
+        };
         let (address, stream, utp) = match route {
+            Route::Punch(address, ep, _) => (address, None, Some(ep)),
             Route::Dial(address, utp) => (address, None, utp),
             Route::Incoming(stream, utp) => (stream.peer_addr()?, Some(stream), utp),
         };
@@ -383,7 +400,7 @@ impl Task {
         let epoch = origin
             .as_ref()
             .map_or_else(|| self.h.network().epoch(), |peer| peer.epoch);
-        let protocol = Connector::new(
+        let mut protocol = Connector::new(
             &self.h,
             initial,
             self.torrent().info_hash_v1(),
@@ -392,6 +409,12 @@ impl Task {
             stream.is_some(),
         )?
         .via(utp);
+        if punch.is_some() {
+            protocol.punch = true;
+            protocol.retry = false;
+        }
+        let activity = origin.as_ref().and_then(|o| o.activity.clone());
+        let managed = activity.is_some();
         let transfer = async {
             let direction = if self.finish_if_ready().await? {
                 Upload
@@ -425,12 +448,37 @@ impl Task {
                 tokio::select! {
                     biased;
                     _=auth.withdrawn()=>return Err(BtError::Cancelled),
+                    _=async{if let Some(ticket)=punch{ ticket.valid.cancelled().await; }},if punch.is_some()=>return Err(BtError::Cancelled),
                     result=opening=>result?,
                 }
             } else {
                 opening.await?
             };
-            let running = session::run(self, config, stream, link, negotiated, deadline);
+            if let Some(ticket) = punch {
+                super::bt_log!(
+                    "punch.connected task={} round={} via={:?} conn={:?}",
+                    self.id.1,
+                    ticket.round,
+                    ticket.via,
+                    link.main.connection()
+                );
+            } else if let Some(auth) = origin.as_ref() {
+                super::bt_log!(
+                    "peer.direct task={} conn={:?} sources={:?}",
+                    self.id.1,
+                    link.main.connection(),
+                    auth.sources()
+                );
+            }
+            let clock = if let Some(activity) = activity {
+                activity
+                    .connected
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                session::Clock::Managed(Some(activity))
+            } else {
+                session::Clock::Fixed(deadline)
+            };
+            let running = session::run(self, config, stream, link, negotiated, clock);
             if let Some(auth) = origin.as_mut() {
                 auth.established();
                 tokio::select! {
@@ -442,7 +490,14 @@ impl Task {
                 running.await
             }
         };
-        super::utp::run_until(utp, deadline, transfer).await
+        if !managed {
+            return super::utp::run_until(utp, deadline, transfer).await;
+        }
+        if let Some(ep) = utp {
+            tokio::select! {biased; _=ep.cancelled()=>Err(BtError::Cancelled), result=transfer=>result}
+        } else {
+            transfer.await
+        }
     }
 }
 
@@ -484,7 +539,7 @@ pub(crate) async fn accept_shared(
         .deadline()
         .min(Instant::now() + config.idle_timeout);
     let cancel = admission.permit.cancellation();
-    let deadline = admission.deadline;
+
     let opening = async {
         stream.start().await?;
         let mut attempt = mse::Attempt {
@@ -552,5 +607,13 @@ pub(crate) async fn accept_shared(
         _=cancel.cancelled()=>return Err(BtError::Cancelled),
         result=timeout_at(until,opening)=>result.map_err(|_|BtError::Timeout)??,
     };
-    session::run(&task, config, stream, link, data, deadline).await
+    session::run(
+        &task,
+        config,
+        stream,
+        link,
+        data,
+        session::Clock::Managed(None),
+    )
+    .await
 }

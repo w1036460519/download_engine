@@ -108,6 +108,8 @@ impl Generation {
 
 struct Task {
     managed: Option<Arc<crate::storage::Managed>>,
+    /// 启动复核因 I/O 中断时保留原完成标记。管理命令仍可保存，传输须等下次复核。
+    deferred_completion: Option<bool>,
     stream_end: Option<crate::storage::StreamEnd>,
     http_length: Option<u64>,
     purging: bool,
@@ -128,6 +130,13 @@ struct Task {
 }
 
 impl Task {
+    fn require_recovery(&self) -> Result<(), Error> {
+        if self.deferred_completion.is_some() {
+            return Err(Error::Storage);
+        }
+        Ok(())
+    }
+
     fn stop(&self) {
         self.down.stop();
         self.up.stop();
@@ -135,11 +144,12 @@ impl Task {
 
     fn snapshot(&self) -> Snapshot {
         let p = self.progress.lock().unwrap();
+        let suspended = self.paused || self.deferred_completion.is_some();
         let download = if p.completed_size.is_some() {
             Download::Completed
         } else if self.down.draining() {
             Download::Stopping
-        } else if self.paused || self.deleting {
+        } else if suspended || self.deleting {
             Download::Paused
         } else if self.down.busy() {
             Download::Active
@@ -154,7 +164,7 @@ impl Task {
             Share::Stopped
         } else if p.reached() {
             Share::TargetReached
-        } else if self.paused {
+        } else if suspended {
             Share::Paused
         } else if self.authorized.bytes == 0 || self.offline {
             Share::Waiting
@@ -260,6 +270,7 @@ impl Engine {
             id,
             Task {
                 managed: None,
+                deferred_completion: None,
                 stream_end: None,
                 http_length: None,
                 purging: false,
@@ -294,6 +305,11 @@ impl Engine {
         Ok(self.tasks.get(&id).ok_or(Error::Missing)?.snapshot())
     }
 
+    pub(crate) fn recovery_blocked(&self, id: TaskId) -> Result<bool, Error> {
+        let task = self.tasks.get(&id).ok_or(Error::Missing)?;
+        Ok(task.deferred_completion.is_some())
+    }
+
     /// 策略暂停只取消现有工作，保留用户对单个任务的意图。
     pub(crate) fn interrupt(&self, protocol: Option<Protocol>) {
         for task in self.tasks.values() {
@@ -312,6 +328,7 @@ impl Engine {
         if task.finalizing {
             return Err(Error::Draining);
         }
+        task.require_recovery()?;
         if task.managed.as_ref().is_some_and(|disk| disk.revoked()) {
             return Err(Error::FileChanged);
         }
@@ -347,6 +364,7 @@ impl Engine {
 
     pub fn resume(&mut self, id: TaskId) -> Result<(), Error> {
         let task = self.task_mut(id)?;
+        task.require_recovery()?;
         if task.paused && (task.up.draining() || task.down.draining()) {
             return Err(Error::Draining);
         }

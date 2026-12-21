@@ -139,9 +139,14 @@ impl Worker {
     fn reconcile_network(&self) {
         self.reconcile_ed2k(None);
         self.network.reconcile(|id, direction| {
-            self.engine
-                .check_channel(id, direction)
-                .is_ok_and(|p| self.online && !self.scheduler.gates.blocked(p))
+            if !self.online {
+                return Err(Error::Closed);
+            }
+            let protocol = self.engine.check_channel(id, direction)?;
+            if self.scheduler.gates.blocked(protocol) {
+                return Err(Error::Paused);
+            }
+            Ok(())
         });
     }
 
@@ -265,7 +270,10 @@ impl Worker {
                     if existing != Some(id) {
                         return Err(Error::Conflict);
                     }
-                    Ok(())
+                    if self.engine.recovery_blocked(id)? {
+                        return Err(Error::Storage);
+                    }
+                    Ok(self.engine.current_disk(id).cloned())
                 });
                 let _ = reply.send(result);
             }
@@ -324,6 +332,18 @@ impl Worker {
             Message::DhtLease(reply) => {
                 let _ = reply.send(Ok(self.network.dht_lease()));
             }
+            Message::TrackerResume(id, data, reply) => {
+                let result = async {
+                    let task = self.engine.snapshot(id)?;
+                    if task.protocol != crate::Protocol::Bt || task.deleting {
+                        return Err(Error::Conflict);
+                    }
+                    self.database(Change::Stable, move |db| db.tracker_resume(id, data))
+                        .await
+                }
+                .await;
+                let _ = reply.send(result);
+            }
             Message::Discover(id, kind, phase, reply) => {
                 let result = self.engine.snapshot(id).and_then(|t| {
                     if t.protocol != kind.protocol()
@@ -372,7 +392,7 @@ impl Worker {
                 });
                 let _ = reply.send(result);
             }
-            Message::Channel(source, direction, reply) => {
+            Message::Channel(source, direction, download, reply) => {
                 let result = self
                     .engine
                     .check_channel(source.task(), direction)
@@ -383,7 +403,7 @@ impl Worker {
                         if self.scheduler.gates.blocked(protocol) {
                             return Err(Error::Paused);
                         }
-                        Ok(self.network.claim(source, direction))
+                        Ok(self.network.claim(source, direction, download.as_ref()))
                     });
                 let _ = reply.send(result);
             }
@@ -392,8 +412,10 @@ impl Worker {
                     let id = lease.run.task_id();
                     let range = unit.range.clone();
                     let protocol = self.engine.check_checkpoint(&lease.run, &range)?;
-                    self.database(Change::Stable, move |db| db.store_unit(id, *unit))
-                        .await?;
+                    self.database(Change::Stable, move |db| {
+                        crate::storage::with_task(id, || db.store_unit(id, *unit))
+                    })
+                    .await?;
                     let first = self.engine.synced(&lease.run, range)?;
                     if protocol == crate::Protocol::Ed2k {
                         self.reconcile_ed2k(Some(id));
@@ -407,7 +429,10 @@ impl Worker {
             }
             Message::Units(id, reply) => {
                 let result = async {
-                    self.engine.snapshot(id)?;
+                    // 数据库中保留的待复核证据不能作为协议位图提供给其他节点。
+                    if self.engine.recovery_blocked(id)? {
+                        return Ok(Vec::new());
+                    }
                     self.database(Change::Stable, move |db| db.units(id)).await
                 }
                 .await;
@@ -434,7 +459,7 @@ impl Worker {
                     self.network.stop(Target::Task(id), false);
                     let recovered = self
                         .database(Change::State(Target::Task(id)), move |db| {
-                            db.restore_layout(saved, false)
+                            db.repair_layout(saved)
                         })
                         .await?;
                     self.engine.end_selection(id, Some(recovered))
@@ -541,7 +566,9 @@ impl Worker {
             }
             Message::Checkpoints(id, reply) => {
                 let result = async {
-                    self.engine.snapshot(id)?;
+                    if self.engine.recovery_blocked(id)? {
+                        return Ok(Vec::new());
+                    }
                     self.database(Change::Stable, move |db| db.checkpoints(id))
                         .await
                 }

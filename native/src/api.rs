@@ -5,6 +5,7 @@ use download_kernel::{
     Direction, Error, Scope, TaskId,
     controller::{Command, OperationId, Receipt},
     runtime::{BtTask, Runtime},
+    storage::StorageLog,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,8 +16,17 @@ pub struct Service {
     pub settings: Settings,
     pub kernel: Runtime,
     sources: Sources,
+    storage_log: StorageLog,
     inbound: Value,
+    /// 系统网络事件可变化，只有显式设置才能解除用户禁网。
+    network_policy: Mutex<NetworkPolicy>,
     magnets: Mutex<HashMap<TaskId, BtTask>>,
+}
+
+#[derive(Default)]
+struct NetworkPolicy {
+    disabled: bool,
+    mobile_restricted: bool,
 }
 
 fn decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
@@ -45,14 +55,19 @@ fn receipt(r: Receipt) -> Result<Value, Error> {
 }
 
 impl Service {
-    pub async fn open(settings: Settings) -> Result<Self, i32> {
+    pub async fn open(settings: Settings, storage_log: StorageLog) -> Result<Self, i32> {
         let sources = Sources::new(&settings)?;
         let mut kernel = Runtime::open_trial(settings.runtime()?, &settings.document_path)
             .await
             .map_err(|_| -5)?;
+        if settings.start_offline {
+            kernel.set_online(false).await.map_err(|_| -5)?;
+        }
         let inbound = sources.listen(&settings, &mut kernel).await;
         Ok(Self {
             inbound,
+            network_policy: Mutex::default(),
+            storage_log,
             settings,
             kernel,
             sources,
@@ -61,11 +76,16 @@ impl Service {
     }
 
     pub async fn handle(&self, method: &str, path: &str, body: &[u8]) -> Vec<u8> {
-        let response = match self.route(method, path, body).await {
+        let mut response = match self.route(method, path, body).await {
             Ok(data) => json!({"code":0,"msg":"","data":data}),
             Err(error) => json!({"code":match error{Error::InvalidInput=>3,Error::Closed=>1,_=>5},
                 "msg":error.to_string(),"error":error,"data":null}),
         };
+        // 异步写盘故障也随下一次已鉴权的轮询送到宿主。诊断不影响业务结果。
+        let events = self.storage_log.drain();
+        if !events.is_empty() {
+            response["storage_events"] = json!(events);
+        }
         response.to_string().into_bytes()
     }
 
@@ -73,6 +93,7 @@ impl Service {
         let m = self.kernel.management();
         match (method, path) {
             ("GET", "/v1/session") => {
+                let policy = self.network_policy.lock().await;
                 let view = m.session().await?;
                 let utp = if !self.settings.bt_inbound {
                     "disabled"
@@ -88,16 +109,46 @@ impl Service {
                 } else {
                     "unavailable"
                 };
+                let online = view.online;
                 let mut session = value(view)?;
+                session["network_disabled"] = json!(policy.disabled);
+                session["offline_reason"] = json!(if online {
+                    None
+                } else if policy.disabled {
+                    Some("user_disabled")
+                } else if policy.mobile_restricted {
+                    Some("mobile_data_restricted")
+                } else {
+                    Some("no_network")
+                });
                 session["inbound"] = self.inbound.clone();
+                for (key, protocol) in [
+                    ("bt", download_kernel::Protocol::Bt),
+                    ("ed2k", download_kernel::Protocol::Ed2k),
+                ] {
+                    if let Some(bound) = self.kernel.tcp_listening(protocol) {
+                        session["inbound"][key] = json!(if !online {
+                            "waiting"
+                        } else if bound {
+                            "listening"
+                        } else {
+                            "unavailable"
+                        });
+                    }
+                }
                 session["inbound"]["bt_utp"] = json!(utp);
                 Ok(session)
             }
             ("GET", "/v1/tasks") => {
                 let list = m.list().await?;
+                let failed = self.kernel.failed_p2p_tasks().await?;
                 let mut items = Vec::with_capacity(list.len());
                 for (id, view) in list {
-                    items.push(json!({"task_id":id,"view":value(view)?}));
+                    let mut item = json!({"task_id":id,"view":value(view)?});
+                    if failed.contains(&id) {
+                        item["state"] = json!("Failed");
+                    }
+                    items.push(item);
                 }
                 Ok(Value::Array(items))
             }
@@ -113,6 +164,22 @@ impl Service {
                 Ok(Value::Null)
             }
             ("POST", "/v1/bt/files") => self.files(body).await,
+            ("POST", "/v1/bt/trackers/update") => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Update {
+                    task_id: TaskId,
+                    #[serde(default)]
+                    urls: Vec<String>,
+                    announce_after_complete: Option<bool>,
+                }
+                let req: Update = decode(body)?;
+                value(
+                    self.kernel
+                        .update_bt_trackers(req.task_id, req.urls, req.announce_after_complete)
+                        .await?,
+                )
+            }
             ("POST", "/v1/bt/trackers") => value(
                 self.kernel
                     .bt_trackers(decode::<Task>(body)?.task_id)
@@ -168,9 +235,18 @@ impl Service {
                 #[derive(Deserialize)]
                 struct Request {
                     online: bool,
+                    network_disabled: Option<bool>,
+                    #[serde(default)]
+                    mobile_restricted: bool,
                 }
+                let request = decode::<Request>(body)?;
+                let mut policy = self.network_policy.lock().await;
+                if let Some(disabled) = request.network_disabled {
+                    policy.disabled = disabled;
+                }
+                policy.mobile_restricted = request.mobile_restricted;
                 self.kernel
-                    .set_online(decode::<Request>(body)?.online)
+                    .set_online(request.online && !policy.disabled && !policy.mobile_restricted)
                     .await?;
                 Ok(Value::Null)
             }

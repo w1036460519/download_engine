@@ -36,15 +36,16 @@ impl Hashes {
 
 /// 已验证的 v1、纯 v2 或混合种子。完整任务标识和握手中的 20 字节地址分开保留。
 pub struct Torrent {
+    pub(super) tiered: bool, // 仅外层 announce-list 启用 BEP 12 顺序规则
     pub(super) trackers: Vec<Vec<url::Url>>, // 外层 Tracker 分组，不作为可信授权或对外交换的内容
     pub(super) info: std::sync::Arc<[u8]>, // 完整原始字典，供 BEP 9 交换，不包含外部 Tracker 或片层
-    pub(super) hash: [u8; 20],             // 握手中的寻址字段
-    pub(super) swarm: [u8; 32],            // 原始 info 字典的完整 SHA-256
-    pub(super) files: Vec<File>,           // 用户可映射的文件列表
-    pub(super) length: u64,                // 协议地址空间长度，包含中间对齐空隙
-    pub(super) size: u32,                  // 标准片长
-    pub(super) hashes: Hashes,             // 对应版本的校验依据
-    pub(super) private: bool,              // 是否限制对端来源
+    pub(super) hash: [u8; 20], // 握手中的寻址字段
+    pub(super) swarm: [u8; 32], // 原始 info 字典的完整 SHA-256
+    pub(super) files: Vec<File>, // 用户可映射的文件列表
+    pub(super) length: u64,  // 协议地址空间长度，包含中间对齐空隙
+    pub(super) size: u32,    // 标准片长
+    pub(super) hashes: Hashes, // 对应版本的校验依据
+    pub(super) private: bool, // 是否限制对端来源
 }
 
 impl std::fmt::Debug for Torrent {
@@ -92,6 +93,7 @@ impl Torrent {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let root = bencode::decode(bytes)?;
         let mut torrent = Self::parse_info(&root)?;
+        torrent.tiered = root.get(b"announce-list").is_some();
         torrent.trackers = super::tracker::tiers(&root);
         Ok(torrent)
     }
@@ -212,6 +214,7 @@ impl Torrent {
             return Err(Metainfo);
         }
         Ok(Self {
+            tiered: false,
             trackers: Vec::new(),
             info: info.raw.into(),
             hash: Sha1::digest(info.raw).into(),

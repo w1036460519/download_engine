@@ -44,6 +44,7 @@ struct Add {
     source: Source,
     #[serde(default)]
     paused: bool,
+    announce_after_complete: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -72,13 +73,18 @@ fn bt_error(error: BtError) -> Error {
 
 impl Service {
     pub(super) async fn add(&self, body: &[u8]) -> Result<Value, Error> {
-        let Add { source, paused } = decode(body)?;
-        self.attach(source, None, paused).await
+        let Add {
+            source,
+            paused,
+            announce_after_complete,
+        } = decode(body)?;
+        self.attach(source, None, paused, announce_after_complete)
+            .await
     }
 
     pub(super) async fn restore(&self, body: &[u8]) -> Result<Value, Error> {
         let Restore { task_id, source } = decode(body)?;
-        self.attach(source, Some(task_id), false).await
+        self.attach(source, Some(task_id), false, None).await
     }
 
     async fn attach(
@@ -86,7 +92,13 @@ impl Service {
         source: Source,
         existing: Option<TaskId>,
         paused: bool,
+        announce_after_complete: Option<bool>,
     ) -> Result<Value, Error> {
+        if announce_after_complete.is_some()
+            && matches!(source, Source::Http { .. } | Source::Ed2k { .. })
+        {
+            return Err(Error::InvalidInput);
+        }
         let id = match source {
             Source::Http { url, output } => {
                 let t = match (existing, output) {
@@ -153,7 +165,16 @@ impl Service {
                 let pending = matches!(source, BtSource::PublicMagnet { .. });
                 let t = match existing {
                     Some(id) => self.kernel.restore_bt(id, source, cfg).await,
-                    None => self.kernel.add_bt(source, cfg, paused).await,
+                    None => {
+                        self.kernel
+                            .add_bt_with_announce(
+                                source,
+                                cfg,
+                                paused,
+                                announce_after_complete.unwrap_or(true),
+                            )
+                            .await
+                    }
                 }
                 .map_err(bt_error)?;
                 let id = t.id();
@@ -195,31 +216,62 @@ impl Service {
             task_id: Option<TaskId>,
             torrent_path: Option<PathBuf>,
             uri: Option<String>,
+            directory: Option<PathBuf>,
         }
         let r: Request = decode(body)?;
-        let meta = match (r.task_id, r.torrent_path) {
-            (Some(id), None) => Torrent::parse(&self.metadata(id).await?.1).map_err(bt_error)?,
-            (None, Some(path)) => sources::torrent(path).await?,
-            _ => return Err(Error::InvalidInput),
-        };
-        let selection = r
+        let magnet = r
             .uri
-            .map(|uri| Magnet::parse(&uri)?.selection(&meta))
+            .as_deref()
+            .map(Magnet::parse)
             .transpose()
             .map_err(bt_error)?;
+        let mut outputs = None;
+        let meta = match (r.task_id, r.torrent_path, r.directory) {
+            (Some(id), None, None) => {
+                Torrent::parse(&self.metadata(id).await?.1).map_err(bt_error)?
+            }
+            (None, Some(path), None) => sources::torrent(path).await?,
+            (Some(id), Some(path), Some(directory)) => {
+                let source = magnet.as_ref().ok_or(Error::InvalidInput)?;
+                let meta = sources::torrent(path).await?;
+                outputs = Some(
+                    self.kernel
+                        .bound_magnet_outputs(id, source, &directory, &meta)
+                        .await
+                        .map_err(bt_error)?,
+                );
+                meta
+            }
+            _ => return Err(Error::InvalidInput),
+        };
+        // 已绑定时以实际授权为准，原磁链的 so 仅用于首次选择。
+        let selection = if outputs.is_none() {
+            magnet
+                .map(|m| m.selection(&meta))
+                .transpose()
+                .map_err(bt_error)?
+        } else {
+            None
+        };
         let files: Vec<_> = meta
             .files()
             .iter()
             .enumerate()
             .filter(|(_, f)| !f.padding)
-            .map(|(id, f)| {
-                json!({"file_id":id,"path":f.path,"length":f.length,
-                "selected": selection.as_ref().is_none_or(|s| s[id])})
+            .enumerate()
+            .map(|(index, (id, f))| {
+                let selected = match &outputs {
+                    Some(paths) => paths[index].is_some(),
+                    None => selection.as_ref().is_none_or(|s| s[id]),
+                };
+                json!({"file_id":id,"path":f.path,"length":f.length,"selected":selected})
             })
             .collect();
-        Ok(
-            json!({"v1":meta.info_hash_v1().is_some(),"v2":meta.info_hash_v2().is_some(),"private":meta.is_private(),"files":files}),
-        )
+        let mut result = json!({"v1":meta.info_hash_v1().is_some(),"v2":meta.info_hash_v2().is_some(),"private":meta.is_private(),"files":files});
+        if let Some(paths) = outputs {
+            result["outputs"] = value(paths)?;
+        }
+        Ok(result)
     }
 
     pub(super) async fn bind(&self, body: &[u8]) -> Result<Value, Error> {
@@ -251,6 +303,9 @@ impl Service {
         let m = self.kernel.management();
         let view = m.snapshot(id).await?;
         let mut data = json!({"task_id":id,"view":value(view)?,"connections":value(m.connections(id).await?)?});
+        if view.task.protocol == Protocol::Bt {
+            data["announce_after_complete"] = value(self.kernel.bt_announce_after_complete(id))?;
+        }
         let state = match view.task.protocol {
             Protocol::Http => {
                 data["output"] = value(self.kernel.http_output(id).await?)?;
@@ -275,25 +330,36 @@ impl Service {
 }
 
 fn archive(path: PathBuf, bytes: &[u8]) -> Result<(), Error> {
+    use download_kernel::storage::StorageResult;
     use std::io::{Read, Write};
     let directory = path.parent().ok_or(Error::InvalidInput)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(directory).map_err(|_| Error::Storage)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(directory).storage("create_archive", &path)?;
     tmp.write_all(bytes)
-        .and_then(|_| tmp.as_file().sync_all())
-        .map_err(|_| Error::Storage)?;
+        .storage_at("write_archive", &path, 0, bytes.len() as u64)?;
+    tmp.as_file().sync_all().storage("sync_archive", &path)?;
     match tmp.persist_noclobber(&path) {
         Ok(_) => Ok(()),
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => {
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !path
+                .metadata()
+                .storage("archive_metadata", &path)?
+                .is_file()
+            {
+                return Err(Error::Conflict);
+            }
             let mut existing = Vec::new();
             std::fs::File::open(&path)
                 .and_then(|f| f.take(bytes.len() as u64 + 1).read_to_end(&mut existing))
-                .map_err(|_| Error::Storage)?;
+                .storage("read_archive", &path)?;
             if existing == bytes {
                 Ok(())
             } else {
                 Err(Error::Conflict)
             }
         }
-        Err(_) => Err(Error::Storage),
+        Err(e) => Err(e.error).storage("publish_archive", &path),
     }
 }
+
+#[cfg(test)]
+mod bt_download;

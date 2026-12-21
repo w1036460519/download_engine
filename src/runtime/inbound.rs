@@ -13,6 +13,24 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// 每个入站端口独立确认关闭，重新上线只尝试原地址。
+pub(super) struct TcpControl {
+    protocol: Protocol,
+    bound: Arc<std::sync::atomic::AtomicBool>,
+    changes: mpsc::Sender<(bool, oneshot::Sender<()>)>,
+}
+
+impl TcpControl {
+    pub(super) async fn set_online(&self, online: bool) -> Result<(), Error> {
+        let (tx, rx) = oneshot::channel();
+        self.changes
+            .send((online, tx))
+            .await
+            .map_err(|_| Error::Closed)?;
+        rx.await.map_err(|_| Error::Closed)
+    }
+}
+
 enum Port {
     Bt(Arc<BtConfig>, bt::PeerPolicy),
     Ed2k(Arc<Ed2kConfig>, ed2k::inbound::Inbox),
@@ -38,7 +56,20 @@ impl Runtime {
         allow: bt::PeerPolicy,
     ) -> Result<(), Error> {
         validate_timeout(config.session_timeout, config.connection.idle_timeout)?;
-        self.listen(listener, Port::Bt(config, allow));
+        let addr = listener.local_addr().map_err(|_| Error::InvalidInput)?;
+        self.listen(addr, Some(listener), Port::Bt(config, allow));
+        Ok(())
+    }
+
+    /// 注册尚未开放的端口，首次上线时才绑定。
+    pub fn defer_bt(
+        &mut self,
+        addr: SocketAddr,
+        config: Arc<BtConfig>,
+        allow: bt::PeerPolicy,
+    ) -> Result<(), Error> {
+        validate_timeout(config.session_timeout, config.connection.idle_timeout)?;
+        self.listen(addr, None, Port::Bt(config, allow));
         Ok(())
     }
 
@@ -71,14 +102,27 @@ impl Runtime {
         listener: TcpListener,
         config: Arc<Ed2kConfig>,
     ) -> Result<(), Error> {
+        let addr = listener.local_addr().map_err(|_| Error::InvalidInput)?;
+        self.register_ed2k(addr, Some(listener), config).await
+    }
+
+    /// 只登记回调路由，首次上线时才绑定 TCP。
+    pub async fn defer_ed2k(
+        &mut self,
+        addr: SocketAddr,
+        config: Arc<Ed2kConfig>,
+    ) -> Result<(), Error> {
+        self.register_ed2k(addr, None, config).await
+    }
+
+    async fn register_ed2k(
+        &mut self,
+        addr: SocketAddr,
+        listener: Option<TcpListener>,
+        config: Arc<Ed2kConfig>,
+    ) -> Result<(), Error> {
         validate_timeout(config.session_timeout, config.connection.idle_timeout)?;
-        if config.incoming.is_some()
-            || listener
-                .local_addr()
-                .map_err(|_| Error::InvalidInput)?
-                .port()
-                != config.connection.port.get()
-        {
+        if config.incoming.is_some() || addr.port() != config.connection.port.get() {
             return Err(Error::InvalidInput);
         }
         let inbox = ed2k::inbound::Inbox::default();
@@ -92,99 +136,119 @@ impl Runtime {
             .await
             .map_err(|_| Error::Closed)?;
         rx.await.map_err(|_| Error::Closed)??;
-        self.listen(listener, Port::Ed2k(config, inbox));
+        self.listen(addr, listener, Port::Ed2k(config, inbox));
         Ok(())
     }
 
-    fn listen(&mut self, listener: TcpListener, port: Port) {
-        self.listeners.spawn(serve(
-            self.handle.clone(),
-            self.requests.downgrade(),
-            self.stop_listeners.clone(),
-            listener,
-            port,
-        ));
+    /// 未注册返回 None，已注册但离线或绑定失败返回 Some(false)。
+    pub fn tcp_listening(&self, protocol: Protocol) -> Option<bool> {
+        self.tcp
+            .iter()
+            .find(|c| c.protocol == protocol)
+            .map(|c| c.bound.load(std::sync::atomic::Ordering::Acquire))
     }
-}
 
-async fn serve(
-    h: EngineHandle,
-    requests: mpsc::WeakSender<Request>,
-    stop: CancellationToken,
-    listener: TcpListener,
-    port: Port,
-) {
-    let mut peers = JoinSet::new();
-    loop {
-        let accepted = tokio::select! {
-            biased;
-            _=stop.cancelled()=>break,
-            Some(_)=peers.join_next()=>continue,
-            stream=listener.accept()=>stream,
+    fn listen(&mut self, addr: SocketAddr, mut listener: Option<TcpListener>, port: Port) {
+        let protocol = match &port {
+            Port::Bt(..) => Protocol::Bt,
+            Port::Ed2k(..) => Protocol::Ed2k,
         };
-        let Ok((stream, addr)) = accepted else {
-            // 临时文件描述符不足时避免空转。
-            sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        let Some(requests) = requests.upgrade() else {
-            break;
-        };
-        match &port {
-            Port::Bt(config, allow) if allow(addr) => {
-                dispatch_bt(
-                    &h,
-                    &requests,
-                    &mut peers,
-                    config,
-                    Stream::bt_tcp(stream, &h.bandwidth()),
-                    None,
-                );
-            }
-            Port::Ed2k(config, inbox) => {
-                let SocketAddr::V4(remote) = addr else {
+        let (changes, mut rx) = mpsc::channel(1);
+        let bound = Arc::new(std::sync::atomic::AtomicBool::new(listener.is_some()));
+        self.tcp.push(TcpControl {
+            protocol,
+            bound: bound.clone(),
+            changes,
+        });
+        let h = self.handle.clone();
+        let requests = self.requests.downgrade();
+        let stop = self.stop_listeners.clone();
+        self.listeners.spawn(async move {
+            let mut peers = JoinSet::new();
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _=stop.cancelled()=>break,
+                    change=rx.recv()=>{
+                        let Some((online,ack))=change else {break};
+                        if !online {
+                            listener=None;
+                            peers.shutdown().await;
+                        } else if listener.is_none() {
+                            listener=TcpListener::bind(addr).await.ok();
+                        }
+                        bound.store(listener.is_some(),std::sync::atomic::Ordering::Release);
+                        let _=ack.send(());
+                        continue;
+                    },
+                    Some(_)=peers.join_next()=>continue,
+                    stream=async { listener.as_ref().unwrap().accept().await },if listener.is_some()=>stream,
+                };
+                let Ok((stream, addr)) = accepted else {
+                    // 临时文件描述符不足时避免空转。
+                    sleep(Duration::from_millis(100)).await;
                     continue;
                 };
-                if !(config.allow)(remote) {
-                    continue;
-                }
-                let net = h.network();
-                let Ok((epoch, _)) = net.peer_candidates(Protocol::Ed2k) else {
-                    continue;
+                let Some(requests) = requests.upgrade() else {
+                    break;
                 };
-                let Some((permit, invites)) = inbox.admit(&net, remote) else {
-                    continue;
-                };
-                let until = permit.deadline();
-                let admission = Admission {
-                    permit,
-                    epoch,
-                    address: addr,
-                    deadline: Instant::now() + config.session_timeout,
-                };
-                let (tx, rx) = oneshot::channel();
-                if requests
-                    .try_send(Request::EdInbound(config.clone(), tx))
-                    .is_err()
-                {
-                    continue;
-                }
-                let handle = h.clone();
-                let connection = config.connection;
-                peers.spawn(async move {
-                    if let Ok(Ok(tasks)) = timeout_at(until, rx).await {
-                        let _ = ed2k::inbound::accept_shared(
-                            &handle, tasks, connection, stream, admission, invites,
-                        )
-                        .await;
+                match &port {
+                    Port::Bt(config, allow) if allow(addr) => {
+                        dispatch_bt(
+                            &h,
+                            &requests,
+                            &mut peers,
+                            config,
+                            Stream::bt_tcp(stream, &h.bandwidth()),
+                            None,
+                        );
                     }
-                });
+                    Port::Ed2k(config, inbox) => {
+                        let SocketAddr::V4(remote) = addr else {
+                            continue;
+                        };
+                        if !(config.allow)(remote) {
+                            continue;
+                        }
+                        let net = h.network();
+                        let Ok((epoch, _)) = net.peer_candidates(Protocol::Ed2k) else {
+                            continue;
+                        };
+                        let Some((permit, invites)) = inbox.admit(&net, remote) else {
+                            continue;
+                        };
+                        let until = permit.deadline();
+                        let admission = Admission {
+                            permit,
+                            epoch,
+                            address: addr,
+                            deadline: Instant::now() + config.session_timeout,
+                        };
+                        let (tx, rx) = oneshot::channel();
+                        if requests
+                            .try_send(Request::EdInbound(config.clone(), tx))
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let handle = h.clone();
+                        let connection = config.connection;
+                        peers.spawn(async move {
+                            if let Ok(Ok(tasks)) = timeout_at(until, rx).await {
+                                let _ = ed2k::inbound::accept_shared(
+                                    &handle, tasks, connection, stream, admission, invites,
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                    _ => continue,
+                }
             }
-            _ => continue,
-        }
+
+            peers.shutdown().await;
+        });
     }
-    drop(listener);
-    peers.shutdown().await;
 }
 
 // 只有获取了同一引擎的入站名额，才可以应答 µTP SYN 或读取 BT 握手。
@@ -217,6 +281,7 @@ fn dispatch_bt(
         return;
     }
     let until = permit.deadline();
+    let cancelled = permit.cancellation();
     let admission = Admission {
         permit,
         epoch,
@@ -226,7 +291,12 @@ fn dispatch_bt(
     let connection = config.connection;
     let handle = h.clone();
     peers.spawn(async move {
-        if let Ok(Ok(tasks)) = timeout_at(until, rx).await {
+        let tasks = tokio::select! {
+            biased;
+            _=cancelled.cancelled()=>return,
+            tasks=timeout_at(until, rx)=>tasks,
+        };
+        if let Ok(Ok(tasks)) = tasks {
             let _ = bt::accept_shared(&handle, tasks, connection, stream, admission).await;
         }
     });

@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SocketBytes {
     pub received: u128,
     pub sent: u128,
@@ -57,7 +57,7 @@ impl Meter {
         self.0.sent.fetch_add(n as u64, Relaxed);
     }
 
-    fn snapshot(&self) -> SocketBytes {
+    pub(crate) fn snapshot(&self) -> SocketBytes {
         SocketBytes {
             received: self.0.received.load(Relaxed).into(),
             sent: self.0.sent.load(Relaxed).into(),

@@ -97,6 +97,22 @@ impl Writer {
         Ok(())
     }
 
+    /// 仅用于协议层已校验长度的流式控制帧。预算分段竞争，写锁覆盖整帧，
+    /// 防止上传或其他通告插入字节流。中途出错由会话断开连接。
+    pub(crate) async fn stream_control<E>(&self, data: &[u8]) -> Result<(), E>
+    where
+        E: From<io::Error> + From<Error>,
+    {
+        let mut frame = self.budget.control_frame(Upload, data.len());
+        let mut socket = self.socket.lock().await;
+        while let Some(range) = frame.next().await? {
+            timeout(self.idle, socket.write_all(&data[range]))
+                .await
+                .map_err(|_| Error::TimedOut)??;
+        }
+        Ok(())
+    }
+
     // 可撤销的可选通告。等到额度和串行写锁后复核收件人及地址，已经开始的帧必须写完。
     pub(crate) async fn optional_control(
         &self,

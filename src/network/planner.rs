@@ -189,6 +189,7 @@ impl State {
             .iter()
             .filter(|(key, c)| {
                 !exclusive
+                    && c.pause.is_none()
                     && (c.path != Path::Assisted || can_assist)
                     && self.compatible(src, c.source, c.path)
                     && self
@@ -282,9 +283,6 @@ impl State {
         } else {
             self.ordinary_capacity(limits)
         };
-        if self.total() >= capacity {
-            return Err(NetworkError::Capacity);
-        }
         if let Endpoint::Http { authority, .. } = &spec.endpoint {
             let sites = self
                 .pending
@@ -301,6 +299,16 @@ impl State {
             }
         }
         let deadline = deadline.min(now + limits.attempt_timeout).min(spec.expires);
+        let grant = grant.cloned();
+        if self.total() >= capacity {
+            let ip = route
+                .map(|r| self.policy.proxy.map_or(r.address, |p| p.address).ip())
+                .filter(|&ip| self.address_count(ip, None) >= limits.per_ip);
+            self.release_paused(capacity, ip, None);
+            if self.total() >= capacity {
+                return Err(NetworkError::Capacity);
+            }
+        }
         let attempt = AttemptId(next_id()?);
         let connection = ConnectionId(next_id()?);
         let cancel = CancellationToken::new();
@@ -330,9 +338,9 @@ impl State {
             offer = Some(Offer {
                 attempt,
                 protocol: src.protocol,
-                invitation: hint.clone(),
                 epoch: self.epoch,
                 deadline: deadline.min(hint.expires),
+                invitation: hint,
                 cancel: cancel.child_token(),
             });
             None
@@ -518,6 +526,7 @@ impl Attempt {
                 let elapsed = pending.started.elapsed();
                 let addr = plan.proxy.map_or(plan.route.address, |p| p.address);
                 let connection = Connection {
+                    pause: None,
                     source,
                     address: addr,
                     path: plan.route.path,

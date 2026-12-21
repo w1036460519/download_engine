@@ -107,6 +107,7 @@ enum Request {
     ),
     Bt(bittorrent::Request),
     Ed2k(edonkey::Request),
+    FailedP2p(oneshot::Sender<std::collections::HashSet<TaskId>>),
     State(TaskId, oneshot::Sender<Result<HttpState, Error>>),
     Bind(Binding, Source, Response),
     Retry(TaskId, Response),
@@ -118,6 +119,8 @@ pub struct Runtime {
     requests: mpsc::Sender<Request>,
     owner: JoinHandle<Result<(), Error>>,
     listeners: tokio::task::JoinSet<()>,
+    tcp: Vec<inbound::TcpControl>,
+    network_change: tokio::sync::Mutex<()>,
     utp_listener: Option<Arc<BtUtp>>,
     stop_listeners: tokio_util::sync::CancellationToken,
 }
@@ -139,6 +142,8 @@ impl Runtime {
             owner,
             listeners: Default::default(),
             stop_listeners: Default::default(),
+            tcp: Vec::new(),
+            network_change: Default::default(),
             utp_listener: None,
         })
     }
@@ -148,7 +153,22 @@ impl Runtime {
     }
 
     pub async fn set_online(&self, online: bool) -> Result<(), Error> {
+        // 串行化离线和重连，确保返回成功时监听端口已完成相应切换。
+        let _guard = self.network_change.lock().await;
         self.handle.set_online(online).await?;
+        for listener in &self.tcp {
+            listener.set_online(online).await?;
+        }
+        if !online {
+            let net = self.handle.network();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while net.usage().occupied != 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(|_| Error::Draining)?;
+        }
         if online && let Some(port) = &self.utp_listener {
             // 重新上线应先完成本地绑定尝试。单个 UDP 端口失败不影响其他传输。
             let _ = port.endpoint(&self.handle).await;
@@ -159,6 +179,17 @@ impl Runtime {
     /// 网卡或 VPN 切换后撤销旧网络的来源、连接和端口。离线状态另由 set_online 控制。
     pub fn network_changed(&self) -> Result<u64, NetworkError> {
         self.handle.network().network_changed()
+    }
+
+    /// 批量读取 BT 和 ED2K 已退出的失败驱动。下载完成和分享驱动失败可以同时成立。
+    /// 管理列表按不可复用的实例号取交集，无需逐个查询已完成任务的连接详情。
+    pub async fn failed_p2p_tasks(&self) -> Result<std::collections::HashSet<TaskId>, Error> {
+        let (tx, rx) = oneshot::channel();
+        self.requests
+            .send(Request::FailedP2p(tx))
+            .await
+            .map_err(|_| Error::Closed)?;
+        rx.await.map_err(|_| Error::Closed)
     }
 
     pub async fn http_output(&self, task: TaskId) -> Result<PathBuf, Error> {

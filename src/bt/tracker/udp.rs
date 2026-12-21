@@ -15,9 +15,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::{Position, Url};
 
+/// BEP 15 连接请求的协议标识，获取连接 ID 后由服务端签发的值替代。
 const MAGIC: u64 = 0x41727101980;
+/// 按 20 字节通告回复头和最多 1024 个 IPv6 端点计算的接收上限。
 const MAX_RESPONSE: usize = 20 + 1024 * 18;
 
+/// 按网络字节序依次编码连接标识、操作码和事务号，供连接和通告请求共用。
 fn packet(connection: u64, action: u32, transaction: u32) -> Vec<u8> {
     let mut out = connection.to_be_bytes().to_vec();
     out.extend(action.to_be_bytes());
@@ -26,6 +29,7 @@ fn packet(connection: u64, action: u32, transaction: u32) -> Vec<u8> {
 }
 
 impl Announce {
+    /// 构造 BEP 15 通告报文，并按 BEP 41 附带 URL 路径及查询参数。
     fn udp(&self, url: &Url, connection: u64, transaction: u32) -> Result<Vec<u8>> {
         let mut out = packet(connection, 1, transaction);
         out.extend(self.hash);
@@ -53,14 +57,22 @@ impl Announce {
     }
 }
 
+/// 一个固定远端的一轮 UDP 通信，连接和通告共享套接字及本地端口。
 struct Datagram<'a> {
-    socket: UdpSocket,     // 内核过滤非目标地址的回复
-    budget: &'a Bandwidth, // 每次重传也要重新获得许可
+    /// 已绑定目标地址的套接字，由内核过滤其他来源的报文。
+    socket: UdpSocket,
+    /// 与其他协议共享的带宽预算，每次重传都要重新申请。
+    budget: &'a Bandwidth,
+    /// 统计实际收发，包括重传和读取后因事务号不符而丢弃的回复。
+    meter: &'a crate::bandwidth::Meter,
+    /// 网络许可的撤销信号，用于中断等待带宽的操作。
     cancel: &'a CancellationToken,
 }
 
 impl Datagram<'_> {
+    /// 匹配事务号和操作码。连接 ID 过期时返回 None，交由外层重新获取。
     async fn exchange(&self, request: &[u8], expires: Option<Instant>) -> Result<Option<Vec<u8>>> {
+        // 多收一个字节，区分恰好达到上限的合法回复与被套接字截断的超长报文。
         let mut data = vec![0; MAX_RESPONSE + 1];
         for retry in 0..=8 {
             self.socket.writable().await?;
@@ -70,9 +82,10 @@ impl Datagram<'_> {
                     if expires.is_some_and(|t| Instant::now() >= t) {
                         return Err(std::io::ErrorKind::TimedOut.into());
                     }
-                    self.socket
-                        .try_send(request)
-                        .map(|n| self.budget.sockets.tracker_udp.sent(n))
+                    self.socket.try_send(request).map(|n| {
+                        self.meter.sent(n);
+                        self.budget.sockets.tracker_udp.sent(n)
+                    })
                 })
                 .await;
             match sent {
@@ -83,16 +96,19 @@ impl Datagram<'_> {
                 }
                 Err(e) => return Err(e.into()),
             }
+            // 重传等待从 15 秒起翻倍，连接 ID 有效期和外层请求超时都可能提前结束等待。
             let mut until = Instant::now() + Duration::from_secs(15 << retry);
             if let Some(end) = expires {
                 until = until.min(end);
             }
             while let Ok(result) = timeout_at(until, self.socket.recv(&mut data)).await {
                 let n = result?;
+                self.meter.received(n);
                 self.budget.sockets.tracker_udp.received(n);
                 self.budget
                     .control_message(Download, n.max(1), self.cancel, || Ok(()))
                     .await?;
+                // 先计量再检查事务号。迟到的旧回复也占用带宽，但不能延长本轮等待。
                 if n < 8 || data[4..8] != request[12..16] {
                     continue;
                 }
@@ -116,12 +132,14 @@ impl Datagram<'_> {
     }
 }
 
+/// 先获取连接 ID，再用同一远端发送通告。ID 只在本轮有效，超过一分钟重新申请。
 pub(super) async fn send(
     url: &Url,
     address: SocketAddr,
     msg: &Announce,
     budget: &Bandwidth,
     cancel: &CancellationToken,
+    meter: &crate::bandwidth::Meter,
 ) -> Result<Reply> {
     let local = if address.is_ipv4() {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
@@ -133,6 +151,7 @@ pub(super) async fn send(
     let io = Datagram {
         socket,
         budget,
+        meter,
         cancel,
     };
     loop {

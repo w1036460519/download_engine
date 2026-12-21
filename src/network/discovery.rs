@@ -30,7 +30,7 @@ pub(super) struct Request {
 
 pub(crate) struct Discovery {
     net: Network,
-    task: TaskId,
+    task: (TaskId, u8),
     pub epoch: u64,     // DNS 和响应均绑定该版本
     pub limits: Limits, // 限制解析结果数量及本轮时限
     pub cancel: CancellationToken,
@@ -147,9 +147,18 @@ impl Network {
         if kind == DiscoveryKind::Ed2kQueue && s.ed2k_paused {
             return Err(NetworkError::Policy);
         }
-        if s.discoveries.contains_key(&task)
-            || s.discoveries.len() >= 4
-            || kind.dedicated() && s.total() >= s.ordinary_capacity(limits)
+        // Tracker 每个在途站点独立占用一个物理名额，两个 Swarm 共用十个槽。
+        // DHT 和 ED2K 的逻辑轮次使用槽 0，仍按原有上限准入。
+        let slot = if kind == DiscoveryKind::Tracker {
+            (1..=10)
+                .find(|slot| !s.discoveries.contains_key(&(task, *slot)))
+                .ok_or(NetworkError::Capacity)?
+        } else {
+            0
+        };
+        if s.discoveries.contains_key(&(task, slot))
+            || slot == 0 && s.discoveries.keys().filter(|(_, n)| *n == 0).count() >= 4
+            || slot != 0 && s.discoveries.keys().filter(|(_, n)| *n != 0).count() >= limits.dialing
             || limits.routes == 0
             || limits.dialing == 0
             || limits.dials_per_second == 0
@@ -157,7 +166,11 @@ impl Network {
             return Err(NetworkError::Capacity);
         }
         s.check_task(task, None, None)?;
+        if kind.dedicated() && !s.ordinary_room(limits) {
+            return Err(NetworkError::Capacity);
+        }
         let cancel = CancellationToken::new();
+        let task = (task, slot);
         s.discoveries.insert(
             task,
             Request {
@@ -181,7 +194,7 @@ impl Network {
 impl State {
     pub(super) fn cancel_discovery(&self, target: Target, uploads: bool) -> bool {
         let mut waiting = false;
-        for (&id, request) in &self.discoveries {
+        for (&(id, _), request) in &self.discoveries {
             if target.matches(id, request.kind.protocol()) && (!uploads || request.publishing) {
                 request.cancel.cancel();
                 waiting = true;
@@ -221,7 +234,7 @@ impl Network {
             return Err(NetworkError::Policy);
         }
         s.sweep();
-        if s.dht.is_some() || s.total() >= s.ordinary_capacity(limits) {
+        if s.dht.is_some() || !s.ordinary_room(limits) {
             return Err(NetworkError::Capacity);
         }
         let cancel = CancellationToken::new();

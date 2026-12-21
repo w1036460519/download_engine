@@ -79,6 +79,17 @@ impl Magnet {
         self.attach(h, directory, paused, None).await
     }
 
+    pub(crate) fn key(&self, directory: &Path) -> Result<TaskKey> {
+        if !directory.is_absolute() {
+            return Err(BtError::Layout);
+        }
+        Ok(TaskKey {
+            protocol: Protocol::Bt,
+            fingerprint: format!("magnet:{}", hex::encode(self.source)),
+            destination: directory.to_str().ok_or(BtError::Layout)?.to_owned(),
+        })
+    }
+
     pub(crate) async fn attach(
         self,
         h: &EngineHandle,
@@ -86,14 +97,7 @@ impl Magnet {
         paused: bool,
         existing: Option<TaskId>,
     ) -> Result<MagnetTask> {
-        if !directory.is_absolute() {
-            return Err(BtError::Layout);
-        }
-        let key = TaskKey {
-            protocol: Protocol::Bt,
-            fingerprint: format!("magnet:{}", hex::encode(self.source)),
-            destination: directory.to_str().ok_or(BtError::Layout)?.to_owned(),
-        };
+        let key = self.key(directory)?;
         let id = if let Some(id) = existing {
             h.check_p2p_source(id, key.clone(), None).await?;
             id

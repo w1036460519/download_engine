@@ -43,6 +43,7 @@ pub struct BtUtp {
     allow: PeerPolicy,
     port: Mutex<Option<UtpEndpoint>>,
     pub(super) tcp_first: bool,
+    pub(super) allow_invites: bool,
     preferred: Option<std::num::NonZeroU16>,
 }
 
@@ -53,6 +54,7 @@ impl BtUtp {
             allow,
             port: Mutex::new(None),
             tcp_first: false,
+            allow_invites: false,
             preferred: None,
         }
     }
@@ -65,10 +67,31 @@ impl BtUtp {
         }
     }
 
+    /// 允许已握手的共同邻居发起 BEP 55 会合。默认只处理本机主动请求的答复。
+    pub fn accept_holepunches(mut self) -> Self {
+        self.allow_invites = true;
+        self
+    }
+
     /// 优先绑定通告端口。若该端口不可用，仅出站可回退到原本的本地地址。
     pub fn prefer_port(mut self, port: std::num::NonZeroU16) -> Self {
         self.preferred = Some(port);
         self
+    }
+
+    /// 仅出站回退到临时端口时，不能向 B 声明本机仍可从原端口参与会合。
+    pub(super) async fn exchange_port(
+        &self,
+        port: Option<std::num::NonZeroU16>,
+    ) -> Option<std::num::NonZeroU16> {
+        if self.allow_invites
+            && port.is_some()
+            && self.preferred == port
+            && self.bound().await.is_none()
+        {
+            return None;
+        }
+        port
     }
 
     pub(in crate::runtime) fn accepts(&self, endpoint: &UtpEndpoint) -> bool {

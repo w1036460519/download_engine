@@ -54,22 +54,29 @@ impl Block {
     }
 }
 
+/// 直接按位图帧布局分配，发送大位图时无需再复制一次正文。
 pub(super) struct Bits(Vec<u8>);
 impl Bits {
+    const HEADER: usize = 5;
+
     pub fn new(n: usize) -> Self {
-        Self(vec![0; n.div_ceil(8)])
+        let bytes = n.div_ceil(8);
+        let mut data = vec![0; Self::HEADER + bytes];
+        data[..4].copy_from_slice(&(1 + bytes as u32).to_be_bytes());
+        data[4] = 5;
+        Self(data)
     }
     pub fn set(&mut self, i: u32) {
-        self.0[i as usize / 8] |= 0x80 >> (i % 8);
+        self.0[Self::HEADER + i as usize / 8] |= 0x80 >> (i % 8);
     }
     pub fn clear(&mut self, i: u32) {
-        self.0[i as usize / 8] &= !(0x80 >> (i % 8));
+        self.0[Self::HEADER + i as usize / 8] &= !(0x80 >> (i % 8));
     }
     pub fn has(&self, i: u32) -> bool {
-        self.0[i as usize / 8] & (0x80 >> (i % 8)) != 0
+        self.0[Self::HEADER + i as usize / 8] & (0x80 >> (i % 8)) != 0
     }
     pub fn frame(self) -> Vec<u8> {
-        frame(5, &self.0)
+        self.0
     }
 }
 pub(super) fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -107,6 +114,18 @@ impl Reader {
         self.budget
             .control_message(Download, n, &CancellationToken::new(), || Ok(()))
             .await?;
+        Ok(())
+    }
+
+    /// 只用于已撤销请求的迟到正文。保持解密游标同步，限定缓冲并计入控制预算。
+    pub async fn discard(&mut self, mut remaining: usize) -> Result<()> {
+        let mut scratch = [0u8; 1024];
+        while remaining > 0 {
+            let n = remaining.min(scratch.len());
+            self.admit(n).await?;
+            self.input.read_exact(&mut scratch[..n]).await?;
+            remaining -= n;
+        }
         Ok(())
     }
 
@@ -161,9 +180,16 @@ impl Reader {
                 }) =>
             {
                 let pieces = pieces.unwrap_or((n as usize - 1) * 8);
-                self.admit(n as usize + 4).await?;
                 let mut bits = Bits::new(pieces);
-                self.input.read_exact(&mut bits.0).await?;
+                // 长度已按片数校验，磁链拿到元数据前也受最大片数限制。
+                // 帧头已读，仍需计入首帧预算。每段获准后才读该段剩余正文。
+                let mut frame = self.budget.control_frame(Download, bits.0.len());
+                while let Some(range) = frame.next().await? {
+                    if range.end > Bits::HEADER {
+                        let start = range.start.max(Bits::HEADER);
+                        self.input.read_exact(&mut bits.0[start..range.end]).await?;
+                    }
+                }
                 let used = pieces % 8;
                 if used != 0 && bits.0.last().is_some_and(|v| *v & (0xff >> used) != 0) {
                     return Err(BtError::Wire);

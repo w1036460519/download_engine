@@ -103,7 +103,7 @@ impl Engine {
         {
             return Err(Error::InvalidInput);
         }
-        Ok(())
+        t.require_recovery()
     }
 
     // 元数据阶段也持有本轮撤销信号。同一 HTTP 任务只能由一个单源驱动推进。
@@ -154,6 +154,7 @@ impl Engine {
             if t.finalizing {
                 return Err(Error::Draining);
             }
+            t.require_recovery()?;
             if t.paused {
                 return Err(Error::Paused);
             }
@@ -220,6 +221,7 @@ impl Engine {
 
     pub(crate) fn begin_selection(&mut self, id: TaskId) -> Result<(), Error> {
         let task = self.task_mut(id)?;
+        task.require_recovery()?;
         if !task
             .managed
             .as_ref()

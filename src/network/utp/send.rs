@@ -82,11 +82,14 @@ impl Router {
                         // 关闭与实际发送串行。已有新路由时禁止重放旧连接的终止确认。
                         let routes = self.routes.lock().unwrap();
                         let state = self.net.inner.lock().unwrap();
+                        let retained = active.is_some()
+                            && routes.live.get(&key).is_some_and(|route| {
+                                route.retained && route.generation == generation
+                            });
                         if self.stop.is_cancelled()
                             || stop.is_cancelled()
-                            || state.bt_paused
-                            || state.bt_generation != generation
-                            || routes.contains_key(&key) != active.is_some()
+                            || !retained && (state.bt_paused || state.bt_generation != generation)
+                            || routes.live.contains_key(&key) != active.is_some()
                         {
                             return Err(io::ErrorKind::Interrupted.into());
                         }

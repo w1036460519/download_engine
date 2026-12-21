@@ -37,6 +37,7 @@ impl Worker {
         let task = self.engine.snapshot(id)?;
         Ok(TaskView {
             task,
+            recovery_blocked: self.engine.recovery_blocked(id)?,
             global_paused: self.scheduler.gates.all,
             protocol_paused: self.scheduler.gates.protocols.contains(&task.protocol),
             priority: self
@@ -143,7 +144,12 @@ impl Worker {
         job: impl FnOnce(&mut Database) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let store = self.store.as_ref().ok_or(Error::Unsupported)?;
-        let call = store.call(job);
+        let call = store.call(move |db| match change {
+            Change::State(Target::Task(id)) | Change::Membership(id) => {
+                crate::storage::with_task(id, || job(db))
+            }
+            _ => job(db),
+        });
         tokio::pin!(call);
         // 首个冲突读才建立屏障。成功、失败及控制器异常退出都会释放发送端。
         let mut barrier = None;

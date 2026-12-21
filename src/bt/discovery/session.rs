@@ -48,7 +48,7 @@ pub enum Report {
 }
 
 enum Driver {
-    Tracker(tracker::Session),
+    Tracker(Box<tracker::Session>),
     Dht(dht::Session),
     Pex(pex::Session),
 }
@@ -105,7 +105,8 @@ impl Session {
             Owner::Magnet(m) => client.public_magnet(m, swarm),
         }
         .map_err(Failure::Tracker)?;
-        self.channels.insert(source, Driver::Tracker(driver));
+        self.channels
+            .insert(source, Driver::Tracker(Box::new(driver)));
         Ok(())
     }
 
@@ -136,6 +137,14 @@ impl Session {
 
     /// 已绑定的公开任务可以开启 PEX。只对后续建立且标识相符的连接生效。
     pub async fn enable_pex(&mut self, settings: pex::Settings) -> Result<()> {
+        self.enable_peer_exchange(settings, None).await
+    }
+
+    pub(crate) async fn enable_peer_exchange(
+        &mut self,
+        settings: pex::Settings,
+        punches: Option<bool>,
+    ) -> Result<()> {
         let Owner::Task(task) = &self.owner else {
             return Err(BtError::Unsupported);
         };
@@ -148,7 +157,7 @@ impl Session {
         if self.channels.contains_key(&Source::Pex) {
             return Err(Error::Conflict.into());
         }
-        let driver = pex::Session::new(task, settings).await?;
+        let driver = pex::Session::configured(task, settings, punches).await?;
         self.channels.insert(Source::Pex, Driver::Pex(driver));
         Ok(())
     }
@@ -210,7 +219,7 @@ impl Session {
         if view.task.selected_size.is_none() != matches!(self.owner, Owner::Magnet(_)) {
             return Err(Error::Conflict.into());
         }
-        if view.task.paused || view.global_paused || view.protocol_paused {
+        if view.paused_or_deleting() {
             return Ok(Vec::new());
         }
         let (epoch, limit) = h.network().peer_candidates(crate::Protocol::Bt)?;
@@ -227,22 +236,29 @@ impl Session {
             }
         }
         batches.push(&pex);
-        Ok(Self::merge(&self.active, batches, epoch, limit))
+        Ok(Self::merge(&self.active, batches, epoch, limit, false))
     }
 
     // 轮流取每种来源中的下一项。达到数量上限后仍要合并已有地址的其它授权。
-    fn merge(reservations: &Active, batches: Vec<&[Peer]>, epoch: u64, limit: usize) -> Vec<Peer> {
+    fn merge(
+        reservations: &Active,
+        batches: Vec<&[Peer]>,
+        epoch: u64,
+        limit: usize,
+        include_active: bool,
+    ) -> Vec<Peer> {
         let mut indices: HashMap<Key, usize> = HashMap::new();
         let mut peers: Vec<Peer> = Vec::new();
         let mut queues: Vec<_> = batches.into_iter().map(<[Peer]>::iter).collect();
-        let active = reservations.lock().unwrap().clone();
+        // 运行时需要保留正在连接的地址，连接退出后仍可依据最新授权调度。
+        let active = (!include_active).then(|| reservations.lock().unwrap().clone());
         while !queues.is_empty() {
             queues.retain_mut(|q| {
                 let Some(peer) = q.next() else {
                     return false;
                 };
                 let key = peer.key();
-                if peer.epoch != epoch || active.contains(&key) {
+                if peer.epoch != epoch || active.as_ref().is_some_and(|set| set.contains(&key)) {
                     return true;
                 }
                 let existing = indices.get(&key);
@@ -251,7 +267,7 @@ impl Session {
                 }
                 let mut peer = peer.clone();
                 peer.grants
-                    .retain(|g| g.live() && g.until > Instant::now() && (g.allow)(peer.address));
+                    .retain(|g| g.available(Instant::now()) && (g.allow)(peer.address));
                 if peer.grants.is_empty() {
                     return true;
                 }

@@ -137,6 +137,100 @@ async fn proof_offset_must_match_primary_key() {
 }
 
 #[tokio::test]
+async fn sqlite_error_during_recheck_still_fails_store_startup() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    single(&f, &h).await;
+    close(h, w).await;
+    fs::write(f.path("out"), b"ABCDEFGH").unwrap();
+    execute(
+        &f,
+        "CREATE TRIGGER fail_delete BEFORE DELETE ON units
+         BEGIN SELECT RAISE(ABORT, 'database failure'); END;",
+    );
+    assert_eq!(f.try_open().await.err(), Some(Error::Storage));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_stream_and_checkpoint_keep_evidence_across_management_changes() {
+    use download_kernel::controller::Target;
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let stream = create(&h, add(Http, "stream", Layout::Stream(f.path("out")))).await;
+    let d = h.download_ready(stream).await.unwrap();
+    write(&h, &d, 0, b"abcd").await.unwrap();
+    h.complete(&d).await.unwrap();
+    drop(d);
+    let file = f.path("unmanaged");
+    fs::write(&file, b"data").unwrap();
+    let bt = create(
+        &h,
+        Command::Add {
+            key: TaskKey {
+                protocol: Bt,
+                fingerprint: "checkpoint".into(),
+                destination: "unmanaged".into(),
+            },
+            size: 4,
+            paused: false,
+        },
+    )
+    .await;
+    let d = h.download_ready(bt).await.unwrap();
+    let unit = v1(0, b"data");
+    h.checkpoint(
+        &d,
+        Checkpoint {
+            path: file.clone(),
+            range: unit.range,
+            sha256: unit.sha256,
+            evidence: unit.evidence,
+        },
+    )
+    .await
+    .unwrap();
+    drop(d);
+    close(h, w).await;
+    let paths = [f.path("out"), file];
+    for path in &paths {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    if fs::File::open(&paths[0]).is_ok() {
+        // 特权账户不受普通权限位限制。
+        return;
+    }
+    let (h, w) = f.open().await;
+    for id in [stream, bt] {
+        let view = h.snapshot(id).await.unwrap();
+        assert!(view.recovery_blocked);
+        assert_eq!(view.task.selected_size, Some(4));
+        assert_eq!(view.task.recoverable, 0);
+        assert_eq!(h.download_ready(id).await.err(), Some(Error::Storage));
+    }
+    assert!(h.checkpoints(bt).await.unwrap().is_empty());
+    assert_eq!(h.upload_ready(bt, 0..4).await.err(), Some(Error::Storage));
+    // 会话暂停会持久化所有任务。不能把未完成复核的流改写成丢失 EOF 的状态。
+    apply(&h, Command::Pause(Target::All)).await.unwrap();
+    apply(&h, Command::Resume(Target::All)).await.unwrap();
+    close(h, w).await;
+
+    for path in &paths {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let (h, w) = f.open().await;
+    let view = h.snapshot(stream).await.unwrap();
+    assert!(!view.recovery_blocked);
+    assert_eq!(view.task.download, Download::Completed);
+    assert_eq!(view.task.recoverable, 4);
+    assert_eq!(h.checkpoints(bt).await.unwrap().len(), 1);
+    drop(h.upload_ready(bt, 0..4).await.unwrap());
+    close(h, w).await;
+}
+
+#[tokio::test]
 async fn file_index_cannot_redirect_completed_task() {
     invalid_single("UPDATE files SET path=path || '.redirect'").await;
 }

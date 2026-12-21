@@ -1,8 +1,8 @@
 //! 每次只授权一次非阻塞 I/O。限速器内部的短期许可不会交给调用方跨 await 保存。
 mod bucket;
 mod socket;
-pub(crate) use socket::Counted;
 pub use socket::{BtTraffic, SocketBytes};
+pub(crate) use socket::{Counted, Meter};
 mod control;
 pub use control::{ControlBudget, ControlUsage};
 mod queue;

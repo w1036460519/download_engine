@@ -135,7 +135,7 @@ impl Session {
             {
                 return Err(Failure::Closed);
             }
-            if view.global_paused || view.protocol_paused || view.task.paused {
+            if view.paused_or_deleting() {
                 changed.changed().await.map_err(|_| Failure::Closed)?;
                 continue;
             }
@@ -193,11 +193,7 @@ impl Session {
         if share {
             round.publishing()?;
             let view = self.owner.handle().snapshot(self.owner.id()).await?;
-            if may_publish(&view.task)
-                && !view.protocol_paused
-                && !view.global_paused
-                && !view.task.paused
-            {
+            if may_publish(&view.task) && !view.paused_or_deleting() {
                 announced = core.publish(round, self.target, &mut found).await?;
             }
         }
@@ -225,6 +221,7 @@ impl Session {
                     round.epoch,
                     core.settings.peer_id,
                     Grant {
+                        invitation: None,
                         source: Source::Dht(self.swarm),
                         referral: None,
                         remote: None,

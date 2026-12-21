@@ -1,9 +1,11 @@
 """Exercise the release library exactly through the exported ABI and loopback API."""
 import ctypes
+import errno
 import hashlib
 import http.client
 import http.server
 import json
+import os
 from pathlib import Path
 import secrets
 import socket
@@ -52,7 +54,7 @@ class NativeTest(unittest.TestCase):
         self.assertGreater(port, 0)
         return port
 
-    def call(self, path, data=None, *, token=None, code=0):
+    def call(self, path, data=None, *, token=None, code=0, diagnostics=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         body = None if data is None else json.dumps(data).encode()
         try:
@@ -66,6 +68,8 @@ class NativeTest(unittest.TestCase):
             self.assertEqual(reply.status, 200)
             result = json.loads(reply.read())
             self.assertEqual(result["code"], code, (path, result))
+            if diagnostics is not None:
+                diagnostics.extend(result.get("storage_events", []))
             return result["data"]
         finally:
             conn.close()
@@ -80,6 +84,33 @@ class NativeTest(unittest.TestCase):
                 return r["operation_id"]
             time.sleep(0.02)
         self.fail("command did not drain")
+
+    def test_offline_start_and_repeated_transitions_release_inbound_ports(self):
+        self.stop()
+        with socket.socket() as bt, socket.socket() as ed:
+            bt.bind(("127.0.0.1", 0))
+            ed.bind(("127.0.0.1", 0))
+            ports = (bt.getsockname(), ed.getsockname())
+        self.config.update(bt_inbound=True, ed2k_inbound=True, start_offline=True,
+                           bt_port=ports[0][1], ed2k_port=ports[1][1])
+        self.port = self.launch()
+        self.call("online", {"online": True, "network_disabled": True})
+        self.call("online", {"online": True})
+        self.assertEqual(self.call("session")["offline_reason"], "user_disabled")
+        self.call("online", {"online": True, "network_disabled": False, "mobile_restricted": True})
+        self.assertEqual(self.call("session")["offline_reason"], "mobile_data_restricted")
+        for _ in range(2):
+            session = self.call("session")
+            self.assertFalse(session["online"])
+            self.assertEqual(set(session["inbound"].values()), {"waiting"})
+            for addr in ports:
+                with socket.socket() as probe:
+                    probe.bind(addr)
+            with socket.socket(type=socket.SOCK_DGRAM) as probe:
+                probe.bind(ports[0])
+            self.call("online", {"online": True})
+            self.assertEqual(set(self.call("session")["inbound"].values()), {"listening"})
+            self.call("online", {"online": False})
 
     def test_inbound_handshake_capacity_and_recovery(self):
         self.stop()
@@ -247,6 +278,28 @@ class NativeTest(unittest.TestCase):
         self.assertEqual(info["state"], "Completed", info)
         self.assertEqual(path.read_bytes(), PAYLOAD)
         self.assertEqual(self.call("session")["bt_traffic"]["total"], dict(received=0, sent=0))
+        if os.name == "posix" and os.geteuid() != 0:
+            # A temporarily unreadable completed stream must not prevent another task loading.
+            healthy = self.call("tasks/add", dict(source=dict(source, url=url + "2"), paused=True))
+            self.stop()
+            original = path.stat().st_mode
+            try:
+                path.chmod(0)
+                self.port = self.launch()
+                views = {tuple(row["task_id"]): row["view"] for row in self.call("tasks")}
+                self.assertTrue(views[tuple(first["task_id"])]["recovery_blocked"])
+                self.assertFalse(views[tuple(healthy["task_id"])]["recovery_blocked"])
+                self.assertTrue(self.call("tasks/detail", key)["view"]["recovery_blocked"])
+                self.call("tasks/restore", dict(key, source={"kind": "http", "url": url}), code=5)
+                self.command({"Purge": healthy["task_id"]})
+                self.stop()
+            finally:
+                path.chmod(original)
+            self.port = self.launch()
+            restored = self.call("tasks/detail", key)
+            self.assertFalse(restored["view"]["recovery_blocked"])
+            self.assertEqual(restored["state"], "Completed")
+            self.assertEqual(path.read_bytes(), PAYLOAD)
         self.command({"Purge": first["task_id"]})
         self.assertFalse(path.exists())
         self.assertEqual(self.call("tasks"), [])
@@ -385,6 +438,13 @@ class NativeTest(unittest.TestCase):
         self.assertEqual(traffic["peer_tcp"], peer)
         self.assertEqual(traffic["body"], dict(received=len(payload), sent=len(payload)))
         self.assertEqual(traffic["total"], {k: tracker[k] + peer[k] for k in tracker})
+        # Committed paths require both the original source and the verified archive.
+        query = dict(key, uri=uri, directory=str(self.root), torrent_path=str(self.root / "x.torrent"))
+        self.assertEqual(self.call("bt/files", query)["outputs"], [str(path)])
+        self.call("bt/files", dict(query, uri=uri + "&dn=other"), code=5)
+        self.call("bt/files", dict(query, directory=str(self.root / "other")), code=5)
+        self.call("bt/files", dict(query, uri=None), code=3)
+        self.assertNotIn("outputs", self.call("bt/files", {"torrent_path": query["torrent_path"]}))
 
     def test_tracker_health_uses_announces_and_never_exposes_addresses(self):
         requests = []
@@ -409,20 +469,28 @@ class NativeTest(unittest.TestCase):
                + f"&tr={base}/a&tr={base}/a&tr={base}/b?pass=secret")
         key = self.call("tasks/add", dict(paused=True,
                         source=dict(kind="public_magnet", uri=uri, directory=str(self.root))))
-        self.assertEqual(self.call("bt/trackers", key), [])
+        self.assertEqual(len(self.call("bt/trackers", key)), 3)
+        self.assertTrue(self.call("tasks/detail", key)["announce_after_complete"])
+        report = self.call("bt/trackers/update", dict(
+            key, urls=[f"{base}/a", "bad"], announce_after_complete=False))
+        self.assertEqual((report["duplicated"], report["invalid"], report["total"]), (1, 1, 3))
+        self.assertFalse(self.call("tasks/detail", key)["announce_after_complete"])
         self.assertFalse(requests)
         self.command({"Resume": {"Task": key["task_id"]}})
         deadline = time.monotonic() + 5
         while True:
             states = self.call("bt/trackers", key)
-            if states and states[-1]["state"] == "empty":
+            if states and states[-1]["state"] == "empty" and states[1]["state"] == "rejected":
                 break
             self.assertLess(time.monotonic(), deadline, states)
             time.sleep(0.02)
         self.assertEqual([(s["index"], s["state"]) for s in states],
                          [(1, "blocked"), (2, "rejected"), (3, "empty")])
         self.assertEqual(self.call("bt/trackers", key), states)
-        self.assertEqual(requests, ["/a", "/b"])
+        self.assertCountEqual(requests, ["/a", "/b"])
+        for direction in ["received", "sent"]:
+            self.assertEqual(sum(s["traffic"][direction] for s in states),
+                             self.call("session")["bt_traffic"]["tracker_http"][direction])
         for sensitive in ["127.0.0.1", "secret", "pass=", "blocked.invalid", "ab" * 20]:
             self.assertNotIn(sensitive, json.dumps(states))
         self.command({"Remove": key["task_id"]})
@@ -452,6 +520,49 @@ class NativeTest(unittest.TestCase):
         self.command({"Remove": key["task_id"]})
         self.assertFalse(parts.exists())
         self.assertTrue(a.exists() and b.exists())
+
+    def test_storage_error_reaches_host_once_without_names_or_links(self):
+        events = []
+        path = self.root / "missing-private-dir" / "secret-name"
+        source = dict(kind="ed2k", link="ed2k://|file|hidden|1|BDE52CB31DE33E46245E05FBDBD6FB24|/",
+                      output=str(path))
+        self.call("tasks/add", dict(source=source, paused=True), code=5, diagnostics=events)
+        self.assertEqual(len(events), 1)
+        event, = events
+        self.assertEqual(event["op"], "resolve_parent")
+        self.assertEqual(event["kind"], "NotFound")
+        self.assertIsInstance(event["code"], int)
+        self.assertFalse(event["fallback"])
+        for secret in ["secret-name", "missing-private-dir", "BDE52CB31", str(self.root)]:
+            self.assertNotIn(secret, json.dumps(events))
+        self.assertEqual(self.call("tasks", diagnostics=events), [])
+        self.assertEqual(len(events), 1)
+        # The next ordinary download still succeeds.
+        source["output"] = str(self.root / "ok")
+        key = self.call("tasks/add", dict(source=source, paused=True))
+        self.command({"Purge": key["task_id"]})
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() != 0, "requires unprivileged POSIX access")
+    def test_permission_denied_does_not_leave_a_task_or_prevent_retry(self):
+        directory = self.root / "readonly"
+        directory.mkdir(mode=0o500)
+        output = directory / "hidden"
+        source = dict(kind="ed2k", link="ed2k://|file|hidden|1|BDE52CB31DE33E46245E05FBDBD6FB24|/",
+                      output=str(output))
+        events = []
+        try:
+            self.call("tasks/add", dict(source=source, paused=True), code=5, diagnostics=events)
+            self.assertEqual(self.call("tasks"), [])
+            self.assertFalse(output.exists())
+            event, = events
+            self.assertEqual((event["op"], event["kind"], event["code"]),
+                             ("create", "PermissionDenied", errno.EACCES))
+            self.assertFalse(event["fallback"])
+        finally:
+            directory.chmod(0o700)
+        key = self.call("tasks/add", dict(source=source, paused=True))
+        self.assertTrue(output.is_file())
+        self.command({"Purge": key["task_id"]})
 
     def test_p2p_tasks(self):
         pieces = hashlib.sha1(b"x").digest()

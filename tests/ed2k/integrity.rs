@@ -29,7 +29,7 @@ async fn upgrade_from_v2_preserves_existing_tasks_and_purge_removes_hashes() {
     assert_eq!(
         sql.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        4
+        5
     );
     let raw: Vec<u8> = sql
         .query_row("SELECT hashes FROM ed2k_sets", [], |r| r.get(0))

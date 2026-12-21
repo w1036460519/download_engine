@@ -1,5 +1,9 @@
 //! 每个任务一个磁盘写入者。只有阻塞工作线程等待文件锁，控制器读取不可变布局和撤权标记。
-use super::{Evidence, Identity, Manifest, layout::OwnedFile, parts::Parts};
+use super::{
+    Evidence, Identity, Manifest, StorageResult,
+    layout::OwnedFile,
+    parts::{Parts, Records},
+};
 mod cross;
 use crate::{Error, Protocol, task::Ranges};
 use serde::{Deserialize, Serialize};
@@ -35,17 +39,31 @@ struct Stamp(u64, SystemTime);
 
 impl OwnedFile {
     fn stamp(&self) -> Result<Stamp, Error> {
-        let meta = self
-            .path
-            .symlink_metadata()
-            .map_err(|_| Error::FileChanged)?;
+        let meta = match self.path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                super::diagnostics::report("metadata", &self.path, &e, None, false);
+                return Err(Error::FileChanged);
+            }
+            other => other.storage("metadata", &self.path)?,
+        };
         if Identity::of(&meta)? != self.identity {
             return Err(Error::FileChanged);
         }
         Ok(Stamp(
             meta.len(),
-            meta.modified().map_err(|_| Error::Storage)?,
+            meta.modified().storage("modified", &self.path)?,
         ))
+    }
+
+    fn truncate_sync(&self, length: u64, version: &mut Option<Stamp>) -> Result<(), Error> {
+        let file = self.open_at(0, true)?;
+        let result = file
+            .set_len(length)
+            .storage_at("truncate", &self.path, length, 0)
+            .and_then(|()| file.sync_all().storage("sync", &self.path));
+        drop(file);
+        *version = Some(self.stamp()?);
+        result
     }
 
     pub(super) fn open_at(&self, offset: u64, write: bool) -> Result<File, Error> {
@@ -56,12 +74,12 @@ impl OwnedFile {
             .read(true)
             .write(write)
             .open(&self.path)
-            .map_err(|_| Error::Storage)?;
-        if Identity::of(&file.metadata().map_err(|_| Error::Storage)?)? != self.identity {
+            .storage(if write { "open_write" } else { "open_read" }, &self.path)?;
+        if Identity::of(&file.metadata().storage("metadata", &self.path)?)? != self.identity {
             return Err(Error::FileChanged);
         }
         file.seek(SeekFrom::Start(offset))
-            .map_err(|_| Error::Storage)?;
+            .storage_at("seek", &self.path, offset, 0)?;
         Ok(file)
     }
 }
@@ -74,6 +92,7 @@ struct Ledger {
     stream_bytes: u64,
     versions: Vec<Option<Stamp>>,
     cross_version: Option<Stamp>,
+    records: Records,
     stream_sealed: bool,
 }
 
@@ -159,8 +178,22 @@ impl Managed {
             .as_ref()
             .map(OwnedFile::stamp)
             .transpose()?;
+        let cross = Parts::new(&manifest);
+        let records = if let Some(file) = &manifest.cross_file {
+            let stamp = cross_version.ok_or(Error::InvalidStore)?;
+            if !manifest.indexed_parts {
+                return Err(Error::InvalidStore);
+            }
+            let records = cross.load(file, stamp.0)?;
+            if file.stamp()? != stamp {
+                return Err(Error::FileChanged);
+            }
+            records
+        } else {
+            Records::default()
+        };
         Ok(Self {
-            cross: Parts::new(&manifest),
+            cross,
             manifest,
             bt_proof,
             invalid: false.into(),
@@ -168,6 +201,7 @@ impl Managed {
             ledger: std::sync::Arc::new(Mutex::new(Ledger {
                 versions,
                 cross_version,
+                records,
                 ..Default::default()
             })),
         })
@@ -181,7 +215,7 @@ impl Managed {
     // 改选只会保留原有普通片或丢弃它。两代文件身份和版本在切换前后统一复核。
     pub(super) fn inherit_unchanged(&self, old: &Self, unit: &Unit) -> Result<(), Error> {
         if old.sealed_unit(unit.range.start)?.as_ref() != Some(unit)
-            || old.cross.offset(&unit.range)?.is_some()
+            || old.cross.record(&unit.range)?.is_some()
         {
             return Err(Error::NotVerified);
         }
@@ -195,19 +229,28 @@ impl Managed {
         self.invalid.load(Ordering::Acquire)
     }
 
+    fn check_stamp(&self, file: &OwnedFile, expected: Option<Stamp>) -> Result<(), Error> {
+        match file.stamp() {
+            Ok(stamp) if Some(stamp) == expected => Ok(()),
+            Err(Error::Storage) => Err(Error::Storage),
+            _ => {
+                self.revoke();
+                Err(Error::FileChanged)
+            }
+        }
+    }
+
     fn current(&self, state: &Ledger, range: Option<&Range<u64>>) -> Result<(), Error> {
         if self.revoked() {
             return Err(Error::FileChanged);
         }
         if let Some(file) = &self.manifest.cross_file
             && range
-                .map(|r| self.cross.offset(r))
+                .map(|r| self.cross.record(r))
                 .transpose()?
                 .is_none_or(|r| r.is_some())
-            && file.stamp().ok() != state.cross_version
         {
-            self.invalid.store(true, Ordering::Release);
-            return Err(Error::FileChanged);
+            self.check_stamp(file, state.cross_version)?;
         }
         // 跨界片任意一端变化都要撤权。只复核本次访问涉及的整个校验单元。
         let parts = &self.manifest.parts;
@@ -229,11 +272,8 @@ impl Managed {
             0..parts.len()
         };
         for i in indices {
-            if let Some(file) = &parts[i].file
-                && file.stamp().ok() != state.versions[i]
-            {
-                self.invalid.store(true, Ordering::Release);
-                return Err(Error::FileChanged);
+            if let Some(file) = &parts[i].file {
+                self.check_stamp(file, state.versions[i])?;
             }
         }
         Ok(())
@@ -259,13 +299,10 @@ impl Managed {
             return Err(Error::InvalidInput);
         }
         let owned = self.manifest.files().next().ok_or(Error::InvalidStore)?;
-        let file = owned.open_at(0, true)?;
         if owned.stamp()?.0 < offset || (offset > 0 && !state.written.contains(&(0..offset))) {
             return Err(Error::FileChanged);
         }
-        file.set_len(offset).map_err(|_| Error::Storage)?;
-        file.sync_all().map_err(|_| Error::Storage)?;
-        state.versions[0] = Some(owned.stamp()?);
+        owned.truncate_sync(offset, &mut state.versions[0])?;
         state.sealed.retain(|_, u| u.range.end <= offset);
         state.stream_bytes = offset;
         state.stream_sealed = false;
@@ -300,7 +337,7 @@ impl Managed {
         {
             return Err(Error::Conflict);
         }
-        if let Some(base) = self.cross.offset(&range)? {
+        if let Some(record) = self.cross.record(&range)? {
             if self
                 .manifest
                 .slices(range.clone())
@@ -308,7 +345,10 @@ impl Managed {
             {
                 return Err(Error::InvalidInput);
             }
-            self.write_slot(&mut state, base, data)?;
+            let file = self.parts_file()?;
+            let result = state.records.write(file, record, data);
+            state.cross_version = Some(file.stamp()?);
+            result?;
             state.written.insert(range);
             return Ok(());
         }
@@ -319,23 +359,29 @@ impl Managed {
         {
             return Err(Error::InvalidInput);
         }
-        for (p, r) in self.manifest.slices(range.clone()) {
-            let file = p.file.as_ref().ok_or(Error::InvalidInput)?;
-            let mut output = file.open_at(r.start - p.span.start, true)?;
-            let data = &data[(r.start - range.start) as usize..(r.end - range.start) as usize];
-            output.write_all(data).map_err(|_| Error::Storage)?;
-        }
-        // 只刷新本次实际写入的文件，不能把其他文件的外部变化认作本机写入。
+        // 逐文件记录实际版本。短写后只更新版本以允许原位重试，不推进已写进度。
         let parts = &self.manifest.parts;
         let start = parts.partition_point(|p| p.span.end <= range.start);
-        let end = parts.partition_point(|p| p.span.start < range.end);
-        for (part, stamp) in parts[start..end]
-            .iter()
-            .zip(&mut state.versions[start..end])
-        {
-            if let Some(file) = &part.file {
-                *stamp = Some(file.stamp()?);
+        for (i, part) in parts.iter().enumerate().skip(start) {
+            if part.span.start >= range.end {
+                break;
             }
+            let from = range.start.max(part.span.start);
+            let to = range.end.min(part.span.end);
+            if from >= to {
+                continue;
+            }
+            let file = part.file.as_ref().ok_or(Error::InvalidInput)?;
+            let offset = from - part.span.start;
+            let mut output = file.open_at(offset, true)?;
+            let chunk = &data[(from - range.start) as usize..(to - range.start) as usize];
+            let result = output
+                .write_all(chunk)
+                .storage_at("write", &file.path, offset, to - from);
+            // Windows 可能在最后一个写入句柄关闭时才更新修改时间。
+            drop(output);
+            state.versions[i] = Some(file.stamp()?);
+            result?;
         }
         if self.manifest.stream() {
             state.stream_bytes = range.end;
@@ -347,32 +393,35 @@ impl Managed {
     // 分段读取，虚拟填充直接参与哈希。校验工作不按远端给出的片长分配等长缓冲。
     fn scan(
         &self,
+        state: &Ledger,
         range: Range<u64>,
         sync: bool,
         mut consume: impl FnMut(&[u8]),
     ) -> Result<(), Error> {
         let mut bytes = [0u8; 64 * 1024];
-        if let Some(offset) = self.cross.offset(&range)? {
-            let mut file = self.slot_file()?.open_at(offset, sync)?;
-            if sync {
-                file.sync_all().map_err(|_| Error::Storage)?;
-            }
-            return read_chunks(&mut file, range.end - range.start, &mut bytes, consume);
+        if let Some(record) = self.cross.record(&range)? {
+            return read_chunks(
+                self.parts_file()?,
+                state.records.offset(record)?,
+                range.end - range.start,
+                sync,
+                &mut bytes,
+                consume,
+            );
         }
         for (part, r) in self.manifest.slices(range) {
             if part.skipped {
                 return Err(Error::NotVerified);
             }
-            let reader = part
-                .file
-                .as_ref()
-                .map(|f| f.open_at(r.start - part.span.start, sync))
-                .transpose()?;
-            if sync && let Some(file) = &reader {
-                file.sync_all().map_err(|_| Error::Storage)?;
-            }
-            if let Some(mut file) = reader {
-                read_chunks(&mut file, r.end - r.start, &mut bytes, &mut consume)?;
+            if let Some(file) = &part.file {
+                read_chunks(
+                    file,
+                    r.start - part.span.start,
+                    r.end - r.start,
+                    sync,
+                    &mut bytes,
+                    &mut consume,
+                )?;
             } else {
                 bytes.fill(0);
                 let mut remaining = r.end - r.start;
@@ -395,7 +444,7 @@ impl Managed {
         let mut output = Vec::new();
         let len = usize::try_from(range.end - range.start).map_err(|_| Error::InvalidInput)?;
         output.try_reserve_exact(len).map_err(|_| Error::Busy)?;
-        self.scan(range.clone(), false, |bytes| {
+        self.scan(&state, range.clone(), false, |bytes| {
             output.extend_from_slice(bytes)
         })?;
         self.current(&state, Some(&range))?;
@@ -435,9 +484,13 @@ impl Managed {
             return Err(Error::Conflict);
         }
         if matches!(unit.evidence, Evidence::BtV1 { .. }) {
-            self.cross.check_unit(&unit.range, self.manifest.length)?;
+            self.cross.check_unit(&unit.range)?;
         }
-        let base = self.cross.offset(&unit.range)?;
+        let base = self
+            .cross
+            .record(&unit.range)?
+            .map(|record| state.records.offset(record))
+            .transpose()?;
         let mut selected = false;
         for (part, r) in self.manifest.slices(unit.range.clone()) {
             selected |= part.selected;
@@ -476,7 +529,7 @@ impl Managed {
             _ => None,
         };
         let mut sha256 = Sha256::new();
-        self.scan(unit.range.clone(), !recover, |chunk| {
+        self.scan(&state, unit.range.clone(), !recover, |chunk| {
             sha256.update(chunk);
             if let Some((tree, _, _)) = &mut merkle {
                 tree.update(chunk);
@@ -535,17 +588,14 @@ impl Managed {
         if self.manifest.stream() {
             let length = recovered.map_or(state.stream_bytes, |end| end.length);
             let owned = self.manifest.files().next().ok_or(Error::InvalidStore)?;
-            let file = owned.open_at(0, recovered.is_none())?;
             if recovered.is_none() {
-                file.set_len(length).map_err(|_| Error::Storage)?;
-                file.sync_all().map_err(|_| Error::Storage)?;
-                state.versions[0] = Some(owned.stamp()?);
+                owned.truncate_sync(length, &mut state.versions[0])?;
             }
             if owned.stamp()?.0 != length {
                 return Err(Error::FileChanged);
             }
             let mut hash = Sha256::new();
-            self.scan(0..length, false, |chunk| hash.update(chunk))?;
+            self.scan(&state, 0..length, false, |chunk| hash.update(chunk))?;
             let digest = hash.finalize().into();
             if recovered.is_some_and(|end| end.digest != digest) {
                 return Err(Error::FileChanged);
@@ -568,22 +618,25 @@ impl Managed {
 }
 
 fn read_chunks(
-    file: &mut File,
+    owned: &OwnedFile,
+    mut offset: u64,
     mut remaining: u64,
+    sync: bool,
     bytes: &mut [u8],
     mut consume: impl FnMut(&[u8]),
 ) -> Result<(), Error> {
+    let mut file = owned.open_at(offset, sync)?;
+    if sync {
+        file.sync_all()
+            .storage_at("sync", &owned.path, offset, remaining)?;
+    }
     while remaining > 0 {
         let n = remaining.min(bytes.len() as u64) as usize;
-        file.read_exact(&mut bytes[..n]).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                Error::FileChanged
-            } else {
-                Error::Storage
-            }
-        })?;
+        file.read_exact(&mut bytes[..n])
+            .storage_at("read", &owned.path, offset, n as u64)?;
         consume(&bytes[..n]);
         remaining -= n as u64;
+        offset += n as u64;
     }
     Ok(())
 }

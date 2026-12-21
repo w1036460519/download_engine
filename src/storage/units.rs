@@ -1,12 +1,13 @@
 //! 管理文件与单文件断点共用数据库事务、操作编号和删除语义。
 use super::{
-    Database, Layout, Managed, Manifest, RecoveredTask, TaskState, Unit,
+    Database, Layout, Managed, Manifest, RecoveredTask, RecoveryError, StorageResult, TaskState,
+    Unit,
     database::{decode, encode},
     layout::OwnedFile,
 };
 use crate::{Error, TaskId, controller::OperationId};
 use rusqlite::{OptionalExtension, params};
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 /// 只在控制器撤销全部读写凭证后执行。慢文件系统上的删除不占用数据库连接。
 pub(crate) struct Cleanup(Vec<OwnedFile>);
@@ -76,7 +77,7 @@ impl Database {
             )
             .optional()?;
         let manifest = if let Some(raw) = staged {
-            let manifest: Manifest = decode(raw)?;
+            let mut manifest: Manifest = decode(raw)?;
             manifest.validate(protocol)?;
             if manifest.layout != layout || manifest.bt_binding != binding {
                 return Err(Error::InvalidStore);
@@ -84,10 +85,13 @@ impl Database {
             // 任务尚未发布，任何已有正文都不能由这次建档认领。
             for file in manifest.files() {
                 self.free_path(&file.path)?;
-                if !file.check()? || file.path.metadata().map_err(|_| Error::Storage)?.len() != 0 {
+                if !file.check()?
+                    || file.path.metadata().storage("metadata", &file.path)?.len() != 0
+                {
                     return Err(Error::FileChanged);
                 }
             }
+            manifest.indexed_parts = manifest.cross_file.is_some();
             manifest
         } else {
             let mut manifest = Manifest::create(layout, protocol, id, |path| self.free_path(path))?;
@@ -189,14 +193,14 @@ impl Database {
         &mut self,
         state: &mut TaskState,
         manifest: &mut Manifest,
-    ) -> Result<(), Error> {
+    ) -> Result<(), RecoveryError> {
         let id = state.id;
         let index = super::parts::Parts::new(manifest);
         let file = manifest.cross_file.as_ref().ok_or(Error::InvalidStore)?;
         let replace = match file.check() {
             Ok(present) => !present,
             Err(Error::FileChanged) => true,
-            Err(e) => return Err(e),
+            Err(e) => return Err(RecoveryError::output(e)),
         };
         // 先核对输出，绝不认领同名替换物。
         let mut missing = Vec::new();
@@ -206,35 +210,43 @@ impl Database {
                     Ok(true) => {}
                     Ok(false) => missing.push(i),
                     Err(Error::FileChanged) => return Ok(()),
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(RecoveryError::output(e)),
                 }
             }
         }
-        if !replace && missing.is_empty() {
+        let legacy = (!replace && !manifest.indexed_parts).then(|| file.clone());
+        if !replace && legacy.is_none() && missing.is_empty() {
             return Ok(());
         }
         let mut changed = Vec::new();
         let result = (|| {
-            if replace {
+            if replace || legacy.is_some() {
                 let new = manifest.create_parts(id, |p| self.free_path(p))?;
                 let old = manifest
                     .cross_file
                     .replace(new.clone())
                     .ok_or(Error::InvalidStore)?;
                 changed.push((old, new));
+                manifest.indexed_parts = true;
             }
             for i in &missing {
                 let old = manifest.parts[*i]
                     .file
                     .as_mut()
                     .ok_or(Error::InvalidStore)?;
-                if super::files::canonical(&old.path)? != old.path {
-                    return Err(Error::FileChanged);
+                if super::files::canonical(&old.path).map_err(RecoveryError::output)? != old.path {
+                    return Err(Error::FileChanged.into());
                 }
-                let new = OwnedFile::create(old.path.clone())?;
+                let new = OwnedFile::create(old.path.clone()).map_err(RecoveryError::output)?;
                 changed.push((std::mem::replace(old, new.clone()), new));
             }
             let units = self.units(id)?;
+            if let Some(old) = &legacy {
+                let new = manifest.cross_file.as_ref().ok_or(Error::InvalidStore)?;
+                index
+                    .copy_committed(old, new, &units, None)
+                    .map_err(RecoveryError::output)?;
+            }
             let tx = self.conn.transaction()?;
             for (old, new) in &changed {
                 let n = tx.execute(
@@ -242,11 +254,11 @@ impl Database {
                     params![new.path.to_str(), encode(&new.identity)?, id.1, old.path.to_str(), encode(&old.identity)?],
                 )?;
                 if n != 1 {
-                    return Err(Error::InvalidStore);
+                    return Err(Error::InvalidStore.into());
                 }
             }
             for unit in units {
-                let cross = index.offset(&unit.range)?.is_some();
+                let cross = index.record(&unit.range)?.is_some();
                 // 缺失文件按布局顺序收集。只查首个可能与该普通片相交的文件。
                 let pos =
                     missing.partition_point(|&i| manifest.parts[i].span.end <= unit.range.start);
@@ -270,18 +282,39 @@ impl Database {
             Ok(())
         })();
         if result.is_err() {
-            for (_, file) in changed {
-                let _ = file.unlink_empty();
+            for (old, file) in changed {
+                if legacy
+                    .as_ref()
+                    .is_some_and(|f| f.path == old.path && f.identity == old.identity)
+                {
+                    let _ = file.unlink();
+                } else {
+                    let _ = file.unlink_empty();
+                }
             }
+        } else if let Some(old) = legacy {
+            // 事务提交后才清理旧文件。身份变化时严禁删除替换物。
+            let _ = old.unlink();
         }
         result
     }
 
-    pub(crate) fn restore_layout(
+    /// 运行期的文件替换仍由调用者处理失败。只有启动恢复允许隔离单个任务。
+    pub(crate) fn repair_layout(&mut self, mut state: TaskState) -> Result<RecoveredTask, Error> {
+        let (ranges, disk) = self.check_layout(&mut state, false)?;
+        Ok(RecoveredTask {
+            state,
+            ranges,
+            managed: Some(Arc::new(disk)),
+            recovery_blocked: false,
+        })
+    }
+
+    pub(super) fn check_layout(
         &mut self,
-        mut state: TaskState,
+        state: &mut TaskState,
         skip: bool,
-    ) -> Result<RecoveredTask, Error> {
+    ) -> Result<(Vec<Range<u64>>, Managed), RecoveryError> {
         let mut manifest = state.manifest.clone().ok_or(Error::InvalidStore)?;
         self.validate_claims(state.id, &manifest)?;
         manifest.validate(state.key.protocol)?;
@@ -294,10 +327,10 @@ impl Database {
             || (state.stream_end.is_some() && !manifest.stream())
             || (!skip && manifest.stream() && state.stream_end.is_some() != state.completed)
         {
-            return Err(Error::InvalidStore);
+            return Err(Error::InvalidStore.into());
         }
         if !skip && manifest.cross_file.is_some() {
-            self.restore_parts(&mut state, &mut manifest)?;
+            self.restore_parts(state, &mut manifest)?;
         }
         let disk = if skip {
             Managed::detached(manifest)
@@ -305,10 +338,11 @@ impl Database {
             match Managed::new(manifest.clone(), &state.key) {
                 Ok(disk) => disk,
                 Err(Error::FileChanged) => Managed::detached(manifest),
-                Err(e) => return Err(e),
+                Err(e) => return Err(RecoveryError::output(e)),
             }
         };
         let mut ranges = Vec::new();
+        let mut invalid = Vec::new();
         if !skip && !disk.revoked() {
             if disk.manifest.stream() {
                 if let Some(end) = state.stream_end {
@@ -322,7 +356,7 @@ impl Database {
                             state.completed = false;
                             state.stream_end = None;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => return Err(RecoveryError::output(e)),
                     }
                 }
                 // HTTP 只恢复从零开始、表示一致的连续可靠前缀。缺口之后的证据一并作废。
@@ -340,7 +374,7 @@ impl Database {
                                 ranges.push(unit.range);
                             }
                             Err(Error::NotVerified | Error::FileChanged | Error::Conflict) => break,
-                            Err(e) => return Err(e),
+                            Err(e) => return Err(RecoveryError::output(e)),
                         }
                     }
                     self.conn.execute(
@@ -354,20 +388,16 @@ impl Database {
                         Ok(()) => ranges.push(unit.range),
                         Err(Error::FileChanged) if disk.revoked() => break,
                         Err(Error::NotVerified | Error::FileChanged) => {
-                            self.conn.execute(
-                                "DELETE FROM units WHERE task=?1 AND start=?2",
-                                params![state.id.1, unit.range.start.to_be_bytes()],
-                            )?;
-                            state.completed = false;
+                            invalid.push(unit.range.start);
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => return Err(RecoveryError::output(e)),
                     }
                 }
-                if state.completed {
+                if state.completed && invalid.is_empty() {
                     match disk.finish(None) {
                         Ok(_) => {}
                         Err(Error::FileChanged | Error::NotVerified) => state.completed = false,
-                        Err(error) => return Err(error),
+                        Err(error) => return Err(RecoveryError::output(error)),
                     }
                 }
             }
@@ -377,15 +407,22 @@ impl Database {
             ranges.clear();
             state.completed = false;
             state.stream_end = None;
-            self.revoke(&state)?;
-        } else if !skip && !state.completed {
-            self.save(std::slice::from_ref(&state))?;
+            self.revoke(state)?;
+        } else if !skip && (!state.completed || !invalid.is_empty()) {
+            // 全部复核结束再统一撤销失效片。后续文件的临时读写故障不会消耗前面
+            // 各片的原始证据，也不会在查询期间长时间占有写事务。
+            state.completed = false;
+            let tx = self.conn.transaction()?;
+            if !invalid.is_empty() {
+                let mut remove = tx.prepare("DELETE FROM units WHERE task=?1 AND start=?2")?;
+                for start in invalid {
+                    remove.execute(params![state.id.1, start.to_be_bytes()])?;
+                }
+            }
+            Self::write_tasks(&tx, std::slice::from_ref(state))?;
+            tx.commit()?;
         }
-        Ok(RecoveredTask {
-            state,
-            ranges,
-            managed: Some(Arc::new(disk)),
-        })
+        Ok((ranges, disk))
     }
 
     // 清理意图在进入这里前已持久化。先核对整份清单，再逐项复核和删除。

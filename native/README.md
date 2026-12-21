@@ -2,6 +2,8 @@
 
 本包复用 [C 头文件](../include/download.h) 的 `engine_start`、`engine_stop` 和独立的[回环 HTTP 传输](../loopback/src/lib.rs)。业务 API 版本为 `/v1`，数据库位于宿主指定私有目录的 `kernel-trial/tasks.sqlite3`。宿主应使用独立配置，内核不会导入历史数据库。
 
+**联调升级**　首次打开任务库会把 `user_version` 升至 5，旧内核将拒绝打开。升级前若需保留回退能力，请在引擎停止时一起备份任务库、下载文件和旧 `.parts`。已有无头整片文件转换期间需为新副本留出可用空间。新版采用[原始片号、长度和完整 Piece](../docs/bt-parts.md)，补选文件无需为较小片号挪动旧记录。
+
 ## Actions
 
 - **Build Download Kernel** 只手动触发。勾选“全部平台”或任选一个至九个目标，两种选择互斥。空选直接报错。Linux、Windows、Android 各分 ARM64 和 x64。macOS 与 iOS 模拟器分别为双架构通用库，iOS 真机为 ARM64。
@@ -11,6 +13,21 @@
 - 本地从仓库根目录执行 `python3 -B scripts/build_native.py macos-universal`。需先安装对应 Rust targets 和 SDK。输出在 `target/package/`。桌面包会实测动态库。iOS 包按每个目标架构链接最小 C 宿主，Android 包核对动态导出符号。移动包仍需真机或模拟器联测。
 - 在 Linux 或 macOS 上本地构建 Android 时，将 `ANDROID_NDK_HOME` 指向 NDK 版本目录，安装 `aarch64-linux-android` 和 `x86_64-linux-android` 两个 Rust 目标。分别运行 `python3 -B scripts/build_native.py android-arm64` 与 `python3 -B scripts/build_native.py android-x64`，再从 Flutter 项目运行 `python3 -B scripts/fetch_native_libs.py --platform android --local`。
 - Windows 在对应架构的 [Visual Studio 开发人员命令提示符](https://learn.microsoft.com/zh-cn/cpp/build/building-on-the-command-line)中执行 `python -B scripts/build_native.py windows-x64` 或 `python -B scripts/build_native.py windows-arm64`。用 `where.exe link.exe` 确认首项位于 MSVC 工具目录。工作流通过 `vswhere.exe` 定位 `vcvarsall.bat`，在同一个 `cmd` 会话中初始化、检查链接器并构建，避免 Git Bash 选中 Git 自带的同名程序。
+
+## 存储诊断
+
+默认启用，与 BT 调试开关独立。Rust 向标准错误输出 `[storage]` 和单行 JSON。每个原生运行时还暂存最多 32 条去重后的事件，通过下一次已鉴权的管理响应附带可选数组 `storage_events`，取出后清空。后台故障可能随成功的轮询返回，宿主只按 `code` 判断当前请求的结果。服务启动前或停止后无法通过轮询送达的错误可查标准错误。
+
+| 字段 | 含义 |
+| --- | --- |
+| `op`、`kind`、`code` | 操作、错误类别与系统原始错误码。`sqlite` 操作使用 SQLite 扩展码。没有底层错误码时为 null |
+| `task`、`file` | 可用时提供任务序号和进程内文件代号。同一路径在一次运行中代号固定，不输出原始路径、下载地址、令牌或错误原文 |
+| `offset`、`bytes` | 有读写范围时，记录文件内偏移和请求的字节数。实际已写入的进度以任务快照为准 |
+| `fallback` | `true` 表示可选能力已降级。稀疏请求被拒绝或目录同步不受支持时继续。实际文件的创建、读写或同步失败时为 `false` |
+
+Flutter 本机宿主写入应用文档目录的 `application/logs/log_YYYY-MM-DD.txt`。检索 `[引擎存储]` 查看内核事件，检索 `[宿主存储]` 查看 Flutter 创建目录、保存或恢复任务记录的故障。降级记为 WARN，真实存储错误记为 ERROR。若日志所在卷也无法写入，文件日志可能缺失，后续日志会在至少 30 秒后尝试重新打开文件。
+
+**日志容量**　存储事件在 Rust 侧使用紧凑 JSON。以一次回归中的 28 条 `[storage]` 事件为样本，按 UTF-8 计入相同前缀和单个换行，保留全部字段后共 3,933 字节。相同事件改用空格分隔的 `key=value`（保留空值）为 3,263 字节。两者相差约 24 字节/条。此对比只衡量序列化格式，不包含回环 HTTP 封装或 Flutter 中文日志的时间戳与描述。BT 调试事件已有独立的文本格式。
 
 ## BT 诊断
 
@@ -72,18 +89,19 @@ try {
 
 | 方法与路径 | 请求与返回 |
 |---|---|
-| GET `/v1/session` | 在线状态、暂停范围、名额、网络和窗口用量。`inbound.bt`（TCP）、`inbound.bt_utp`（UDP）和 `inbound.ed2k`（TCP）分别返回 `disabled`、`listening` 或 `unavailable`。µTP 离线或协议暂停时返回 `waiting`。端口绑定失败只影响对应的入站路径。监听成功仅表示本地已绑定 |
-| GET `/v1/tasks` | 列表元素含 `task_id` 与 `view`。进度和分享状态见 `view.task` |
+| GET `/v1/session` | 在线状态、暂停范围、名额、网络和窗口用量。`inbound.bt`（TCP）、`inbound.bt_utp`（UDP）和 `inbound.ed2k`（TCP）分别返回 `disabled`、`listening` 或 `unavailable`。已注册的端口离线时返回 `waiting`，µTP 在 BT 暂停时也返回 `waiting`。端口绑定失败只影响对应的入站路径。监听成功仅表示本地已绑定 |
+| GET `/v1/tasks` | 列表元素含 `task_id` 与 `view`。进度和分享状态见 `view.task`。BT、ED2K 驱动失败时另含 `state="Failed"`，已下载完成时也可据此重试分享。输出复核受阻见 `view.recovery_blocked` |
 | POST `/v1/tasks/add` | `{"paused":true,"source":{"kind":"http","url":"https://example.org/a","output":"/absolute/path/a"}}`。返回任务 ID。HTTP 另返回实际文件路径 |
 | POST `/v1/tasks/restore` | `{"task_id":[1,2],"source":{"kind":"http","url":"https://example.org/a"}}`。按原实例重新授权，不重建已删除任务 |
 | POST `/v1/tasks/detail` | `{"task_id":[1,2]}`。返回任务、驱动状态和连接信息 |
-| POST `/v1/bt/trackers` | `{"task_id":[1,2]}`。按寻址版本返回当前会话的 Tracker 状态。只读，不触发联网，尚无会话时返回空列表 |
+| POST `/v1/bt/trackers` | `{"task_id":[1,2]}`。按寻址版本返回站点状态，暂停时仍可查询。查询不触发联网，尚未恢复来源的任务返回空列表 |
+| POST `/v1/bt/trackers/update` | `{"task_id":[1,2],"urls":["https://example.org/announce"],"announce_after_complete":false}`。地址和开关可分别更新。返回 `added`、`duplicated`、`invalid`、`blocked`、`exceeded`、`total` 和当前开关。私有任务禁止外加站点 |
 | POST `/v1/tasks/retry-http` | `{"task_id":[1,2]}`。重试已经失败的 HTTP 任务 |
 | POST `/v1/commands` | `{"command":{"Pause":{"Task":[1,2]}}}`。返回 `operation_id` 与当前 `phase` |
 | POST `/v1/operations` | `{"operation_id":[1,3]}`。等待 `{"Finished":{"Ok":"Applied"}}` 后再读取依赖状态，遇到 Err 或 Unconfirmed 时报告失败。不要自动重发超时的写请求 |
 | POST `/v1/limits` | `{"scope":{"Direction":"Download"}}`。查限速版本、当前限制、流量和等待者 |
 | POST `/v1/traffic` | `{"task_id":[1,2],"direction":"Download"}`。查任务经过的各层限制 |
-| POST `/v1/online`、`/v1/network-changed` | 前者提交 `{"online":false}`，后者提交 `{}` 使旧路径失效 |
+| POST `/v1/online`、`/v1/network-changed` | 前者提交 `{"online":false}` 停止外部传输并关闭入站端口，后者提交 `{}` 使旧路径失效 |
 
 ### BT 流量与连接周期
 
@@ -103,7 +121,7 @@ try {
 
 需要评估一次完整下载时，使用独立引擎只运行一个任务。恢复前记录基线，下载完成时记录一次，停止分享及连接收尾后再记录一次。相邻快照相减即可分开下载阶段与后续分享。若通过 `engine_stop` 收尾，启用上述诊断并用 `traffic.final` 作末次快照。多个任务共享 DHT 和 µTP 端口，入站握手也可能无法归属任务，因此不能直接把引擎增量当成其中一个任务的用量。
 
-- Tracker 按事件和间隔重新通告。HTTP(S) 每次建立连接，UDP 每次使用独立套接字，连接 ID 仅在当次交换中使用，60 秒后失效。常规间隔取服务端 interval，HTTP(S) 还取 min interval 的较大值，限制在 60 秒到 7 天。失败重试从 15 秒指数退避到 960 秒。原生配置对解析和每个地址的交换分别给 12 秒，通常先于 UDP 首次 15 秒重传计时到期。主动退出留给停止通告的总时间为 1 秒，不能保证送达。
+- Tracker 按事件和间隔重新通告。HTTP(S) 每次建立连接，UDP 每次使用独立套接字，连接 ID 仅在当次交换中使用，60 秒后失效。常规间隔取服务端 interval，HTTP(S) 还取 min interval 的较大值，限制在 60 秒到 7 天。失败按站点从 15 秒指数退避到 1 小时。原生配置对解析和每个地址的交换分别给 12 秒，通常先于 UDP 首次 15 秒重传计时到期。主动退出留给停止通告的总时间为 1 秒，不能保证送达。
 - Peer 优先 TCP，拒绝、超时或不可达时可在剩余时限内尝试 µTP。原生配置空闲时限 45 秒，单次会话总时限 180 秒，正常进度不延长总时限。普通等待可被收到的零长度帧刷新，已发出的块请求、哈希证明和元数据等待有独立截止时间。当前没有定时发送 BT 心跳。µTP 的确认、重传和零窗口探测由传输层处理。
 
 ### 用户命令
@@ -125,6 +143,18 @@ try {
 - 种子先 POST `/v1/bt/files` 并传 `{"torrent_path":"/absolute/sample.torrent"}`。返回的 `files` 只列真实文件，含原始 `file_id`、路径、长度和建议的 `selected`。文件 ID 从 0 开始，过滤填充后可能不连续。按返回数组顺序提交 `{"kind":"torrent","torrent_path":"/absolute/sample.torrent","outputs":[null,"/absolute/b"]}`。每项为已授权的输出绝对路径或 `null`，至少选一个，不能缩短数组或为填充传路径。
 - 跨多个真实文件且与选中项相交的 Piece 在首个选中输出的父目录保存到任务专属的 [整片文件](../docs/bt-parts.md)。即使全选也保留。宿主无需创建或传入此文件。取消选择保留该文件此前已写的用户输出。
 - 公开磁链传 `{"kind":"public_magnet","uri":"magnet:…","directory":"/absolute/directory"}`。进入 `AwaitingLayout` 后，POST `/v1/bt/files` 并传 `{"task_id":[1,2],"uri":"magnet:…"}`。可选的原始 `uri` 用于核验磁链并按 `so` 计算初选，缺省时全部选中。再 POST `/v1/bt/bind`，传 `{"task_id":[1,2],"torrent_path":"/absolute/archive.torrent","outputs":["/absolute/file"]}`。绑定前只在宿主明确指定的位置保存已核验元数据。
-- `/v1/bt/trackers` 的 `index` 按去重后的原始顺序从 1 开始编号，种子按层展开。`swarm` 为 `V1` 或 `V2`。`elapsed_ms` 包括解析和通告耗时，`peers` 只计通过本机策略的候选。换网或会话释放后清除记录。失败站点从 15 秒起逐步退避，成功后恢复正常重询。
+- `/v1/bt/trackers` 的 `index` 按去重后的原始顺序从 1 开始编号，种子按层展开。`swarm` 为 `V1` 或 `V2`。`elapsed_ms` 包括解析和通告耗时，`peers` 只计通过本机策略的候选。每站返回 `in_flight`、`next_at_ms`（Unix 毫秒）、`consecutive_failures`、`requests`、`successes`、`failures`、`timeouts`、`peers_received`、`peers_accepted` 和 `traffic.{received,sent}`。站点流量随任务快照累计，统计口径和本次启动的全局流量不同。早退和取消也计入已发生的收发。
+- 添加 BT 任务时可在与 `source` 同级传 `announce_after_complete`，默认 `true`。详情接口返回相同字段，未恢复来源时为 `null`。关闭后，已开始的会话在整种完成时通告 completed，再尽力发送 stopped。部分文件完成跳过 completed。此开关不关闭 Peer 分享、DHT 或 PEX。
+- 启动配置可传 `start_offline: true`，等待宿主恢复任务和下发网络策略后再开放端口。Flutter 在移动端和桌面端都使用该模式。
+- `POST /v1/online` 可同时传 `network_disabled` 和 `mobile_restricted`。主动禁网持续到显式传 `network_disabled: false`。仅传 `online: true` 无法解除主动禁网。`GET /v1/session` 返回 `network_disabled` 和 `offline_reason`，后者为 `user_disabled`、`mobile_data_restricted`、`no_network` 或在线时的 null。离线保留任务暂停状态和本地管理接口，网络名额 5 秒内未归还时返回 Draining。
+- BT Peer 调度按任务及寻址版本区分地址。连接、无响应和协议错误分开退避。暂停保留冷却，换网清理旧授权。每条下载连接只领取一个 Piece，片内最多 32 个在途 Block，仍受共享窗口限制。新请求等待首帧最多 30 秒，单个 Block 接收正文累计等待对端最多 60 秒。持续传输的托管连接无固定总寿命。
+- 公开 BT 任务在绑定元数据后可通过 PEX 引荐发现新节点。到期的 BEP 55 邀请、新引荐与普通候选轮流取用，保留单地址退避。直连失败后可向在线引荐方请求协调，计入已有 Peer 通道流量。仅开启 `bt_inbound` 才接受他人发起的会合，通告端口未绑定成功时不在扩展握手中声明。原生 App 不转发第三方地址，私有任务禁用此路径。
+- 暂停 BT 任务会停止该任务的 Tracker、DHT 查询、PEX 交换和新拨号，撤销待处理的会合，取消在途请求，释放正文窗口和选片权。已握手的文件传输连接可短暂保留，仍计入连接数。暂停期间可以收发取消、阻塞等控制帧，也可能收到已经发出的数据。需要断开全部连接时请用 `network_disabled`。
+- BT 位图按片数校验帧长和尾部填充。位图较大时分段竞争控制字节令牌，整帧只计一次控制消息。控制预算按许可计费，实际传输流量仍读 `bt_traffic`。其他控制消息的单帧限制不变。
+- 原生 BT 连接连续 180 秒没有正文收发进展时回收，暂停和继续分别重新计时。保活帧不延长时限。对端关闭、删除任务或禁网会提前释放连接，名额紧张时优先回收符合限制的暂停连接。继续时复用仍然可用的连接，其余按调度策略重连。
+- 公开磁链按时间顺序调度。网络层对每个任务最多批准 10 个 Tracker 请求，Hybrid 两个版本共享，仍受总拨号和同 IP 等限制。原始 announce-list 保持分层，私有任务只用一个活动站点。增量更新不会重置已有地址的统计和冷却时间。任务库保存手动新增的完整 URL，注意保护其中的访问参数。原始来源由宿主重传。常规统计约每 30 秒批量保存，暂停和正常退出时刷新。
 - `state` 取值区分 `unchecked` 未检测、`blocked` 策略禁止、`timeout` 超时、`unreachable` 解析或连接失败、`rejected` 拒绝、`invalid_response` 回包无效、`empty` 正常响应但无节点、`filtered` 全部候选被过滤和 `available` 有可用候选。候选仍需实际拨号和握手。暂停、取消和本地额度耗尽不会将站点记为不可达。
+- `view.recovery_blocked=true` 表示本次启动无法读写或复核该任务的输出。宿主应提示检查挂载点和访问权限，修复后重启内核再复核。保留原暂停意图及恢复证据，本轮不授权下载或分享。可用 `Remove` 移除任务并保留真实文件。任务库损坏、数据库 I/O 错误仍会阻止启动。
+- `Resume` 仅解除指定范围的暂停。BT 和 ED2K 驱动进入 `Failed` 后，用户手动重试时需先用原编号和完整来源调用 `/v1/tasks/restore`。核对返回的任务号及驱动状态后，再向同一任务发送 `Resume`。不自动解除协议或全局暂停。HTTP 的 `Failed` 仍使用 `/v1/tasks/retry-http`。
 - 重启后由宿主重新提供来源。HTTP 恢复时省略 `output`。普通种子使用最近一次成功选择的 `outputs`，保留所有空位。ED2K 沿用原映射。已绑定的磁链传 `kind=bound_magnet` 并附上原 `uri`、`directory`、归档的 `torrent_path` 与 `outputs`。尚未绑定的磁链按原 `public_magnet` 恢复。
+- 如果 `public_magnet` 记录对应的 `view.task.selected_size` 已非空（包括 0），说明磁链已经绑定。此时 POST `/v1/bt/files`，同时传 `task_id`、添加时完整的 `uri`、原 `directory` 与归档 `torrent_path`。查询会核验来源、实例及最小种子，再返回已提交的 `outputs` 与对应的 `files`。两者都跳过填充，未选文件的路径为 `null`。只读查询不会启动任务。宿主原子保存 `bound_magnet` 记录，再按驱动状态决定是否恢复。绑定超时后先读详情，禁止猜测文件名或直接重发绑定。

@@ -279,10 +279,16 @@ async fn pause_one_remove_another_and_drain_the_last_token_waiter() {
     let mut tasks = sites.add(&app, false).await;
     let m = app.management();
     let mut src = compete(&sites, &m).await;
+    let peer = m.connections(tasks.bt.id()).await.unwrap()[0].id;
     command(&app, Command::Pause(Target::Protocol(Bt))).await;
-    eof(&mut src.bt).await;
+    // 已有正文在等待共享令牌。暂停归还窗口和排队名额，仅保留原来的物理连接。
+    assert_eq!(
+        bt::read(&mut src.bt).await,
+        bt::request(8, 0, 0, BLOCK as u32)
+    );
+    assert_eq!(bt::read(&mut src.bt).await, [3]);
     queued(&m, Scope::Combined, 2).await;
-    assert!(m.connections(tasks.bt.id()).await.unwrap().is_empty());
+    assert_eq!(m.connections(tasks.bt.id()).await.unwrap()[0].id, peer);
     assert_eq!(m.limit(Scope::Protocol(Bt, Down)).await.unwrap().waiting, 0);
     command(&app, Command::Remove(tasks.ed.id())).await;
     eof(&mut src.ed).await;
@@ -318,7 +324,7 @@ async fn pause_one_remove_another_and_drain_the_last_token_waiter() {
             end.network.draining,
             end.network.streams
         ),
-        (0, 0, 0, 0)
+        (1, 0, 0, 1)
     );
     set_limit(&m, Scope::Combined, Limit::Unlimited).await;
     command(&app, Command::Resume(Target::All)).await;
@@ -332,5 +338,7 @@ async fn pause_one_remove_another_and_drain_the_last_token_waiter() {
         )
         .await;
     assert_eq!(fs::read(sites.dir.path().join("http")).unwrap(), LAST_HTTP);
+    assert_eq!(m.connections(tasks.bt.id()).await.unwrap()[0].id, peer);
     app.shutdown().await.unwrap();
+    eof(&mut src.bt).await;
 }

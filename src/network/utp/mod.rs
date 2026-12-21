@@ -2,6 +2,7 @@
 mod congestion;
 mod driver;
 mod flow;
+mod punch;
 mod send;
 mod stream;
 #[cfg(test)]
@@ -10,8 +11,9 @@ mod wire;
 use super::{Network, NetworkError};
 use crate::{Bandwidth, Direction};
 use driver::Driver;
+use punch::{Open, Punch, Routes};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     io,
     net::SocketAddr,
     sync::{
@@ -49,18 +51,26 @@ impl Drop for Finished {
         self.done.cancel();
     }
 }
+/// 只允许完成 BT 握手并被托管的确切路由跨过暂停。新 SYN 和其他路径仍检查当前代号。
+#[derive(Clone)]
+struct Route {
+    tx: mpsc::Sender<Arrival>,
+    generation: u64,
+    retained: bool,
+}
+
 struct Router {
-    socket: UdpSocket,                                  // 所有会话共享的端口
-    net: Network,                                       // 网络换代及暂停许可
-    epoch: u64,                                         // 当前网络版本
-    stop: CancellationToken,                            // 撤销接收器和连接
-    budget: Bandwidth,                                  // UDP 包头使用共享控制额度
-    allow: AddressPolicy,                               // 每次收发前复核对端
-    origin: Instant,                                    // 微秒时间戳的单调起点
-    closed: Mutex<VecDeque<send::Receipt>>,             // 最终确认丢失时仍能应答 FIN
-    routes: Mutex<HashMap<Key, mpsc::Sender<Arrival>>>, // 每条已注册路径独立有界
-    resends: Arc<AtomicU64>,                            // 本次绑定成功发出的重传包数
-    _finished: Finished,                                // 最后释放，通知等待方现在可以重新绑定
+    socket: UdpSocket,                      // 所有会话共享的端口
+    net: Network,                           // 网络换代及暂停许可
+    epoch: u64,                             // 当前网络版本
+    stop: CancellationToken,                // 撤销接收器和连接
+    budget: Bandwidth,                      // UDP 包头使用共享控制额度
+    allow: AddressPolicy,                   // 每次收发前复核对端
+    origin: Instant,                        // 微秒时间戳的单调起点
+    closed: Mutex<VecDeque<send::Receipt>>, // 最终确认丢失时仍能应答 FIN
+    routes: Mutex<Routes>,                  // 每条已注册路径独立有界
+    resends: Arc<AtomicU64>,                // 本次绑定成功发出的重传包数
+    _finished: Finished,                    // 最后释放，通知等待方现在可以重新绑定
 }
 impl Drop for Router {
     fn drop(&mut self) {
@@ -187,7 +197,7 @@ impl Endpoint {
     }
     pub(crate) fn outgoing(&self, address: SocketAddr) -> io::Result<Stream> {
         let router = self.router().map_err(|_| io::ErrorKind::NotConnected)?;
-        router.open(address, None)
+        router.open(address, Open::Dial)
     }
     pub(crate) async fn incoming(&self, deadline: Instant) -> io::Result<Stream> {
         timeout_at(deadline, self.accept())
@@ -205,7 +215,7 @@ impl Endpoint {
                 {
                     continue;
                 }
-                match router.open(syn.remote, Some(syn)) {
+                match router.open(syn.remote, Open::Incoming(syn)) {
                     Ok(stream) => return Ok(stream),
                     Err(e)
                         if matches!(
@@ -240,15 +250,24 @@ impl Router {
     fn stamp(&self, now: Instant) -> u32 {
         now.saturating_duration_since(self.origin).as_micros() as u32
     }
-    fn open(self: &Arc<Self>, address: SocketAddr, syn: Option<Arrival>) -> io::Result<Stream> {
+    fn open(self: &Arc<Self>, address: SocketAddr, mode: Open) -> io::Result<Stream> {
         if !self.allowed(address) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let generation = self.generation().ok_or(io::ErrorKind::Interrupted)?;
+        let punch = matches!(mode, Open::Punch);
+        let syn = match mode {
+            Open::Incoming(syn) => Some(syn),
+            _ => None,
+        };
         if syn.as_ref().is_some_and(|s| s.generation != generation) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let mut routes = self.routes.lock().unwrap();
+        // 对端地址只能对应一次打洞。普通端口队列里尚未接管的旧 SYN 不能抢走本次连接。
+        if (punch || syn.is_some()) && routes.crossing.contains_key(&address) {
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
         let mut id = syn
             .as_ref()
             .map(|a| a.packet.id.wrapping_add(1))
@@ -257,19 +276,31 @@ impl Router {
             if syn.is_none() {
                 id = getrandom::u32().map_err(|_| io::ErrorKind::Other)? as u16;
             }
-            if !routes.contains_key(&(address, id))
+            if !routes.live.contains_key(&(address, id))
                 && self.recent((address, id), generation).is_none()
             {
                 break;
             }
         }
         let key = (address, id);
-        if routes.contains_key(&key) || self.recent(key, generation).is_some() {
+        if routes.live.contains_key(&key) || self.recent(key, generation).is_some() {
             return Err(io::ErrorKind::AddrInUse.into());
         }
+        let punch = if punch {
+            Some(Punch::reserve(self, &mut routes, key)?)
+        } else {
+            None
+        };
         let (tx, rx) = mpsc::channel(64);
-        routes.insert(key, tx);
-        let driver = Driver::new(self.clone(), key, generation, rx, syn);
+        routes.live.insert(
+            key,
+            Route {
+                tx,
+                generation,
+                retained: false,
+            },
+        );
+        let driver = Driver::new(self.clone(), key, generation, rx, syn, punch);
         Ok(Stream::new(driver))
     }
     async fn listen(&self, pending: mpsc::Sender<Arrival>) {
@@ -291,9 +322,6 @@ impl Router {
             };
             self.budget.sockets.peer_utp.received(n);
             let at = Instant::now();
-            let Some(generation) = self.generation() else {
-                continue;
-            };
             if !self.allowed(remote) {
                 continue;
             }
@@ -305,9 +333,28 @@ impl Router {
             } else {
                 packet.id
             };
-            let dest = self.routes.lock().unwrap().get(&(remote, id)).cloned();
+            let dest = self
+                .routes
+                .lock()
+                .unwrap()
+                .destination((remote, id), packet.kind);
+            let retained = dest.as_ref().filter(|route| route.retained);
+            // 此编号已完成两层握手，迟到或冲突的 SYN 不能让旧会话误用新的代号。
+            if retained.is_some() && packet.kind == Kind::Syn {
+                continue;
+            }
+            let Some(generation) = retained
+                .map(|route| route.generation)
+                .or_else(|| self.generation())
+            else {
+                continue;
+            };
+            if dest.as_ref().is_some_and(|r| r.generation != generation) {
+                continue;
+            }
             let tx = dest
                 .as_ref()
+                .map(|route| &route.tx)
                 .or_else(|| (packet.kind == Kind::Syn).then_some(&pending));
             let receipt = if tx.is_none() && packet.kind == Kind::Fin {
                 self.recent((remote, id), generation)
@@ -331,7 +378,9 @@ impl Router {
             {
                 continue;
             }
-            if self.generation() != Some(generation) {
+            if self.stop.is_cancelled()
+                || retained.is_none() && self.generation() != Some(generation)
+            {
                 continue;
             }
             if let Some(r) = receipt {

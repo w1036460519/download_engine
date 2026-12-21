@@ -50,7 +50,7 @@ impl Engine {
             policy: p.policy,
             uploaded: p.uploaded,
             served: p.elapsed(),
-            completed: p.completed_size.is_some(),
+            completed: t.deferred_completion.unwrap_or(p.completed_size.is_some()),
         })
     }
 
@@ -62,6 +62,7 @@ impl Engine {
         self.add_with_id(s.key, s.size, s.paused, Some(s.id))?;
         let t = self.task_mut(s.id)?;
         t.manual_stop = s.manual_stop;
+        t.deferred_completion = recovered.recovery_blocked.then_some(s.completed);
         t.managed = recovered.managed;
         t.stream_end = s.stream_end;
         t.http_length = s.http_length;
@@ -74,7 +75,11 @@ impl Engine {
         p.policy = s.policy;
         p.uploaded = s.uploaded;
         p.served = s.served;
-        if s.completed && Some(t.durable.bytes) == t.selected_size() && !s.purging {
+        if !recovered.recovery_blocked
+            && s.completed
+            && Some(t.durable.bytes) == t.selected_size()
+            && !s.purging
+        {
             p.completed_size = t.selected_size();
         }
         Ok(())
@@ -102,6 +107,7 @@ impl Engine {
 
     pub(crate) fn begin_finalize(&mut self, id: TaskId) -> Result<(), Error> {
         let t = self.task_mut(id)?;
+        t.require_recovery()?;
         if t.managed
             .as_ref()
             .is_some_and(|d| d.manifest.single().is_none())

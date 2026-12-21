@@ -7,11 +7,16 @@ use std::{
 };
 use url::Url;
 
+/// 单次 HTTP(S) 响应正文的字节上限，读取时即限制缓冲区大小。
 pub(super) const MAX_BODY: usize = 256 * 1024;
+/// 单份回复允许的候选数量，解析后还要应用网络层的来源预算。
 const MAX_PEERS: usize = 1024;
+/// 单个 Tracker URL 的字节上限。
 const MAX_URL: usize = 4096;
-const MAX_TRACKER_HINTS: usize = 4096; // 包括重复项和无效项，限制 URL 解析工作量
+/// 分层列表的输入条数预算，重复项和无效项也消耗预算。
+const MAX_TRACKER_HINTS: usize = 4096;
 
+/// 为地址去重生成规范 URL，保留区分站点和访问权限的路径及查询参数。
 pub(in crate::bt) fn parse_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw).ok()?;
     // url 已对 HTTP(S) 做主机规范化。UDP 的域名也不区分大小写，路径和参数仍需逐字匹配。
@@ -25,7 +30,9 @@ pub(in crate::bt) fn parse_url(raw: &str) -> Option<Url> {
     Some(url)
 }
 
+/// 检查协议、端口及保留参数，避免外部 URL 覆盖本次通告的身份和进度。
 pub(in crate::bt) fn valid(url: &Url) -> bool {
+    /// 由客户端控制的查询参数。对解码后的参数名忽略 ASCII 大小写进行匹配。
     const RESERVED: [&str; 13] = [
         "info_hash",
         "peer_id",
@@ -53,6 +60,7 @@ pub(in crate::bt) fn valid(url: &Url) -> bool {
             .any(|(k, _)| RESERVED.iter().any(|s| k.eq_ignore_ascii_case(s)))
 }
 
+/// 解析种子的分层列表，在全部层之间去重并保留首次出现的位置。
 pub(in crate::bt) fn tiers(root: &Value<'_>) -> Vec<Vec<Url>> {
     let parse = |entry: &Value<'_>| {
         let raw = entry.bytes().ok()?;
@@ -66,6 +74,7 @@ pub(in crate::bt) fn tiers(root: &Value<'_>) -> Vec<Vec<Url>> {
     if let Some(list) = root.get(b"announce-list") {
         let mut seen = std::collections::HashSet::new();
         let mut tiers = Vec::new();
+        // 所有层共享解析预算，另用去重后的站点数限制实际保留的地址。
         let mut remaining = MAX_TRACKER_HINTS;
         for group in list
             .list()
@@ -101,6 +110,7 @@ pub(in crate::bt) fn tiers(root: &Value<'_>) -> Vec<Vec<Url>> {
 }
 
 impl Announce {
+    /// 在原有查询参数后追加通告字段，哈希和 Peer ID 按原始字节编码。
     pub(super) fn http(&self, base: &Url, id: Option<&[u8]>) -> Url {
         use percent_encoding::{NON_ALPHANUMERIC, percent_encode};
         let mut url = base.clone();
@@ -124,12 +134,14 @@ impl Announce {
         url.set_query(Some(&query));
         url
     }
+    /// 停止时不索取候选，其余事件向站点请求 50 个地址。
     pub(super) fn want(&self) -> u32 {
         if self.event == Event::Stopped { 0 } else { 50 }
     }
 }
 
 impl Reply {
+    /// 统一限制 HTTP(S) 和 UDP 的重询间隔，防止零间隔导致持续请求。
     pub(super) fn new(interval: u64) -> Self {
         Self {
             delay: Duration::from_secs(interval.clamp(60, 7 * 24 * 3600)),
@@ -138,6 +150,7 @@ impl Reply {
         }
     }
 
+    /// 按规范 IP 和端口合并同一回复中的重复地址，拒绝同一地址声明的冲突身份。
     fn insert(&mut self, ip: IpAddr, port: u16, id: Option<[u8; 20]>) -> Result<()> {
         let ip = ip.to_canonical();
         if ip.is_unspecified()
@@ -158,6 +171,7 @@ impl Reply {
         Ok(())
     }
 
+    /// 解码紧凑地址列表。每项包含 IP 和两个端口字节，IPv4 占 6 字节，IPv6 占 18 字节。
     pub(super) fn compact(&mut self, data: &[u8], v6: bool) -> Result<()> {
         let width = if v6 { 18 } else { 6 };
         if !data.len().is_multiple_of(width) || data.len() / width > MAX_PEERS {
@@ -179,6 +193,7 @@ impl Reply {
         Ok(())
     }
 
+    /// 校验 HTTP(S) 返回的字典，取 interval 和 min interval 中较大者再应用间隔限制。
     pub(super) fn parse(data: &[u8]) -> Result<Self> {
         let bad = |_| Failure::Malformed;
         let (d, tail) = bencode::dictionary_prefix(data, 8192).map_err(bad)?;

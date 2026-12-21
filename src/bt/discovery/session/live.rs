@@ -46,13 +46,24 @@ impl Driver {
 type Event = std::result::Result<Report, Failure>;
 type Pending<'a> = BoxFuture<'a, (Source, &'a mut Driver, Event)>;
 
+// 上一站刚返回、下一次轮询还没开始时也可能暂停或切换到文件绑定。
+struct Waiting<'a>(Option<&'a mut Driver>);
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let Some(Driver::Tracker(t)) = self.0.take() {
+            t.cancel_pending();
+        }
+    }
+}
 fn next(source: Source, driver: &mut Driver, retry: bool) -> Pending<'_> {
+    let mut waiting = Waiting(Some(driver));
     Box::pin(async move {
         // 正常重询和站点退避由各自会话计时。立即返回的本地错误也不能导致忙循环。
         if retry {
             sleep(Duration::from_secs(1)).await;
         }
         // 覆盖 Tracker 允许的最长七天间隔，避免普通等待被误记为请求超时。
+        let driver = waiting.0.take().unwrap();
         let result = driver
             .advance(Instant::now() + Duration::from_secs(8 * 24 * 3600))
             .await;
@@ -94,6 +105,7 @@ impl Live<'_> {
             self.batches.values().map(Vec::as_slice).collect(),
             epoch,
             limit,
+            true,
         )
     }
 

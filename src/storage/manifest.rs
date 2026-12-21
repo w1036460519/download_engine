@@ -1,6 +1,6 @@
 //! 文件清单只关联实例号。区间只要缺少本机内容摘要或协议证据，就不能在重启后复用。
 use super::{
-    Checkpoint, Database, Evidence, Synced, TaskState,
+    Checkpoint, Database, Evidence, RecoveryError, StorageResult, Synced, TaskState,
     database::{decode, encode},
     files::{self, Identity},
 };
@@ -140,11 +140,14 @@ impl Database {
         Ok(())
     }
 
-    pub(super) fn revalidate(&mut self, state: &mut TaskState) -> Result<Vec<Range<u64>>, Error> {
+    pub(super) fn revalidate(
+        &mut self,
+        state: &mut TaskState,
+    ) -> Result<Vec<Range<u64>>, RecoveryError> {
         let mut ranges = Vec::new();
         let Some((path, identity)) = self.file(state.id)? else {
             if state.completed && state.size != 0 {
-                return Err(Error::InvalidStore);
+                return Err(Error::InvalidStore.into());
             }
             return Ok(ranges);
         };
@@ -152,14 +155,16 @@ impl Database {
         let mut end = 0;
         let mut total = 0;
         // 文件被外部追加数据时，局部摘要仍可能全部正确，但不能继续宣告已完成。
-        let oversized = path.symlink_metadata().is_ok_and(|m| m.len() > state.size);
+        let oversized = files::metadata(&path)
+            .map_err(RecoveryError::output)?
+            .is_some_and(|m| m.len() > state.size);
         for block in self.checkpoints(state.id)? {
             if block.range.start < end
                 || block.range.is_empty()
                 || block.range.end > state.size
                 || block.evidence.protocol()? != state.key.protocol
             {
-                return Err(Error::InvalidStore);
+                return Err(Error::InvalidStore.into());
             }
             end = block.range.end;
             if oversized {
@@ -172,7 +177,7 @@ impl Database {
                     ranges.push(block.range);
                 }
                 Err(Error::FileChanged) => invalid.push(block.range.start),
-                Err(error) => return Err(error),
+                Err(error) => return Err(RecoveryError::output(error)),
             }
         }
         if !invalid.is_empty() || (state.completed && total != state.size) {
@@ -194,8 +199,8 @@ impl Database {
             )?;
             tx.commit()?;
         }
-        if !ranges.is_empty() && !identity.matches(&path)? {
-            return Err(Error::FileChanged);
+        if !ranges.is_empty() && !identity.matches(&path).map_err(RecoveryError::output)? {
+            return Err(Error::FileChanged.into());
         }
         Ok(ranges)
     }
@@ -237,7 +242,7 @@ impl Database {
         if source == dest {
             return Ok(dest);
         }
-        if dest.symlink_metadata().is_ok() {
+        if files::occupied(&dest)? {
             return Err(Error::Conflict);
         }
         self.free_path(&dest)?;
@@ -265,8 +270,7 @@ impl Database {
                 return Err(Error::Conflict);
             }
             Err(error)
-                if identity.matches(source)?
-                    && !dest.try_exists().map_err(|_| Error::Storage)? =>
+                if identity.matches(source)? && !dest.try_exists().storage("metadata", dest)? =>
             {
                 self.conn
                     .execute("DELETE FROM pending_fs WHERE task=?1", [id.1])?;
@@ -343,8 +347,9 @@ impl CheckedFile {
         if !self.identity.matches(&self.source)? {
             return Err(Error::FileChanged);
         }
-        let meta = std::fs::metadata(&self.source).map_err(|_| Error::Storage)?;
-        if meta.len() != self.size || meta.modified().map_err(|_| Error::Storage)? != self.modified
+        let meta = std::fs::metadata(&self.source).storage("metadata", &self.source)?;
+        if meta.len() != self.size
+            || meta.modified().storage("modified", &self.source)? != self.modified
         {
             return Err(Error::FileChanged);
         }
@@ -359,7 +364,7 @@ impl Verification {
         }
         let modified = std::fs::metadata(&self.path)
             .and_then(|meta| meta.modified())
-            .map_err(|_| Error::Storage)?;
+            .storage("modified", &self.path)?;
         let mut end = 0;
         for mut block in self.blocks {
             if block.range.start != end {

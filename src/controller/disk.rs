@@ -30,7 +30,7 @@ impl DiskAccess {
             let result = if guard.is_cancelled() {
                 Err(Error::Stale)
             } else {
-                job(&disk)
+                crate::storage::with_task(guard.run.task_id(), || job(&disk))
             };
             let notice = if matches!(result, Err(Error::FileChanged)) {
                 disk.revoke();

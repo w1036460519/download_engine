@@ -7,7 +7,7 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll},
 };
 use tokio::{
@@ -33,6 +33,7 @@ pub(super) struct Pipe {
     pub changed: Notify,         // 读出数据、提交新字节和正常关闭时通知传输任务
     pub stop: CancellationToken, // 强制关闭时立即取消所有等待
     done: CancellationToken,     // 正常关闭或错误退出时唤醒等待方
+    pub crossed: OnceLock<u16>,  // 交叉 SYN 改选远端发起的流时，记录唯一的新接收编号
 }
 impl Pipe {
     pub fn finish(&self, result: io::Result<()>) {
@@ -53,11 +54,19 @@ struct Owner {
     pipe: Arc<Pipe>,                // 只要还有读写方就保留连接
     initial: Mutex<Option<Driver>>, // 获得拨号或入站额度后才开始握手
 }
+impl Owner {
+    fn current_key(&self) -> Key {
+        (
+            self.key.0,
+            self.pipe.crossed.get().copied().unwrap_or(self.key.1),
+        )
+    }
+}
 impl Drop for Owner {
     fn drop(&mut self) {
         let mut routes = self.router.routes.lock().unwrap();
         self.pipe.stop.cancel();
-        routes.remove(&self.key);
+        routes.live.remove(&self.current_key());
     }
 }
 
@@ -72,6 +81,26 @@ impl Stream {
             initial: Mutex::new(Some(driver)),
         }))
     }
+    /// 仅在上层确认 BT 身份和连接许可后调用，端口撤销和换网仍会中止本流。
+    pub(crate) fn retain_bt(&self) {
+        if let Some(route) = self
+            .0
+            .router
+            .routes
+            .lock()
+            .unwrap()
+            .live
+            .get_mut(&self.0.current_key())
+        {
+            route.retained = true;
+        }
+    }
+
+    /// 仅打洞拨号从发起方转为应答方时为真。上层必须按应答方顺序执行 BT 和 MSE 握手。
+    pub(crate) fn accepted_syn(&self) -> bool {
+        self.0.pipe.crossed.get().is_some()
+    }
+
     pub(crate) fn remote(&self) -> SocketAddr {
         self.0.key.0
     }

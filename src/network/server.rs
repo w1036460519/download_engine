@@ -75,7 +75,7 @@ impl ServerLease {
             return Err(NetworkError::Stale);
         }
         s.sweep();
-        if s.server_link.is_some() || s.total() >= s.ordinary_capacity(limits) {
+        if s.server_link.is_some() || !s.ordinary_room(limits) {
             return Err(NetworkError::Capacity);
         }
         let generation = next_id()?;

@@ -272,7 +272,7 @@ impl MagnetTask {
             if state.task.selected_size.is_some() {
                 return Err(Error::Conflict.into());
             }
-            if state.task.paused || state.global_paused || state.protocol_paused {
+            if state.paused_or_deleting() {
                 return Err(Error::Paused.into());
             }
             let mut peer = self

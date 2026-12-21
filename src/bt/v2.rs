@@ -250,6 +250,7 @@ pub(super) fn parse(
     let mut hash = [0; 20];
     hash.copy_from_slice(&swarm[..20]);
     Ok(Torrent {
+        tiered: false,
         trackers: Vec::new(),
         info: info.raw.into(),
         hash,

@@ -1,18 +1,31 @@
 //! 操作先落库再返回受理回执。任务变更和最终回执在同一短事务中提交。
-use super::{Commit, Record, RecoveredTask, Recovery, Settings, TaskState};
+use super::{Commit, Managed, Record, RecoveredTask, Recovery, RecoveryError, Settings, TaskState};
 use crate::{
     Error, Scope, TaskId,
     controller::{Command, OperationId, SavedLimit},
 };
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
 
 const APPLICATION_ID: i32 = 0x514B444C;
-const VERSION: i32 = 4;
+// v5 的表结构沿用 v4。阻止旧内核将带记录头的 .parts 当成连续正文读写。
+const VERSION: i32 = 5;
 
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
+        if let Some(detail) = error.sqlite_error()
+            && matches!(
+                detail.code,
+                ErrorCode::PermissionDenied
+                    | ErrorCode::ReadOnly
+                    | ErrorCode::SystemIoFailure
+                    | ErrorCode::DiskFull
+                    | ErrorCode::CannotOpen
+            )
+        {
+            super::diagnostics::sqlite(detail);
+        }
         match error.sqlite_error_code() {
             Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy,
             Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => Self::InvalidStore,
@@ -36,6 +49,34 @@ pub(crate) struct Database {
 }
 
 impl Database {
+    pub(crate) fn tracker_resume(
+        &mut self,
+        id: TaskId,
+        data: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        use rusqlite::OptionalExtension;
+        if id.0 != self.namespace {
+            return Err(Error::Missing);
+        }
+        if let Some(data) = data {
+            self.conn.execute(
+                "INSERT INTO tracker_resume(task,snapshot) VALUES(?1,?2)
+                ON CONFLICT(task) DO UPDATE SET snapshot=excluded.snapshot",
+                params![id.1, data],
+            )?;
+            Ok(None)
+        } else {
+            Ok(self
+                .conn
+                .query_row(
+                    "SELECT snapshot FROM tracker_resume WHERE task=?1",
+                    [id.1],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        }
+    }
+
     pub fn open(path: &Path, keep: usize) -> Result<Self, Error> {
         let path = super::files::canonical(path)?;
         let mut conn = Connection::open_with_flags(
@@ -77,6 +118,13 @@ impl Database {
         if version < VERSION {
             tx.pragma_update(None, "user_version", VERSION)?;
         }
+        // 可选的管理层恢复快照。只关联任务实例，不改变已存在的文件及校验格式。
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tracker_resume (
+            task INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+            snapshot BLOB NOT NULL
+        ) STRICT;",
+        )?;
         let namespace =
             tx.query_row("SELECT namespace FROM kernel WHERE singleton=1", [], |r| {
                 r.get(0)
@@ -97,7 +145,7 @@ impl Database {
         Ok(OperationId(self.namespace, self.conn.last_insert_rowid()))
     }
 
-    fn write_tasks(conn: &Connection, tasks: &[TaskState]) -> Result<(), Error> {
+    pub(super) fn write_tasks(conn: &Connection, tasks: &[TaskState]) -> Result<(), Error> {
         let mut stmt = conn.prepare_cached(
             "INSERT INTO tasks(id,state) VALUES (?1,?2)
             ON CONFLICT(id) DO UPDATE SET state=excluded.state WHERE tasks.state<>excluded.state",
@@ -263,19 +311,32 @@ impl Database {
             }
             // 上次已受理删除的任务不重新读取或授权内容。启动门在待处理命令全部结束后才开放。
             let skip = removing.contains(&state.id) || state.purging;
-            if state.manifest.is_some() {
-                tasks.push(self.restore_layout(state, skip)?);
-                continue;
-            }
-            let ranges = if skip {
-                Vec::new()
-            } else {
-                self.revalidate(&mut state)?
+            let checked = super::with_task(state.id, || {
+                if state.manifest.is_some() {
+                    self.check_layout(&mut state, skip)
+                        .map(|(ranges, disk)| (ranges, Some(disk)))
+                } else if skip {
+                    Ok((Vec::new(), None))
+                } else {
+                    self.revalidate(&mut state).map(|ranges| (ranges, None))
+                }
+            });
+            let (ranges, managed, recovery_blocked) = match checked {
+                Ok((ranges, disk)) => (ranges, disk, false),
+                Err(RecoveryError::Fatal(error)) => return Err(error),
+                // 未通过完整复核，连已读出的前缀也不能授权。保留最近提交的布局、
+                // 原始凭证和完成标记，下次启动按相同流程重新验证。
+                Err(RecoveryError::OutputIo) => (
+                    Vec::new(),
+                    state.manifest.clone().map(Managed::detached),
+                    true,
+                ),
             };
             tasks.push(RecoveredTask {
                 state,
                 ranges,
-                managed: None,
+                managed: managed.map(Arc::new),
+                recovery_blocked,
             });
         }
         Ok(Recovery {

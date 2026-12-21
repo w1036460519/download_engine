@@ -77,6 +77,64 @@ async fn failed_piece_never_publishes_and_retry_splits_large_piece_at_block_limi
 }
 
 #[tokio::test]
+async fn corrupt_unselected_tail_blocks_selected_output_until_the_whole_piece_is_valid() {
+    let f = Fixture::new().await;
+    let data = metainfo(
+        "5:filesld6:lengthi2e4:pathl1:aeed6:lengthi2e4:pathl1:beed6:lengthi2e4:pathl1:ceee",
+        b"XYabUV",
+        8,
+    );
+    let t = Torrent::parse(&data)
+        .unwrap()
+        .add(
+            &f.h,
+            vec![Entry::Skip(2), f.selected("b", 2), Entry::Skip(2)],
+            false,
+        )
+        .await
+        .unwrap();
+    let output = f.dir.path().join("b");
+    for corrupt in [true, false] {
+        let (mut s, job) = outbound(&t).await;
+        start(&mut s, 0x80, 0).await;
+        for (offset, bytes) in [(0, b"XY"), (2, b"ab")] {
+            assert_eq!(read(&mut s).await, request(6, 0, offset, 2));
+            send(&mut s, &piece(0, offset, bytes)).await;
+        }
+        // 已选 B 的全部字节都到了，仍须等待未选 C，并校验整个短尾片。
+        assert_eq!(read(&mut s).await, request(6, 0, 4, 2));
+        assert!(fs::read(&output).unwrap().is_empty());
+        assert_eq!(f.h.snapshot(t.id()).await.unwrap().task.written, 0);
+        send(&mut s, &piece(0, 4, if corrupt { b"U!" } else { b"UV" })).await;
+        if corrupt {
+            assert_eq!(job.await.unwrap(), Err(BtError::Integrity(0)));
+            assert!(fs::read(&output).unwrap().is_empty());
+            assert!(f.h.units(t.id()).await.unwrap().is_empty());
+            let state = f.h.snapshot(t.id()).await.unwrap().task;
+            assert_eq!(
+                (state.verified, state.recoverable, state.shareable),
+                (0, 0, 0)
+            );
+        } else {
+            job.await.unwrap().unwrap();
+        }
+    }
+    assert_eq!(
+        fs::read(parts_path(&f)).unwrap(),
+        b"\0\0\0\0\0\0\0\x06XYabUV"
+    );
+    assert_eq!(fs::read(output).unwrap(), b"ab");
+    assert!(!f.dir.path().join("a").exists() && !f.dir.path().join("c").exists());
+    let state = f.h.snapshot(t.id()).await.unwrap().task;
+    assert_eq!(state.download, Download::Completed);
+    assert_eq!(
+        (state.verified, state.recoverable, state.shareable),
+        (2, 2, 0)
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn private_boundary_bytes_are_hashed_but_entire_piece_is_hidden() {
     let f = Fixture::new().await;
     let data = metainfo(
@@ -107,7 +165,7 @@ async fn private_boundary_bytes_are_hashed_but_entire_piece_is_hidden() {
     assert_eq!(job.await.unwrap(), Err(BtError::Wire));
     assert_eq!(s.read(&mut [0; 1]).await.unwrap(), 0);
     assert_eq!(fs::read(f.dir.path().join("out")).unwrap(), b"abcdef");
-    assert_eq!(fs::read(parts_path(&f)).unwrap(), b"XYab");
+    assert_eq!(fs::read(parts_path(&f)).unwrap(), b"\0\0\0\0\0\0\0\x04XYab");
     assert!(!f.dir.path().join("scratch").exists());
     assert_eq!(
         f.h.bandwidth().usage(Scope::Direction(Upload)).transferred,
@@ -206,7 +264,7 @@ async fn full_cross_file_piece_published_only_after_selection_and_served_across_
     job.await.unwrap().unwrap();
     assert_eq!(s.read(&mut [0; 1]).await.unwrap(), 0);
     let side = parts_path(&f);
-    assert_eq!(fs::read(&side).unwrap(), b"XYab");
+    assert_eq!(fs::read(&side).unwrap(), b"\0\0\0\0\0\0\0\x04XYab");
     let change = Command::SelectBt {
         task: task.id(),
         outputs: vec![Some(f.dir.path().join("a")), Some(f.dir.path().join("b"))],

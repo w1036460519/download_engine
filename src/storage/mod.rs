@@ -1,13 +1,17 @@
 //! 独立 SQLite 任务库。只有控制器提交状态变更，阻塞工作在 Tokio 工作线程之外执行。
 mod database;
+mod diagnostics;
 mod files;
 mod layout;
 mod managed;
 mod manifest;
 mod parts;
 mod selection;
+mod sparse;
 mod trial;
 mod units;
+pub(crate) use diagnostics::with_task;
+pub use diagnostics::{StorageEvent, StorageLog, StorageResult};
 pub(crate) use layout::Manifest;
 pub use layout::{Entry, Layout};
 pub use managed::Unit;
@@ -70,6 +74,45 @@ pub(crate) struct RecoveredTask {
     pub state: TaskState,
     pub ranges: Vec<Range<u64>>,
     pub managed: Option<Arc<Managed>>,
+    /// 只表示本次启动无法完成磁盘复核，不能持久化为用户暂停或丢失进度。
+    pub recovery_blocked: bool,
+}
+
+/// 文件系统与 SQLite 共用公开的 Storage 错误码。只有明确来自输出文件的
+/// I/O 失败才能按任务隔离。数据库、布局和证据错误默认直接向上返回。
+enum RecoveryError {
+    OutputIo,
+    Fatal(Error),
+}
+
+impl RecoveryError {
+    fn output(error: Error) -> Self {
+        match error {
+            Error::Storage => Self::OutputIo,
+            _ => Self::Fatal(error),
+        }
+    }
+}
+
+impl From<Error> for RecoveryError {
+    fn from(error: Error) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+impl From<rusqlite::Error> for RecoveryError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Fatal(error.into())
+    }
+}
+
+impl From<RecoveryError> for Error {
+    fn from(error: RecoveryError) -> Self {
+        match error {
+            RecoveryError::OutputIo => Self::Storage,
+            RecoveryError::Fatal(error) => error,
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
