@@ -1,4 +1,4 @@
-"""Build only the selected native library, then smoke test desktop packages."""
+"""构建指定平台的原生库，按需执行桌面冒烟测试或打包。"""
 import argparse
 import json
 import os
@@ -88,7 +88,7 @@ def check_ios_link(library, targets):
         ], check=True)
 
 
-def package(platform):
+def package(platform, *, smoke_only=False):
     if platform.msvc and os.environ.get("GITHUB_ACTIONS") == "true":
         check_msvc_linker()
     OUT.mkdir(parents=True, exist_ok=True)
@@ -106,6 +106,9 @@ def package(platform):
         subprocess.run(["install_name_tool", "-id", "@rpath/" + output.name, output], check=True)
         subprocess.run(["codesign", "--force", "--sign", "-", output], check=True)
         subprocess.run(["codesign", "--verify", output], check=True)
+    if smoke_only:
+        subprocess.run([sys.executable, ROOT / "scripts/smoke_native.py", output], check=True)
+        return
     if platform.extension == "a":
         check_ios_link(output, targets)
     elif platform.name.startswith("android-"):
@@ -115,8 +118,6 @@ def package(platform):
         exports = {line.split()[-1] for line in symbols.splitlines() if line.split()}
         if not {"engine_start", "engine_stop"} <= exports:
             raise RuntimeError("Missing Android native entry points")
-    else:
-        subprocess.run([sys.executable, ROOT / "scripts/smoke_native.py", output], check=True)
     archive = OUT / (output.name + ".tar.gz")
     with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
         tar.add(output, arcname=output.name)
@@ -126,5 +127,7 @@ def package(platform):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("platform", choices=[p.name for p in PLATFORMS])
-    name = parser.parse_args().platform
-    package(next(p for p in PLATFORMS if p.name == name))
+    parser.add_argument("--smoke-only", action="store_true", help="仅运行桌面库冒烟测试，不打包")
+    args = parser.parse_args()
+    platform = next(p for p in PLATFORMS if p.name == args.platform)
+    package(platform, smoke_only=args.smoke_only)

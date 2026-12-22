@@ -26,29 +26,6 @@ jobs:
           python-version: '3.x'
       - id: plan
         run: python -B scripts/platforms.py
-      - run: python -B -m unittest discover -s scripts
-
-  check:
-    needs: prepare
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - *checkout
-      - &cargo-cache
-        uses: actions/cache@v6
-        with:
-          # 只复用下载的依赖，每次用当前提交重新编译，避免跨 SDK 复用二进制文件。
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}-
-      - run: rustup component add rustfmt clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked
-      - run: cargo test --workspace --locked
 
   build:
     needs: prepare
@@ -61,7 +38,16 @@ jobs:
     steps:
       - *checkout
       - *python
-      - *cargo-cache
+      - uses: actions/cache@v6
+        with:
+          # 只复用下载的依赖，每次用当前提交重新编译，避免跨 SDK 复用二进制文件。
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-
       - name: Prepare Rust targets
         run: |
           rustup target add ${{ matrix.targets }}
@@ -88,7 +74,7 @@ jobs:
           overwrite: true
 
   release:
-    needs: [prepare, check, build]
+    needs: [prepare, build]
     concurrency:
       group: kernel-release-${{ needs.prepare.outputs.tag }}
       queue: max

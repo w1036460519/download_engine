@@ -49,6 +49,27 @@ class PlatformTest(unittest.TestCase):
                 with self.subTest(arch=arch), patch("shutil.which", return_value=str(linker)):
                     build_native.check_msvc_linker()
 
+    def test_desktop_smoke_and_package_are_independent(self):
+        platform = next(p for p in PLATFORMS if p.name == "linux-x64")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            library = root / "lib.so"
+            library.write_bytes(b"test")
+            archive = root / (platform.library + ".tar.gz")
+            with patch.object(build_native, "OUT", root), patch.object(
+                build_native, "build", return_value=library
+            ), patch.object(subprocess, "run") as run:
+                build_native.package(platform, smoke_only=True)
+                run.assert_called_once_with(
+                    [sys.executable, build_native.ROOT / "scripts/smoke_native.py", root / platform.library],
+                    check=True,
+                )
+                self.assertFalse(archive.exists())
+                run.reset_mock()
+                build_native.package(platform)
+                run.assert_not_called()
+                self.assertTrue(archive.is_file())
+
     def test_complete_matrix(self):
         entries = PLATFORMS
         self.assertEqual(len(entries), 9)
@@ -69,6 +90,10 @@ class PlatformTest(unittest.TestCase):
                            env={**os.environ, "GITHUB_OUTPUT": str(output), "PYTHONUTF8": "1"})
             values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
         self.assertRegex(values["tag"], r"^kernel-v[0-9]+\.[0-9]+\.[0-9]+$")
+        desktop = json.loads(values["desktop"])["include"]
+        self.assertEqual({item["name"] for item in desktop}, {
+            "macos-universal", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64",
+        })
         matrix = json.loads(values["matrix"])["include"]
         self.assertEqual([item["library"] for item in matrix], [p.library for p in PLATFORMS])
 

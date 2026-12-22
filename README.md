@@ -18,7 +18,7 @@ cargo test --locked
 | `download-loopback` | [loopback/](loopback/src/lib.rs) | 回环 HTTP 传输、认证与连接生命周期 |
 | `download-windows-sparse` | [windows-sparse/](windows-sparse/src/lib.rs) | Windows 专用依赖，隔离文件控制调用，内核继续禁止 unsafe |
 
-[Flutter 接入说明](native/README.md)包含启动参数、命令回执和本地打包方法。GitHub Actions 仅保留[手动构建并发布到 Release](.github/workflows/build.yml)。每次运行都构建五个平台的九份原生库，检查和构建全部通过后发布完整的 `kernel-v*` 正式版。
+[Flutter 接入说明](native/README.md)包含启动参数、命令回执和本地打包方法。GitHub Actions 提供独立的[手动测试](.github/workflows/test.yml)和[手动构建发布](.github/workflows/build.yml)。建议先测试同一提交。构建流程不等待测试结果，五个平台的九份原生库全部打包并通过产物检查后发布完整的 `kernel-v*` 正式版。
 
 ## 已确认的产品行为
 

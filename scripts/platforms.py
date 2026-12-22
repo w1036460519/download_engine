@@ -39,7 +39,10 @@ if __name__ == "__main__":
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("版本号应为三个用点分隔的数字")
     matrix = {"include": [dict(asdict(p), library=p.library) for p in PLATFORMS]}
+    desktop = {"include": [row for row in matrix["include"]
+                           if not row["name"].startswith(("ios-", "android-"))]}
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print("tag=kernel-v" + version, file=output)
+        print("desktop=" + json.dumps(desktop, separators=(",", ":")), file=output)
         print("matrix=" + json.dumps(matrix, separators=(",", ":")), file=output)
     print("构建平台　" + "、".join(p.name for p in PLATFORMS))

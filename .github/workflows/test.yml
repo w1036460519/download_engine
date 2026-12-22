@@ -1,0 +1,78 @@
+name: Test Download Kernel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.plan.outputs.desktop }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - &python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+      - id: plan
+        run: python -B scripts/platforms.py
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *python
+      - run: python -B -m unittest discover -s scripts
+      - &cargo-cache
+        uses: actions/cache@v6
+        with:
+          # 只复用下载的依赖，每次用当前提交重新编译，避免跨 SDK 复用二进制文件。
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+
+  smoke:
+    needs: prepare
+    name: Smoke / ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.desktop) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *python
+      - *cargo-cache
+      - name: Prepare Rust targets
+        run: |
+          rustup target add ${{ matrix.targets }}
+          rustup show active-toolchain
+          rustc -Vv
+          cargo -V
+      - name: Test native library
+        if: runner.os != 'Windows'
+        run: python -B scripts/build_native.py ${{ matrix.name }} --smoke-only
+      - name: Test native library with MSVC
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call scripts\prepare_msvc.cmd ${{ matrix.msvc }} || exit /b 1
+          python -B scripts/build_native.py ${{ matrix.name }} --smoke-only
