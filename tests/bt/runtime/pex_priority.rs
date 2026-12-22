@@ -1,8 +1,8 @@
-//! Tracker 已有候选后来收到 PEX 引荐时，不能继续排在所有早到地址之后。
+//! Tracker 已有候选后来收到 PEX 引荐时，保留原来的排队位置。
 use super::*;
 
 #[tokio::test]
-async fn one_free_slot_prefers_a_new_referral_then_returns_to_tracker_candidates() {
+async fn pex_rediscovery_does_not_jump_the_direct_dial_queue() {
     let dir = tempfile::tempdir().unwrap();
     let app = open(&dir).await;
     let site = server().await;
@@ -56,13 +56,13 @@ async fn one_free_slot_prefers_a_new_referral_then_returns_to_tracker_candidates
     pex::report(&mut b, target.local_addr().unwrap()).await;
     tokio::join!(quiet(&target), quiet(&ordinary));
 
-    // 仅放开一条连接，C 的地址排序更靠后，但新引荐应先获得机会。
+    // 仅放开一条连接，C 的地址排序更靠后，重复引荐不能插队。
     drop(first);
-    let mut c = socket(&target, hash).await;
+    let mut c = socket(&ordinary, hash).await;
     assert_eq!(read(&mut c).await, [5, 0]);
-    quiet(&ordinary).await;
+    quiet(&target).await;
     drop(c);
-    let mut next = socket(&ordinary, hash).await;
+    let mut next = socket(&target, hash).await;
     assert_eq!(read(&mut next).await, [5, 0]);
     command(&app, Command::Remove(task.id())).await;
     wait(&mut task, BtState::Removed).await;

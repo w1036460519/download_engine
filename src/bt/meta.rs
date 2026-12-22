@@ -37,7 +37,7 @@ impl Hashes {
 /// 已验证的 v1、纯 v2 或混合种子。完整任务标识和握手中的 20 字节地址分开保留。
 pub struct Torrent {
     pub(super) import: Option<Box<super::catalog::Import>>, // 仅在预览与确认之间持有
-    pub(super) tiered: bool, // 仅外层 announce-list 启用 BEP 12 顺序规则
+    pub(super) tiered: bool, // 记录原始种子是否含 announce-list，仅用于目录数据往返
     pub(super) trackers: Vec<Vec<url::Url>>, // 外层 Tracker 分组，不作为可信授权或对外交换的内容
     pub(super) info: std::sync::Arc<[u8]>, // 完整原始字典，供 BEP 9 交换，不包含外部 Tracker 或片层
     pub(super) hash: [u8; 20], // 握手中的寻址字段

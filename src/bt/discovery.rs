@@ -214,14 +214,6 @@ impl Peer {
         self.grants.iter().any(|g| g.available(now))
     }
 
-    /// 调度只读来源快照，实际建连时仍须重新核验授权和地址策略。
-    pub(crate) fn has_pex(&self) -> bool {
-        let now = Instant::now();
-        self.grants
-            .iter()
-            .any(|g| g.source == Source::Pex && g.available(now))
-    }
-
     pub(crate) fn has_explicit(&self) -> bool {
         self.grants
             .iter()

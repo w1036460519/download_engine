@@ -92,13 +92,33 @@ async fn empty_public_magnet_sites_respect_each_interval_and_do_not_spin() {
         b.local_addr().unwrap()
     );
     let task = magnet::add(&f, &link, false).await;
-    let mut session = Client::new(settings())
+    let session = Client::new(settings())
         .unwrap()
         .public_magnet(&task, Swarm::V1)
         .unwrap();
+    check_independent_sites(&f, task.id(), session, a, b).await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn public_torrent_announce_list_refreshes_each_site_like_a_magnet() {
+    let f = Fixture::new().await;
+    let (a, b) = (server().await, server().await);
+    let (task, session) = setup(&f, &[endpoint(&a), endpoint(&b)], false).await;
+    check_independent_sites(&f, task.id(), session, a, b).await;
+    f.close().await;
+}
+
+async fn check_independent_sites(
+    f: &Fixture,
+    id: download_kernel::TaskId,
+    mut session: Session,
+    a: TcpListener,
+    b: TcpListener,
+) {
     let long = dict(&[(b"interval", int(600)), (b"peers", bytes(&[]))]);
     let states = || {
-        statuses(&f.h, task.id())
+        statuses(&f.h, id)
             .into_iter()
             .map(|s| s.state)
             .collect::<Vec<_>>()
@@ -130,7 +150,7 @@ async fn empty_public_magnet_sites_respect_each_interval_and_do_not_spin() {
     assert!(!head.contains("event=started"));
     assert_eq!(next.peers.len(), 1);
     assert_eq!(states(), [Reachability::Empty, Reachability::Available]);
-    let last = statuses(&f.h, task.id())[1];
+    let last = statuses(&f.h, id)[1];
     assert_eq!((last.index, last.swarm, last.peers), (2, Swarm::V1, 1));
     assert!(last.elapsed_ms.is_some());
     f.h.network().network_changed().unwrap();
@@ -139,7 +159,6 @@ async fn empty_public_magnet_sites_respect_each_interval_and_do_not_spin() {
     assert_eq!(states(), [Reachability::Empty, Reachability::Unchecked]);
     drop(session);
     assert!(states().is_empty());
-    f.close().await;
 }
 
 #[tokio::test]

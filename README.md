@@ -206,7 +206,7 @@ pub async fn start_torrent(
 - 主动调用 [`runtime.listen_bt(listener, config.clone(), allow)`](src/runtime/inbound.rs) 可以向同一配置实例下正在下载或做种的公开任务分派 TCP 连接。明文和 MSE 使用同一批候选。v1 与 v2 按握手标识选取任务，歧义、私有种子和未绑定文件的磁力任务都不接入。同一引擎的 TCP 和 µTP 共用入站上限及单 IP 限额。
 - [`runtime.listen_bt_utp(config.clone()).await`](src/runtime/inbound.rs) 在 `config.utp` 的共享 UDP 端口启动入站。仅配置出站不会接收新会话。可对 `BtUtp::after_tcp` 指定 `.prefer_port(port)`，优先绑定通告端口，被占用时仅出站回退到原配置地址。查询 `runtime.bt_utp_addr().await` 可取得接收入站的实际地址。协议暂停时停止应答 SYN 并撤销等待握手的连接。离线或换网后旧端口及在途会话失效，恢复在线时重新绑定。
 - [托管连接](src/bt/session/lifecycle.rs)在暂停时停止发现、拨号和正文传输，归还窗口及选片权。已握手的文件传输连接可保留到 `connection.idle_timeout`，对端断开、资源紧张、换网、禁网或删除会提前回收。有效正文收发、暂停或恢复会重置空闲计时，控制帧不会。继续时复用存活连接，所有暂停范围解除后才恢复传输。直接调用底层 `task.connect` 或 `task.accept` 的会话仍随暂停退出。
-- [发现等待](src/bt/discovery/session/live.rs)按来源保留在途请求。[Peer 调度](src/runtime/bittorrent/peers.rs)按版本和地址去重，解析期每个任务最多并行向四个节点取元数据，正文期继续服从共享连接、下载和上传名额以及动态令牌。[到期队列](src/runtime/bittorrent/peers/schedule.rs)按会合邀请、新 PEX 引荐、普通候选轮流取出地址。同一地址合并引荐后保留已有退避。
+- [发现等待](src/bt/discovery/session/live.rs)按来源保留在途请求。[Peer 调度](src/runtime/bittorrent/peers.rs)按版本和地址去重，解析期每个任务最多并行向四个节点取元数据，正文期继续服从共享连接、下载和上传名额以及动态令牌。[到期队列](src/runtime/bittorrent/peers/schedule.rs)在限时会合邀请和直连候选之间轮流分配名额。Tracker、DHT、PEX 和显式地址共用直连队列，同一地址合并来源后保留排队位置和已有退避。
 - Peer 连接失败、中断及下载超时共用一个计数，每次增加 10 秒，最长 30 分钟。数据校验、身份及协议错误独立计数，每次增加 60 秒，最长 2 小时。握手成功保留计数，取得有效元数据或通过整片校验后清零。内建 BT 路径只做短暂冷却，暂停和本机资源不足不增加失败次数。
 - [选片](src/bt/pieces.rs)每个 Peer 同时领取一片。校验提交成功后保留完成标记，继续领取下一片。下载或校验失败时，未提交的片立即回到待选集合，失败的 Peer 按原因退避。退避结束后仍可领取同一片，无需记录每片的历次领取者。
 - 来源失败可用 `task.last_error()` 查看。若出现 `Failed`，修正来源后可通过 `restore_bt` 重新授权。
@@ -431,7 +431,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 1. 从 [bt::tracker::Settings](src/bt/tracker/mod.rs) 设置本机 Peer ID、实际监听端口、Tracker 和 Peer 地址策略。调用 `Client::new` 使用 WebPKI 信任集，`with_trusted_roots` 接受替代的 DER 根证书。访问策略先核准原 URL，解析后再核准固定地址。Peer 策略在接收列表和新建连接前各执行一次。应用负责限制允许访问的网络范围。
 2. 已有种子用 `client.session(&task, swarm)`。外层 `announce-list` 优先于 `announce`，按 [BEP 12](https://www.bittorrent.org/beps/bep_0012.html) 分组，同层打乱顺序，优先使用当前成功站点。公开混合任务允许两种寻址版本分别建会话，同一版本只允许一个。两个版本共用网络层的单任务 10 个 Tracker 名额。
 3. 只有明确允许公开发现的磁力任务才用 `client.public_magnet(&pending, swarm)`。从报告中的候选调用 `peer.fetch(config, deadline)`，按 B5.1 选择并授权文件。用 `session.bind(metadata, entries)` 获得原任务和仍有效的候选，保留通告密钥及重询时间。通过 `peer.connect(config, deadline)` 下载和分享，握手使用通告时的本机 Peer ID。
-4. 调用方循环等待 [session.next(deadline)](src/bt/tracker/session.rs)，每次返回一个成功通告或本轮错误。首次发开始事件，后续按重询时间等待。任务完成、策略停传、恢复和换网会触发状态复核。公开磁链的各站点独立按到期时间排队，任一请求结束就提交结果并继续调度。开始写入正文后仍持续查询到期站点。每站仍遵守自己的重询间隔，已有授权不会延期。种子任务沿用分层切换策略。获取报告后由上层决定连接哪些候选。销毁会话会撤销授权及关联连接。正常退出或删除前如需通知站点，应先等待 `session.stop(deadline)`，再释放会话。直接暂停、强制删除和关闭引擎只撤销网络操作，避免暂停期间额外发包。
+4. 调用方循环等待 [session.next(deadline)](src/bt/tracker/session.rs)，每次返回一个成功通告或本轮错误。首次发开始事件，后续按重询时间等待。任务完成、策略停传、恢复和换网会触发状态复核。公开任务的种子内置站点、磁链站点和追加站点统一按各自的到期时间排队，任一请求结束就提交结果并继续调度。开始写入正文后仍持续查询到期站点。每站仍遵守自己的重询间隔，已有授权不会延期。某个站点成功返回空列表也不会阻塞其他站点。仅私有任务保留单站授权和故障切换。获取报告后由上层决定连接哪些候选。销毁会话会撤销授权及关联连接。正常退出或删除前如需通知站点，应先等待 `session.stop(deadline)`，再释放会话。直接暂停、强制删除和关闭引擎只撤销网络操作，避免暂停期间额外发包。
 5. `left` 包含未选文件中尚未验证的真实字节，排除虚拟填充。磁力解析前使用 1 避免宣称做种。启动即完整和仅完成部分选择均不发整种完成事件。Tracker 上下行统计读取本次运行的任务正文计数，独立于持久化的分享倍率。Runtime 通过任务库恢复各站点的下次可通告时间、退避次数、独立流量统计和完成后通告策略。原生服务从实例输入和导入记录恢复原始站点，显式新增的公开地址按任务保存完整 URL。Tracker ID、临时连接和来源授权不持久化。
 
 [私有资源](https://www.bittorrent.org/beps/bep_0027.html) 必须先有完整可信种子，并由策略确认种子内的 Tracker。单个任务在两个寻址版本之间也只允许一个通告会话。仅当前站点失败才切换，切换时撤销旧候选和连接。普通登记接口自行标记私有也无法获准。当前只开放私有出站及其双向传输，手工入站、公共补源和外部会合均关闭。只有磁力链接且不能确认隐私时不进行公开发现。

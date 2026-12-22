@@ -1,4 +1,4 @@
-//! 公开磁链按站点独立调度，种子的原始分层和私有授权保持串行故障切换。
+//! 公开任务按站点独立调度。私有任务只授权当前站点，失败后再切换。
 use super::*;
 use crate::{
     Direction, Download, Scope, Snapshot,
@@ -95,10 +95,9 @@ pub struct Session {
     options: tokio::sync::watch::Receiver<health::Options>,
     /// 下标在会话内保持稳定，排序只改变队列中的索引。
     sites: Vec<Site>,
-    /// 分层种子和私有任务按 BEP 12 / 27 选择单站。
-    /// 原始种子的分层访问顺序，同层打乱。后续追加的公开地址独立调度。
-    tiers: Vec<usize>,
-    /// 分层模式下当前成功的站点，失败后才重新选站。
+    /// 仅私有任务使用种子内的访问顺序，同层打乱。公开任务没有单站限制。
+    private_order: Vec<usize>,
+    /// 私有任务当前成功的站点，失败后才重新选站。
     active: Option<usize>,
     /// 按单调时钟的到期时间排序，站点下标用于区分同时到期的请求。
     queue: BTreeSet<(Instant, usize)>,
@@ -143,13 +142,13 @@ impl Session {
         for group in tiers {
             let start = urls.len();
             urls.extend(group.into_iter().map(Arc::new));
+            if !owner.private() {
+                continue;
+            }
             order.extend(start..urls.len());
             for i in (start + 1..urls.len()).rev() {
                 order.swap(i, start + random()? as usize % (i + 1 - start));
             }
-        }
-        if !owner.private() && !matches!(&owner,Owner::Task(t) if t.torrent().tiered) {
-            order.clear();
         }
         let options = plan.options.subscribe();
         if managed.is_some() {
@@ -180,7 +179,7 @@ impl Session {
             plan,
             options,
             sites: vec![],
-            tiers: order,
+            private_order: order,
             active: None,
             queue: Default::default(),
             flights: Default::default(),
@@ -230,15 +229,16 @@ impl Session {
     fn rebuild(&mut self) {
         self.queue.clear();
         let now = Instant::now();
-        let tier = self.active.or_else(|| {
-            self.tiers
+        let private_site = self.active.or_else(|| {
+            self.private_order
                 .iter()
                 .copied()
                 .filter(|&i| !self.sites[i].disabled)
                 .min_by_key(|&i| self.sites[i].next)
         });
         for (i, s) in self.sites.iter().enumerate() {
-            if s.disabled || s.pending.is_some() || i < self.tiers.len() && Some(i) != tier {
+            if s.disabled || s.pending.is_some() || self.owner.private() && Some(i) != private_site
+            {
                 continue;
             }
             if s.started && (self.mode.silent || self.mode.complete && !s.completed) {
@@ -547,7 +547,13 @@ impl Session {
             ) => {
                 drop(sample);
                 // 本地额度不足或操作被取消，不代表远端不可用。短暂让出调度机会。
-                self.queue.insert((now + Duration::from_millis(200), i));
+                let retry = self
+                    .owner
+                    .handle()
+                    .network()
+                    .dial_retry()
+                    .unwrap_or_else(|| now + Duration::from_millis(200));
+                self.queue.insert((retry, i));
                 return Ok(None);
             }
             Err(e @ (Failure::Network(_) | Failure::Kernel(_) | Failure::Random)) => {
@@ -646,21 +652,19 @@ impl Session {
             peers.len()
         );
         drop(sample);
-        if i < self.tiers.len() {
+        if self.owner.private() {
             if failure.is_none() {
                 self.active = Some(i);
             } else if self.active == Some(i) && r.event != Event::Stopped {
                 self.active = None;
-                if self.owner.private() {
-                    self.revoke();
-                    self.grant = self.owner.handle().network().bt_grant().1;
-                    self.sites[i].id = None;
-                    self.sites[i].started = false;
-                    self.candidates.clear();
-                }
+                self.revoke();
+                self.grant = self.owner.handle().network().bt_grant().1;
+                self.sites[i].id = None;
+                self.sites[i].started = false;
+                self.candidates.clear();
             }
         }
-        if self.tiers.is_empty()
+        if self.private_order.is_empty()
             && !self.mode.silent
             && (!self.mode.complete || self.sites[i].completed)
         {
@@ -673,7 +677,11 @@ impl Session {
         let more = !self.flights.get_mut().unwrap().is_empty()
             || self.queue.first().is_some_and(|(at, _)| *at <= now);
         if let Some(e) = failure {
-            if more || self.mode.silent {
+            // 本地拨号限额只推迟队列时间。还有已到期的站点没拿到名额时，本轮尚未结束。
+            if more
+                || self.mode.silent
+                || self.queue.iter().any(|&(_, j)| self.sites[j].next <= now)
+            {
                 return Ok(None);
             }
             return Err(e);

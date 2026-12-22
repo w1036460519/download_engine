@@ -113,10 +113,7 @@ impl PeerPool {
         if activity.verified.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(retry) = self.retry.get_mut(&key)
         {
-            *retry = Retry {
-                tried_pex: retry.tried_pex,
-                ..Retry::default()
-            };
+            *retry = Retry::default();
         }
     }
 
@@ -148,15 +145,9 @@ struct Retry {
     until: Option<Instant>,
     /// 只有普通传输层拨号失败才给新到的 CONNECT 一次机会，不提前重试原路径。
     direct_backoff: bool,
-    /// 已用过 PEX 的优先机会。曾由 Tracker 单独尝试的地址仍可在原退避到期后提权一次。
-    tried_pex: bool,
 }
 
 impl Retry {
-    fn priority(self, peer: &Peer) -> Priority {
-        Priority::new(peer.invited(), peer.has_pex(), self.tried_pex)
-    }
-
     fn ready_at(self, priority: Priority, now: Instant) -> Instant {
         if self.direct_backoff && priority == Priority::Invited {
             return now;
@@ -300,7 +291,7 @@ impl<'a> Peers<'a> {
                     return None;
                 }
                 let retry = self.pool.retry.get(&key).copied().unwrap_or_default();
-                let priority = retry.priority(peer);
+                let priority = Priority::from_invitation(peer.invited());
                 let at = retry.ready_at(priority, now);
                 let at = if Some(key) == self.pool.preferred && at <= now {
                     now.checked_sub(Duration::from_secs(1)).unwrap_or(now)
@@ -325,7 +316,7 @@ impl<'a> Peers<'a> {
             }
             if entry.priority != Priority::Ordinary {
                 let retry = self.pool.retry.get(&entry.key).copied().unwrap_or_default();
-                let priority = retry.priority(peer);
+                let priority = Priority::from_invitation(peer.invited());
                 if priority != entry.priority {
                     self.scheduled.discard(entry);
                     // 过期的邀请可能仍有 Tracker/PEX 直连授权，必须恢复直连截止时间。
@@ -463,17 +454,6 @@ impl<'a> Peers<'a> {
         }) else {
             return result;
         };
-        // 以提交时的来源为准。连接等待期间收到另一份引荐不能消耗新的机会。
-        if entry.priority == Priority::Pex
-            && !matches!(
-                result,
-                Err(BtError::Network(
-                    NetworkError::Capacity | NetworkError::RetryAt(_)
-                ))
-            )
-        {
-            retry.tried_pex = true;
-        }
         let until = retry.record(now, &result, &activity, entry.priority);
         if retry.failures.iter().any(|&n| n > 0) {
             bt_log!(
@@ -485,7 +465,7 @@ impl<'a> Peers<'a> {
             );
         }
         if !paused && let Some(peer) = self.candidates.get(&key).filter(|p| p.current()) {
-            let priority = retry.priority(peer);
+            let priority = Priority::from_invitation(peer.invited());
             self.scheduled.insert(Entry {
                 at: retry.ready_at(priority, now),
                 key,
@@ -532,13 +512,11 @@ mod tests {
         let mut retry = Retry::default();
         let direct = Activity::default();
         let refused = Err(BtError::Network(NetworkError::Failed(Failure::Refused)));
-        let until = retry.record(now, &refused, &direct, Priority::Pex);
+        let until = retry.record(now, &refused, &direct, Priority::Ordinary);
         assert_eq!(until - now, Duration::from_secs(10));
         let next = now + Duration::from_secs(1);
         assert_eq!(retry.ready_at(Priority::Invited, next), next);
-        for priority in [Priority::Pex, Priority::Ordinary] {
-            assert_eq!(retry.ready_at(priority, next), until);
-        }
+        assert_eq!(retry.ready_at(Priority::Ordinary, next), until);
         // 授权过期或本地队列满时不允许下一轮重放，也不能提前恢复直连。
         for reason in [BtError::Cancelled, BtError::Network(NetworkError::Capacity)] {
             let mut state = retry;
@@ -551,7 +529,7 @@ mod tests {
         }
         // 主动和被动协调都可能在传输层失败。两者都不能触发新的提前邀请。
         for (path, priority) in [
-            (crate::bt::quality::Path::Initiator, Priority::Pex),
+            (crate::bt::quality::Path::Initiator, Priority::Ordinary),
             (crate::bt::quality::Path::Target, Priority::Invited),
         ] {
             let mut state = retry;
@@ -646,7 +624,7 @@ mod tests {
         ] {
             let until = retry.record(next, &Err(failure), &activity, Priority::Ordinary);
             assert_eq!(until - next, Duration::from_secs(seconds));
-            for priority in [Priority::Ordinary, Priority::Pex, Priority::Invited] {
+            for priority in [Priority::Ordinary, Priority::Invited] {
                 assert_eq!(retry.ready_at(priority, next), until);
             }
             next = until;
@@ -691,8 +669,7 @@ mod tests {
         let now = Instant::now();
         let activity = Activity::default();
         let retry = pool.retry.entry(key).or_default();
-        retry.tried_pex = true;
-        let until = retry.record(now, &Err(BtError::Timeout), &activity, Priority::Pex);
+        let until = retry.record(now, &Err(BtError::Timeout), &activity, Priority::Ordinary);
         pool.finish_paused(key, &activity);
         assert_eq!(pool.retry[&key].until, Some(until));
         assert_eq!(pool.retry[&key].failures, [1, 0]);
@@ -702,6 +679,5 @@ mod tests {
         pool.finish_paused(key, &activity);
         assert_eq!(pool.retry[&key].until, None);
         assert_eq!(pool.retry[&key].failures, [0; 2]);
-        assert!(pool.retry[&key].tried_pex);
     }
 }

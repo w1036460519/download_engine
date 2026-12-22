@@ -6,16 +6,13 @@ use std::collections::{BTreeSet, HashMap};
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Priority {
     Invited,
-    Pex,
     Ordinary,
 }
 
 impl Priority {
-    pub(super) fn new(invited: bool, pex: bool, tried_pex: bool) -> Self {
+    pub(super) fn from_invitation(invited: bool) -> Self {
         if invited {
             Self::Invited
-        } else if pex && !tried_pex {
-            Self::Pex
         } else {
             Self::Ordinary
         }
@@ -32,25 +29,22 @@ pub(super) struct Entry {
 
 #[derive(Default)]
 pub(super) struct Schedule {
-    queues: [BTreeSet<Entry>; 3],
+    queues: [BTreeSet<Entry>; 2],
     /// 一轮跨越多次 fill。网络每次只放行一条时，持续引荐也不能饿死普通候选。
-    served: [bool; 3],
+    served: [bool; 2],
 }
 
 impl Schedule {
-    /// Tracker 和 PEX 共用直连排队时间。切换到邀请或退回直连时按各自的期限重新排队。
+    /// Tracker、DHT、PEX 和显式地址共用直连排队时间。切换到邀请或退回直连时按各自的期限重新排队。
     /// 重复通告不重复入队，候选消失或已在拨号时从队列删除。
     pub(super) fn refresh(&mut self, entries: impl Iterator<Item = Entry>) {
         let mut pending: HashMap<_, _> = entries.map(|e| (e.key, e)).collect();
         for queue in &mut self.queues {
             queue.retain(|old| {
-                let Some(next) = pending.get_mut(&old.key) else {
+                let Some(next) = pending.get(&old.key) else {
                     return false;
                 };
                 if old.priority != next.priority {
-                    if old.priority != Priority::Invited && next.priority != Priority::Invited {
-                        next.at = old.at;
-                    }
                     return false;
                 }
                 pending.remove(&old.key);
@@ -124,19 +118,19 @@ mod tests {
     }
 
     #[test]
-    fn new_pex_promotes_existing_tracker_candidate_once_without_losing_its_place() {
+    fn rediscovery_preserves_original_order_without_duplicates() {
         let mut queue = Schedule::default();
         let start = Instant::now();
         let now = start + Duration::from_secs(47);
         let first = entry(1, start, Ordinary);
         let target = entry(2, start, Ordinary);
         queue.refresh([first, target].into_iter());
-        let promoted = entry(2, now, Priority::new(false, true, false));
+        let rediscovered = entry(2, now, Ordinary);
         for _ in 0..2 {
-            queue.refresh([first, promoted].into_iter());
+            queue.refresh([first, rediscovered].into_iter());
         }
-        assert_eq!(take(&mut queue, now), entry(2, start, Pex));
         assert_eq!(take(&mut queue, now), first);
+        assert_eq!(take(&mut queue, now), target);
         assert_eq!(queue.first(now), None);
     }
 
@@ -149,10 +143,9 @@ mod tests {
         let mut batch = Vec::new();
         for i in 2..6 {
             batch.push(entry(i, now, Ordinary));
-            batch.push(entry(i + 10, now, Pex));
             batch.push(entry(i + 20, now, Invited));
         }
-        for priority in [Invited, Pex, Ordinary].into_iter().cycle().take(12) {
+        for priority in [Invited, Ordinary].into_iter().cycle().take(8) {
             // 每次只放行一条，期间刷新完整候选快照。只查询不应提前消耗优先级。
             queue.refresh(batch.iter().rev().copied());
             let first = queue.first(now).unwrap();
@@ -186,13 +179,13 @@ mod tests {
         let later = now + Duration::from_secs(30);
         let early = now + Duration::from_secs(5);
         let ordinary = entry(1, early, Ordinary);
-        let retry = entry(2, later, Priority::new(false, true, true));
+        let retry = entry(2, later, Priority::from_invitation(false));
         assert_eq!(retry.priority, Ordinary);
         queue.refresh([ordinary, retry].into_iter());
-        let invite = entry(2, later, Priority::new(true, true, true));
+        let invite = entry(2, later, Priority::from_invitation(true));
         assert_eq!(invite.priority, Invited);
-        queue.refresh([ordinary, invite, entry(3, now, Pex)].into_iter());
-        assert_eq!(take(&mut queue, now).key, entry(3, now, Pex).key);
+        queue.refresh([ordinary, invite, entry(3, now, Ordinary)].into_iter());
+        assert_eq!(take(&mut queue, now).key, entry(3, now, Ordinary).key);
         assert_eq!(queue.first(now), Some(ordinary));
         assert_eq!(take(&mut queue, early), ordinary);
         assert_eq!(queue.first(early), Some(invite));
@@ -206,7 +199,14 @@ mod tests {
         let now = start + Duration::from_secs(2);
         let mut other_swarm = entry(1, start, Ordinary);
         other_swarm.key.0 = Swarm::V2;
-        queue.refresh([entry(1, start, Pex), entry(2, start, Pex), other_swarm].into_iter());
+        queue.refresh(
+            [
+                entry(1, start, Ordinary),
+                entry(2, start, Ordinary),
+                other_swarm,
+            ]
+            .into_iter(),
+        );
         queue.refresh([entry(1, now, Ordinary), other_swarm].into_iter());
         assert_eq!(take(&mut queue, now), entry(1, start, Ordinary));
         assert_eq!(take(&mut queue, now), other_swarm);
