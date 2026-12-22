@@ -59,6 +59,7 @@ pub struct SessionView {
     pub windows: WindowUsage,
     pub network: network::Usage,
     pub bt_traffic: crate::BtTraffic,
+    pub bt_quality: Box<crate::bt::quality::Snapshot>,
     pub control_download: ControlUsage,
     pub control_upload: ControlUsage,
 }

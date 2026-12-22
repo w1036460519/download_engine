@@ -18,6 +18,7 @@ pub mod pex;
 mod pieces;
 mod proof;
 mod proof_upload;
+pub mod quality;
 mod session;
 pub mod tracker;
 mod upload;

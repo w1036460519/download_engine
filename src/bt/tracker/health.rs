@@ -212,7 +212,50 @@ impl Sample {
 }
 
 /// 同一 URL 在不同寻址版本下分别计量，站点编号从 1 开始。
-type Samples = BTreeMap<(Swarm, usize), Arc<Mutex<Sample>>>;
+#[derive(Default)]
+struct Samples {
+    // 空列表也要保留任务的寻址版本，不能从已有站点的统计反推。
+    enabled: [bool; 2],
+    rows: BTreeMap<(Swarm, usize), Arc<Mutex<Sample>>>,
+}
+
+impl Samples {
+    fn enable(&mut self, swarms: [bool; 2], count: usize) {
+        for (slot, swarm) in [Swarm::V1, Swarm::V2].into_iter().enumerate() {
+            if swarms[slot] && !self.enabled[slot] {
+                self.enabled[slot] = true;
+                for index in 1..=count {
+                    self.get_or_create(swarm, index);
+                }
+            }
+        }
+    }
+
+    fn get_or_create(&mut self, swarm: Swarm, index: usize) -> &Arc<Mutex<Sample>> {
+        self.rows.entry((swarm, index)).or_insert_with(|| {
+            Arc::new(Mutex::new(Sample {
+                meter: Meter::default(),
+                status: TrackerStatus {
+                    index,
+                    swarm,
+                    state: Reachability::Unchecked,
+                    peers: 0,
+                    elapsed_ms: None,
+                    next_at_ms: None,
+                    in_flight: false,
+                    consecutive_failures: 0,
+                    requests: 0,
+                    successes: 0,
+                    failures: 0,
+                    timeouts: 0,
+                    peers_received: 0,
+                    peers_accepted: 0,
+                    traffic: Default::default(),
+                },
+            }))
+        })
+    }
+}
 
 /// 任务级 Tracker 配置与统计。任务暂停时仍可查询，活动会话共享同一份配置。
 pub(crate) struct Plan {
@@ -306,6 +349,8 @@ impl Plan {
             .take(MAX_TRACKERS)
             .map(|site| (site.key, [site.v1, site.v2]))
             .collect();
+        let mut samples = self.samples.lock().unwrap();
+        samples.enabled = swarms;
         for (i, url) in self.options.borrow().urls.iter().enumerate() {
             let index = i + 1;
             let previous = history.remove(&tracker_key(url)).unwrap_or_default();
@@ -313,7 +358,7 @@ impl Plan {
                 if !swarms[slot] {
                     continue;
                 }
-                let sample = self.sample(swarm, index);
+                let sample = samples.get_or_create(swarm, index);
                 if let Some(mut status) = previous[slot] {
                     status.index = index;
                     status.swarm = swarm;
@@ -324,34 +369,18 @@ impl Plan {
         }
     }
 
-    /// 按寻址版本和站点编号获取共享统计，首次访问时创建。
+    /// 磁链可能只携带一个哈希。绑定完成后按已验证的种子补齐另一种寻址版本。
+    pub(crate) fn promote(&self, swarms: [bool; 2]) {
+        let mut samples = self.samples.lock().unwrap();
+        let count = self.options.borrow().urls.len();
+        samples.enable(swarms, count);
+    }
+
     pub(super) fn sample(&self, swarm: Swarm, index: usize) -> Arc<Mutex<Sample>> {
         self.samples
             .lock()
             .unwrap()
-            .entry((swarm, index))
-            .or_insert_with(|| {
-                Arc::new(Mutex::new(Sample {
-                    meter: Meter::default(),
-                    status: TrackerStatus {
-                        index,
-                        swarm,
-                        state: Reachability::Unchecked,
-                        peers: 0,
-                        elapsed_ms: None,
-                        next_at_ms: None,
-                        in_flight: false,
-                        consecutive_failures: 0,
-                        requests: 0,
-                        successes: 0,
-                        failures: 0,
-                        timeouts: 0,
-                        peers_received: 0,
-                        peers_accepted: 0,
-                        traffic: Default::default(),
-                    },
-                }))
-            })
+            .get_or_create(swarm, index)
             .clone()
     }
 
@@ -360,6 +389,7 @@ impl Plan {
         self.samples
             .lock()
             .unwrap()
+            .rows
             .values()
             .map(|s| s.lock().unwrap().snapshot())
             .collect()
@@ -372,7 +402,7 @@ impl Plan {
 
     /// 换网后重置可达性和等待期限，保留累计次数与流量。
     pub(crate) fn network_changed(&self) {
-        for sample in self.samples.lock().unwrap().values() {
+        for sample in self.samples.lock().unwrap().rows.values() {
             let mut sample = sample.lock().unwrap();
             let status = &mut sample.status;
             status.next_at_ms = None;
@@ -479,13 +509,19 @@ impl Plan {
         if result.added > 0 || result.announce_after_complete != options.announce {
             options.announce = result.announce_after_complete;
             self.save(h, id, &options).await?;
-            let versions: HashSet<_> = self.samples.lock().unwrap().keys().map(|x| x.0).collect();
-            for swarm in versions {
-                for index in 1..=options.urls.len() {
-                    self.sample(swarm, index);
+            // 发布配置前一次性补齐新增行。与磁链绑定共用同一把锁，避免漏掉 Hybrid 的另一行。
+            {
+                let mut samples = self.samples.lock().unwrap();
+                let first = result.total - result.added + 1;
+                for (slot, swarm) in [Swarm::V1, Swarm::V2].into_iter().enumerate() {
+                    if samples.enabled[slot] {
+                        for index in first..=result.total {
+                            samples.get_or_create(swarm, index);
+                        }
+                    }
                 }
+                self.options.send_replace(options);
             }
-            self.options.send_replace(options);
             h.network().wake_discovery();
         }
         Ok(result)
@@ -515,7 +551,9 @@ impl Registry {
     }
     /// 移除托管配置，活动注册由会话在释放时清理。
     pub(crate) fn forget(&self, id: TaskId) {
-        self.0.lock().unwrap().managed.remove(&id);
+        let mut records = self.0.lock().unwrap();
+        records.managed.remove(&id);
+        crate::task::registry::trim(&mut records.managed);
     }
     /// 原子检查并占用注册键。重复注册返回繁忙，保留原会话。
     pub(super) fn register(
@@ -539,7 +577,9 @@ impl Registry {
     }
     /// 释放活动注册，保留托管配置供任务继续时使用。
     pub(super) fn remove(&self, key: Registration) {
-        self.0.lock().unwrap().active.remove(&key);
+        let mut records = self.0.lock().unwrap();
+        records.active.remove(&key);
+        crate::task::registry::trim(&mut records.active);
     }
 }
 
@@ -606,6 +646,19 @@ mod tests {
     }
 
     #[test]
+    fn verified_hybrid_promotes_the_missing_swarm_without_resetting_history() {
+        let plan = plan(&[A]);
+        plan.restore(vec![], [true, false]);
+        plan.sample(Swarm::V1, 1).lock().unwrap().status.requests = 3;
+        plan.promote([true, true]);
+        plan.promote([true, true]);
+        let statuses = plan.snapshot();
+        assert_eq!(statuses.len(), 2);
+        assert_eq!((statuses[0].swarm, statuses[0].requests), (Swarm::V1, 3));
+        assert_eq!((statuses[1].swarm, statuses[1].requests), (Swarm::V2, 0));
+    }
+
+    #[test]
     fn legacy_resume_preserves_policy_and_only_restores_enabled_swarm() {
         let old = plan(&[A]);
         old.sample(Swarm::V1, 1).lock().unwrap().status.requests = 5;
@@ -622,5 +675,28 @@ mod tests {
         let statuses = current.snapshot();
         assert_eq!(statuses.len(), 1);
         assert_eq!((statuses[0].swarm, statuses[0].requests), (Swarm::V2, 9));
+    }
+
+    #[test]
+    fn unregistering_tasks_releases_plans_and_trims_both_indexes() {
+        let registry = Registry::default();
+        let plan = Plan::unmanaged(false);
+        for i in 0..4096 {
+            let id = TaskId(1, i);
+            registry.install(id, plan.clone());
+            registry
+                .register((id, Some(Swarm::V1)), 1, plan.clone())
+                .unwrap();
+        }
+        assert_eq!(Arc::strong_count(&plan), 8193);
+        for i in 0..4096 {
+            let id = TaskId(1, i);
+            registry.forget(id);
+            registry.remove((id, Some(Swarm::V1)));
+        }
+        let records = registry.0.lock().unwrap();
+        assert_eq!(Arc::strong_count(&plan), 1);
+        assert!(records.managed.is_empty() && records.active.is_empty());
+        assert!(records.managed.capacity() <= 32 && records.active.capacity() <= 32);
     }
 }

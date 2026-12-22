@@ -25,6 +25,10 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     type Data: Send;
     type Socket: Send;
     fn path(&self) -> Path;
+    /// Hybrid 任务的两种出站寻址版本分别计入候选额度。
+    fn registration(&self) -> super::Registration {
+        super::Registration::Standard
+    }
     /// 一次性的会合授权不复用普通直连的失败记录，仍走统一的拨号与容量检查。
     fn coordinated(&self) -> bool {
         false
@@ -32,11 +36,15 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     fn dial(
         &self,
         address: SocketAddr,
-    ) -> impl Future<Output = Result<Self::Socket, Failure>> + Send;
-    type Error: From<NetworkError>;
+    ) -> impl Future<Output = Result<Self::Socket, Self::Error>> + Send;
+    type Error: From<NetworkError> + Copy + Send;
     const CANCELLED: Self::Error;
     const TIMEOUT: Self::Error;
+    // 连接池只接收通用分类。独占拨号的调用方可同时取回具体错误。
     fn failure(e: Self::Error) -> Failure;
+    fn report(error: Self::Error) -> Self::Error {
+        NetworkError::Failed(Self::failure(error)).into()
+    }
     // 仅在首次出站握手失败后允许协议选择另一种握手。重拨仍须经过相同的通道准入。
     fn fallback(&self, _error: &Self::Error) -> Option<Self>
     where
@@ -57,11 +65,20 @@ struct Socket<S, T> {
     stream: S,
     data: T,
 }
+// 外层准入超时可能先于协议 Future 返回。已经建立传输时不得再当成地址不可达。
+#[derive(Clone, Copy)]
+enum Phase<E> {
+    Pending,
+    Dialing,
+    Handshake,
+    Failed(E),
+}
+
 struct Connector<P: Protocol> {
     address: SocketAddr,
     protocol: P,
     socket: Mutex<Option<Socket<P::Socket, P::Data>>>,
-    fallback: Mutex<Option<P>>, // 仅携带下一次的协议参数，不保留旧套接字或加密状态
+    phase: Mutex<Phase<P::Error>>,
 }
 
 fn handshake(endpoint: Endpoint) -> Handshake {
@@ -69,6 +86,62 @@ fn handshake(endpoint: Endpoint) -> Handshake {
         endpoint,
         node: None,
         streams: NonZeroUsize::MIN,
+    }
+}
+
+impl<P: Protocol> Connector<P> {
+    fn failed(&self, error: P::Error) -> Failure {
+        *self.phase.lock().unwrap() = Phase::Failed(error);
+        P::failure(error)
+    }
+
+    async fn open(
+        self: &Arc<Self>,
+        main: &ChannelLease,
+        deadline: Instant,
+    ) -> Result<ConnectionId, P::Error> {
+        // 等待会合应答时不占拨号名额。应答到达恰遇本机额度用尽时，最多等一个
+        // 拨号滑窗加调度余量。仅重试尚未进入传输驱动的准入，不重复使用已发的 SYN。
+        let until = deadline.min(Instant::now() + Duration::from_millis(1100));
+        let mut delay = Duration::from_millis(25);
+        let result = loop {
+            let attempt = main.connect(self.clone(), None).await;
+            if !matches!(attempt, Err(NetworkError::Capacity))
+                || !self.protocol.coordinated()
+                || !matches!(*self.phase.lock().unwrap(), Phase::Pending)
+            {
+                break attempt;
+            }
+            let retry = main
+                .slot
+                .net
+                .dial_retry()
+                .unwrap_or_else(|| Instant::now() + delay);
+            if retry >= until {
+                break attempt;
+            }
+            tokio::select! {
+                biased;
+                _ = main.cancelled() => return Err(P::CANCELLED),
+                _ = tokio::time::sleep_until(retry) => {}
+            }
+            if Instant::now() >= until {
+                break attempt;
+            }
+            delay = (delay * 2).min(Duration::from_millis(200));
+        };
+        result.map_err(|error| {
+            match (error, *self.phase.lock().unwrap()) {
+                (NetworkError::Failed(_), Phase::Failed(detail)) => P::report(detail),
+                // 还未进入拨号的等待不能累计对端失败，也不能触发协调。
+                (NetworkError::Failed(Failure::Timeout), Phase::Pending) => {
+                    NetworkError::Capacity.into()
+                }
+                (NetworkError::Failed(Failure::Timeout), Phase::Handshake) => P::TIMEOUT,
+                // 准入层撤销、过期或容量不足时保留它自己的判定。
+                _ => error.into(),
+            }
+        })
     }
 }
 
@@ -82,17 +155,20 @@ impl<P: Protocol> Transport for Connector<P> {
                 || plan.route.path != self.protocol.path()
                 || plan.route.address != self.address
             {
-                return Err(Failure::Refused);
+                return Err(self.failed(NetworkError::Policy.into()));
             }
-            let mut stream = self.protocol.dial(self.address).await?;
+            *self.phase.lock().unwrap() = Phase::Dialing;
+            let mut stream = self
+                .protocol
+                .dial(self.address)
+                .await
+                .map_err(|e| self.failed(e))?;
+            *self.phase.lock().unwrap() = Phase::Handshake;
             let data = self
                 .protocol
                 .exchange(&mut stream, false, plan.deadline)
                 .await
-                .map_err(|e| {
-                    *self.fallback.lock().unwrap() = self.protocol.fallback(&e);
-                    P::failure(e)
-                })?;
+                .map_err(|e| self.failed(e))?;
             if plan.cancel.is_cancelled() {
                 return Err(Failure::Revoked);
             }
@@ -150,9 +226,10 @@ async fn register<'a>(
     phase: crate::controller::SourcePhase,
     direction: Direction,
     spec: SourceSpec,
+    kind: super::Registration,
 ) -> Result<(ChannelLease, IncomingSource<'a>), NetworkError> {
     let temporary = spec.scope & (1 | COORDINATED) != 0;
-    let source = h.register_at(id, phase, spec).await?;
+    let source = h.register_at(id, phase, spec, kind).await?;
     let provisional = IncomingSource(network, temporary.then_some(source));
     Ok((h.channel(source, direction).await?, provisional))
 }
@@ -199,6 +276,7 @@ impl Admission {
                 private: false,
                 invitation: None,
             },
+            super::Registration::Standard,
         )
         .await?;
         let expected = self.permit.id();
@@ -206,7 +284,7 @@ impl Admission {
             return Err(NetworkError::Stale);
         }
         Ok(Link {
-            source: main.0.source,
+            source: main.slot.source,
             main,
             direction,
             up: None,
@@ -256,9 +334,14 @@ impl<S> Target<S> {
                 private: phase == crate::controller::SourcePhase::PrivateTracker,
                 invitation: None,
             },
+            if incoming.is_some() {
+                super::Registration::Standard
+            } else {
+                protocol.registration()
+            },
         )
         .await?;
-        let source = main.0.source;
+        let source = main.slot.source;
         let (stream, data) = if let Some((mut stream, permit)) = incoming {
             let revoked = permit.cancellation();
             let until = permit.deadline().min(Instant::now() + idle);
@@ -279,17 +362,17 @@ impl<S> Target<S> {
                     address,
                     protocol,
                     socket: Mutex::new(None),
-                    fallback: Mutex::new(None),
+                    phase: Mutex::new(Phase::Pending),
                 })
             };
             let mut connector = make(protocol);
-            let id = match main.connect(connector.clone(), None).await {
-                Err(e @ NetworkError::Failed(Failure::Refused)) => {
-                    let next = connector.fallback.lock().unwrap().take().ok_or(e)?;
+            let id = match connector.open(&main, deadline).await {
+                Err(e) => {
+                    let next = connector.protocol.fallback(&e).ok_or(e)?;
                     connector = make(next);
-                    main.connect(connector.clone(), None).await?
+                    connector.open(&main, deadline).await?
                 }
-                result => result?,
+                Ok(id) => id,
             };
             let result = connector
                 .socket

@@ -4,6 +4,7 @@ use super::{
     Unit,
     database::{decode, encode},
     layout::OwnedFile,
+    retired::RetiredParts,
 };
 use crate::{Error, TaskId, controller::OperationId};
 use rusqlite::{OptionalExtension, params};
@@ -215,6 +216,11 @@ impl Database {
             }
         }
         let legacy = (!replace && !manifest.indexed_parts).then(|| file.clone());
+        let retired = legacy
+            .as_ref()
+            .map(|old| RetiredParts::capture(id, old))
+            .transpose()
+            .map_err(RecoveryError::output)?;
         if !replace && legacy.is_none() && missing.is_empty() {
             return Ok(());
         }
@@ -278,7 +284,9 @@ impl Database {
                 "UPDATE tasks SET state=?1 WHERE id=?2",
                 params![encode(state)?, id.1],
             )?;
+            let pending = retired.map(|item| item.enqueue(&tx)).transpose()?;
             tx.commit()?;
+            self.clean_retired_parts(pending);
             Ok(())
         })();
         if result.is_err() {
@@ -292,9 +300,6 @@ impl Database {
                     let _ = file.unlink_empty();
                 }
             }
-        } else if let Some(old) = legacy {
-            // 事务提交后才清理旧文件。身份变化时严禁删除替换物。
-            let _ = old.unlink();
         }
         result
     }

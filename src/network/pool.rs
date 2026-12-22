@@ -46,13 +46,17 @@ pub(super) struct Admission {
 /// 任务通道引用。托管 BT 会话可以暂停并保留连接，删除或关闭仍需等待全部引用释放。
 #[derive(Clone)]
 #[must_use]
-pub struct ChannelLease(pub(super) Arc<Grant>);
+pub struct ChannelLease {
+    // 反向上传未能抢到第二个槽位时，完成后的会话可原位接管原槽位。
+    // 旧下载副本仍持有已撤销的令牌，不能获得新方向的使用权。
+    pub(super) slot: Arc<Grant>,
+    pub(super) direction: Direction,
+    cancel: CancellationToken,
+}
 pub(super) struct Grant {
     pub net: Network,
     pub id: u64,
     pub source: Source,
-    pub direction: Direction,
-    pub cancel: CancellationToken,
 }
 impl Drop for Grant {
     fn drop(&mut self) {
@@ -71,19 +75,33 @@ impl Drop for Grant {
     }
 }
 impl ChannelLease {
+    /// 只接管控制器已按分享策略转向的托管 BT 流，不自行授权，也不产生新连接。
+    pub(crate) fn completed_bt_upload(&self) -> Option<Self> {
+        if self.direction != Direction::Download || self.slot.source.protocol != Protocol::Bt {
+            return None;
+        }
+        let state = self.slot.net.inner.lock().unwrap();
+        let stream = state.streams.get(&self.slot.id)?;
+        (stream.direction == Direction::Upload && !stream.cancel.is_cancelled()).then(|| Self {
+            slot: self.slot.clone(),
+            direction: Direction::Upload,
+            cancel: stream.cancel.clone(),
+        })
+    }
+
     /// 托管 BT 会话在开始收发正文前登记。未完成握手的连接和底层独立调用仍随暂停关闭。
     pub(crate) fn retain_bt(&self) -> Result<tokio::sync::watch::Receiver<bool>> {
-        let mut state = self.0.net.inner.lock().unwrap();
-        if self.0.source.protocol != Protocol::Bt || self.is_cancelled() {
+        let mut state = self.slot.net.inner.lock().unwrap();
+        if self.slot.source.protocol != Protocol::Bt || self.is_cancelled() {
             return Err(NetworkError::Stale);
         }
         let id = state
             .streams
-            .get(&self.0.id)
+            .get(&self.slot.id)
             .and_then(|s| s.connection)
             .ok_or(NetworkError::Stale)?;
         let link = state.live.get_mut(&id).ok_or(NetworkError::Stale)?;
-        if link.source != self.0.source || link.pause.is_some() {
+        if link.source != self.slot.source || link.pause.is_some() {
             return Err(NetworkError::Policy);
         }
         let (tx, rx) = tokio::sync::watch::channel(false);
@@ -92,40 +110,44 @@ impl ChannelLease {
     }
 
     pub(crate) fn wake_discovery(&self) {
-        self.0.net.wake_discovery();
+        self.slot.net.wake_discovery();
     }
 
     // 只有已握手的下载通道能登记来源提示。撤销令牌不持有连接或传输名额。
     pub(crate) fn ed2k_hints(&self) -> Result<CancellationToken> {
-        let mut state = self.0.net.inner.lock().unwrap();
-        if self.0.direction != Direction::Download
-            || self.0.source.protocol != Protocol::Ed2k
+        let mut state = self.slot.net.inner.lock().unwrap();
+        if self.direction != Direction::Download
+            || self.slot.source.protocol != Protocol::Ed2k
             || self.is_cancelled()
             || !state
                 .streams
-                .get(&self.0.id)
+                .get(&self.slot.id)
                 .is_some_and(|s| s.connection.is_some())
         {
             return Err(NetworkError::Stale);
         }
-        Ok(state.hints.entry(self.0.source.task).or_default().clone())
+        Ok(state
+            .hints
+            .entry(self.slot.source.task)
+            .or_default()
+            .clone())
     }
 
     // P2P 的两个方向使用同一个套接字。上传先通过控制器的独立授权，再绑定到指定物理连接。
     // 该连接由驱动独占，普通复用仍然只有一个入口，不能让其他会话接管套接字。
     pub(crate) fn join_download(&self, download: &Self) -> Result<()> {
-        if !Arc::ptr_eq(&self.0.net.inner, &download.0.net.inner)
-            || self.0.source != download.0.source
-            || self.0.source.protocol == Protocol::Http
-            || self.0.direction != Direction::Upload
-            || download.0.direction != Direction::Download
+        if !Arc::ptr_eq(&self.slot.net.inner, &download.slot.net.inner)
+            || self.slot.source != download.slot.source
+            || self.slot.source.protocol == Protocol::Http
+            || self.direction != Direction::Upload
+            || download.direction != Direction::Download
         {
             return Err(NetworkError::Policy);
         }
-        let mut s = self.0.net.inner.lock().unwrap();
+        let mut s = self.slot.net.inner.lock().unwrap();
         let id = s
             .streams
-            .get(&download.0.id)
+            .get(&download.slot.id)
             .and_then(|u| u.connection)
             .ok_or(NetworkError::Stale)?;
         if self.is_cancelled() || download.is_cancelled() || !s.live.contains_key(&id) {
@@ -133,12 +155,15 @@ impl ChannelLease {
         }
         if s.limits()?.streams_per_connection < 2
             || s.streams.values().any(|u| {
-                u.id != download.0.id && u.connection == Some(id) && !u.cancel.is_cancelled()
+                u.id != download.slot.id && u.connection == Some(id) && !u.cancel.is_cancelled()
             })
         {
             return Err(NetworkError::Capacity);
         }
-        let stream = s.streams.get_mut(&self.0.id).ok_or(NetworkError::Stale)?;
+        let stream = s
+            .streams
+            .get_mut(&self.slot.id)
+            .ok_or(NetworkError::Stale)?;
         if stream.attempt.is_some() || stream.connection.is_some() {
             return Err(NetworkError::Stale);
         }
@@ -148,25 +173,25 @@ impl ChannelLease {
 
     /// 获取当前物理连接编号。未连接、取消或已断开时返回 None。
     pub fn connection(&self) -> Option<ConnectionId> {
-        let s = self.0.net.inner.lock().unwrap();
+        let s = self.slot.net.inner.lock().unwrap();
         s.streams
-            .get(&self.0.id)
+            .get(&self.slot.id)
             .and_then(|u| u.connection)
             .filter(|id| s.live.contains_key(id) && !self.is_cancelled())
     }
     /// 检查当前任务使用权是否已失效。
     pub fn is_cancelled(&self) -> bool {
-        self.0.cancel.is_cancelled()
+        self.cancel.is_cancelled()
     }
     /// 等待撤销通知，之后驱动应停止本流并释放所有引用。
     pub async fn cancelled(&self) {
-        self.0.cancel.cancelled().await
+        self.cancel.cancelled().await
     }
     /// 关联同一控制器、任务和方向的正文名额，自动套用 Peer 限速。名额随通道一起撤销。
     pub fn bind(&self, mut lease: Lease) -> Result<Lease> {
-        if !lease.pool.same(&self.0.net.pool)
-            || lease.run.task_id() != self.0.source.task
-            || lease.run.downloading() != (self.0.direction == Direction::Download)
+        if !lease.pool.same(&self.slot.net.pool)
+            || lease.run.task_id() != self.slot.source.task
+            || lease.run.downloading() != (self.direction == Direction::Download)
             || lease.is_cancelled()
             || self.connection().is_none()
         {
@@ -174,7 +199,7 @@ impl ChannelLease {
         }
         lease
             .run
-            .bind_channel(self.clone(), self.0.source.peer.map(|p| p.id))?;
+            .bind_channel(self.clone(), self.slot.source.peer.map(|p| p.id))?;
         Ok(lease)
     }
 }
@@ -217,15 +242,18 @@ impl Incoming {
         handshake: Handshake,
         direct: Path,
     ) -> Result<ConnectionId> {
-        if !Arc::ptr_eq(&self.net.inner, &channel.0.net.inner) {
+        if !Arc::ptr_eq(&self.net.inner, &channel.slot.net.inner) {
             return Err(NetworkError::Stale);
         }
         let mut s = self.net.inner.lock().unwrap();
         s.sweep();
         let a = s.incoming.get(&self.id).ok_or(NetworkError::Stale)?;
-        let source = channel.0.source;
-        let u = s.streams.get(&channel.0.id).ok_or(NetworkError::Stale)?;
-        if u.cancel.is_cancelled() || a.callback.is_some() && a.callback != u.attempt {
+        let source = channel.slot.source;
+        let u = s.streams.get(&channel.slot.id).ok_or(NetworkError::Stale)?;
+        if channel.is_cancelled()
+            || u.cancel.is_cancelled()
+            || a.callback.is_some() && a.callback != u.attempt
+        {
             return Err(NetworkError::Stale);
         }
         let b = s.sources.get(&source).ok_or(NetworkError::Stale)?;
@@ -280,7 +308,7 @@ impl Incoming {
             capacity: handshake.streams.get(),
             cancel: a.cancel,
         };
-        s.publish(self.id, c, pending, channel.0.id);
+        s.publish(self.id, c, pending, channel.slot.id);
         Ok(self.id)
     }
 }
@@ -347,13 +375,15 @@ impl Network {
             },
         );
         drop(s);
-        let channel = ChannelLease(Arc::new(Grant {
-            net: self.clone(),
-            id,
-            source,
+        let channel = ChannelLease {
+            slot: Arc::new(Grant {
+                net: self.clone(),
+                id,
+                source,
+            }),
             direction,
             cancel,
-        }));
+        };
         if let Some(main) = download {
             channel.join_download(main)?;
         }

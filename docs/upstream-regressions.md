@@ -100,8 +100,16 @@
 | 两端同时发送 SYN，或先收到 STATE 后才收到对方的 SYN | [传输回归](../src/network/utp/punch/tests.rs)检查双方只保留一条通道、编号回绕、非授权源和取消回收。另用独立 libtorrent 进程交换带 MSE 的 49,191 字节样本，正常与乱序场景均双向核对内容。 |
 | 双方同时结束，正文已经确认，空 FIN 的确认仍可能丢失 | [交叉关闭回归](../src/network/utp/punch/tests.rs)核对有序 FIN、正文确认与末次 ACK 重放。曾在 28 轮互通里出现 2 次收尾超时，修复后 28 轮通过。 |
 | B 也可能持有数据，使任务完成不能证明 A 通过 C 获得正文 | [三个独立内核](../tests/bt/runtime/three_peers.rs)确认 A 与 C 完成握手后先让 B 离线，最后才让 C 从样本端读取数据。分别验证 TCP 直连和 BEP 55 协调的 µTP。 |
+| 等待 B 期间其他任务用完本秒拨号额度，CONNECT 到达后立即被本机拒绝 | [拨号准入测试](../tests/bt/runtime/holepunch.rs)让两次普通拨号恰好用完每秒两个名额。仅对尚未进入驱动的会合等待至多 1.1 秒，重查同一通道的限制。限时内禁网不得发送 SYN。 |
+| B 回复前后其他 Tracker、DHT 和直连争用拨号名额 | [会合登记](../src/bt/pex/punch.rs)到[驱动取得拨号许可](../src/bt/connect.rs)期间，[发现请求](../src/network/discovery.rs)和[普通 Peer](../src/runtime/bittorrent/peers.rs)扣除同任务当前等待数。无固定配额，其他任务仍可使用空位。真实验收须按轮次核对 CONNECT 后有无 SYN，容量不足单列。 |
+| 已绑定任务删除时按暂停处理，保存 Tracker 断点返回 Conflict、Missing | [暂停刷新](../src/runtime/bittorrent/driver.rs)先确认任务仍存在且未处于删除流程。只有核实删除后才能忽略对应回执，普通写入错误仍可见。 |
+| 多个同地址客户端声明相同监听端口，或在排队后撤回端口 | [B 的端点处理](../src/bt/pex/punch/relay.rs)优先采用 µTP 实际映射，拒绝相同可信度的歧义。用[真实套接字](../tests/bt/runtime/holepunch_relay.rs)验证撤销两侧排队中的 CONNECT，端口更新后允许新的请求。已交给操作系统的帧无法收回。 |
+| 重复 STATE 抢先确定连接方向，或旧方向 RESET 先于合法 SYN | [交叉拨号回归](../src/network/utp/punch/tests.rs)固定一次 100 毫秒仲裁窗口。先到的重复控制包不能延长等待，普通单向拨号不经过此逻辑。 |
+| A 和 C 都握手成功，C 从下载切换到做种时失去上传连接 | [独立 libtorrent 充当 B](../tests/bt/runtime/libtorrent_broker.rs)，先断开 B 再交付内容。只剩一个流名额时由控制器重新授权上传，[复测控制帧排队与禁分享](../tests/bt/runtime/peer_lifecycle.rs)。[多个会话同时提交完成](../tests/bt/metadata.rs)时，仅在同一任务已完成后接受过期回执。 |
 
-本地回环使用受控的直接连接失败。独立 libtorrent 对照仅验证交叉拨号与数据传输。上述结果均不能推断公网 NAT 成功率。
+[libtorrent #5981](https://github.com/arvidn/libtorrent/issues/5981#issuecomment-779777975)与 [anacrolix #857](https://github.com/anacrolix/torrent/issues/857#issuecomment-1676281443)提示，发现地址和有共同在线引荐方是两个条件。结合 [BEP 11](https://www.bittorrent.org/beps/bep_0011.html) 与 [libtorrent 的应答代码](https://github.com/arvidn/libtorrent/blob/v2.1.3/src/bt_peer_connection.cpp#L1457-L1625)，应记录 B 的连接类型，不能假设它看到的 TCP 源端口就是 A 的 UDP 映射。返回 2 也可能代替非法端点错误，单凭这个码不能推断 NAT 类型。
+
+[libtorrent #6331](https://github.com/arvidn/libtorrent/issues/6331#issuecomment-885966150)建议对照三端日志和网络拓扑。[Transmission #3705](https://github.com/transmission/transmission/issues/3705)包含不同网络和角色的实测讨论。[anacrolix 更新记录](https://github.com/anacrolix/torrent/blob/master/CHANGELOG.md)也区分打洞阶段。本内核分别记录请求写出、应答、SYN、身份握手、同连接交付首个有效片。回环中直连失败由测试条件保证，不能推断公网 NAT 成功率。
 
 ## B5.5 µTP 双向传输
 
@@ -456,6 +464,27 @@ cargo test --offline --locked --release --no-run --test bt --test ed2k --test ne
 前两项的[测试准备](../tests/mixed.rs)还会在进程内构造整个 ED2K 分片，结束时整文件读回校验。第三项的数据量和准备步骤不同，不能通过三组峰值之差来推断调度层开销。
 
 RSS 包含测试框架、运行库和分配器保留的空间。这里的轮数是顺序重连次数，无法换算为单个并发连接的开销。此结果不排除长时间运行中的缓慢增长。后续 T2 需单独采样并发大文件、长时间上下行混跑、空闲回落和真实客户端互通，结合进程内存趋势、系统套接字、文件描述符和内核用量一起判断。
+
+### 多任务与并发连接的回收
+
+沿用上文对未收齐数据、换网和连接容量的检查，进程用量和内核占用分别取样。[原生库压力测试](../native/README.md#本机资源验收)覆盖批量建删、回环传输、做种与禁网。以下回归不要求访问公网。
+
+| 回归 | 边界 |
+| --- | --- |
+| [任务注册和并发恢复](../src/task/registry/tests.rs) | 最后一个句柄释放就移除弱引用。保留句柄、并发恢复、同编号旧实例迟到析构均不会丢掉新实例。批量删除后收缩任务、限速与 Tracker 索引。 |
+| [Peer 退避](../src/runtime/bittorrent/peers.rs) | 候选多次轮换后，迟到的旧结果不能把历史表撑过来源上限，也不能挤掉当前候选的冷却时间。 |
+| [BT 连接复用](../tests/bt/runtime/peer_lifecycle.rs) | 在同一连接上反复撤消部分正文和暂停做种。复用期间收回请求窗口，换网时回收旧来源和连接。 |
+| [ED2K 上传与备用接管](../tests/ed2k/runtime/lifecycle.rs) | 不相关、忽略或拒绝的控制消息不延长上传空闲期限。三个 Peer 并行时，半块超时交给备用连接，暂停取消请求和排位，未校验正文不计入进度。 |
+| [连接池换网](../tests/network/churn.rs) | 四个任务按每秒 20 次拨号逐步填满 128 个名额。开启回调预留时普通连接只用 126 个。更换网络后旧一代名额全部可用。 |
+
+```sh
+KERNEL_CHURN_ROUNDS=4320 cargo test --locked --test bt one_peer_recycles_windows
+KERNEL_CHURN_ROUNDS=512 cargo test --locked --test bt network_rotations_reclaim
+KERNEL_CHURN_ROUNDS=1024 cargo test --locked --test ed2k runtime::lifecycle
+KERNEL_CHURN_ROUNDS=512 cargo test --locked --test network full_pool
+```
+
+BT 和 ED2K 使用回环 TCP 并推进 Tokio 时钟。连接池使用内存驱动。虚拟时长只验证定时和资源生命周期，真实运行时长另由原生库压测记录。
 
 ## 既有管理问题的复核
 

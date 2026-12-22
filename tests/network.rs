@@ -9,6 +9,8 @@ mod limits;
 mod races;
 #[path = "network/routes.rs"]
 mod routes;
+#[path = "common/churn.rs"]
+mod stress;
 use download_kernel::{
     Direction::{Download, Upload},
     EngineHandle, Error, Limit,

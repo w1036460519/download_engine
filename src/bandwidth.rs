@@ -139,6 +139,7 @@ impl Bandwidth {
         for direction in [Direction::Download, Direction::Upload] {
             state.buckets.remove(&Scope::Task(id, direction));
         }
+        crate::task::registry::trim(&mut state.buckets);
     }
 
     pub(crate) fn blocked(&self, flow: Flow, peer: Option<PeerId>) -> bool {
@@ -344,4 +345,24 @@ impl Drop for Ticket<'_> {
         }
         s.wake_next();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn removing_many_tasks_reclaims_buckets_and_preserves_global_limits() {
+    let bandwidth = Bandwidth::new();
+    bandwidth.set_limit(Scope::Combined, Limit::Blocked);
+    for i in 0..4096 {
+        for direction in [Direction::Download, Direction::Upload] {
+            bandwidth.set_limit(Scope::Task(TaskId(1, i), direction), Limit::Blocked);
+        }
+    }
+    let peak = bandwidth.body.lock().unwrap().buckets.capacity();
+    for i in 0..4096 {
+        bandwidth.forget(TaskId(1, i));
+    }
+    let state = bandwidth.body.lock().unwrap();
+    assert_eq!(state.buckets.len(), 1);
+    assert_eq!(state.buckets[&Scope::Combined].limit, Limit::Blocked);
+    assert!(state.buckets.capacity() < peak / 4);
 }

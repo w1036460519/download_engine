@@ -1,4 +1,5 @@
 //! 一个连接上交替处理 Peer Wire 消息与选片通知。正文读写可双向推进，控制帧与上传帧串行发送。
+mod extensions;
 mod lifecycle;
 use super::{
     BLOCK, BtError, Config, Result, Swarm, Task,
@@ -54,6 +55,11 @@ struct Pending {
 enum Prepared {
     Request(Block, RequestLease),
     Sealed(Lease, Unit),
+}
+
+enum FrameKind {
+    Control,
+    DownloadRequest,
 }
 
 struct Session<'a> {
@@ -227,32 +233,42 @@ impl Session<'_> {
     }
 
     async fn control(&self, data: Vec<u8>) -> Result<()> {
-        self.send(self.writer.control(&data, None), self.link.up.as_ref())
+        self.send(self.writer.control(&data, None), FrameKind::Control)
             .await
     }
 
-    async fn send(
-        &self,
-        write: impl Future<Output = Result<()>>,
-        keep_upload: Option<&ChannelLease>,
-    ) -> Result<()> {
+    // 下载撤销后优先保留已有反向上传。没有第二个槽位时，只能接管控制器已转向的名额。
+    fn retained_upload(&self) -> Option<ChannelLease> {
+        self.link
+            .up
+            .as_ref()
+            .filter(|u| !u.is_cancelled())
+            .cloned()
+            .or_else(|| self.link.main.completed_bt_upload())
+    }
+
+    async fn send(&self, write: impl Future<Output = Result<()>>, kind: FrameKind) -> Result<()> {
         let stopped = async {
             self.link.main.cancelled().await;
-            // 最后一片可能在发送 HAVE 期间由别的连接提交。上传仍可用时应保留完整控制帧。
-            if let Some(up) = keep_upload {
+            // 等控制预算期间，另一条连接可能提交最后一片。新授权只能送完控制帧。
+            if matches!(kind, FrameKind::Control)
+                && let Some(up) = self.retained_upload()
+            {
                 up.cancelled().await;
             }
         };
         let mut gate = self.gate.clone();
-        tokio::pin!(write);
+        // 暂停只给在途帧有限的收尾时间，期间仍须响应上传撤销。
+        let grace = async {
+            if gate.next().await.is_ok() {
+                sleep(Duration::from_secs(1)).await;
+            }
+        };
         tokio::select! {
             biased;
             _ = stopped => Err(BtError::Cancelled),
-            _ = gate.next(), if !self.parked => {
-                // 写锁可能被反向上传占用。暂停时只给在途帧有限的收尾时间。
-                timeout(Duration::from_secs(1),write).await.map_err(|_|BtError::Cancelled)?
-            }
-            res = &mut write => res,
+            _ = grace, if !self.parked => Err(BtError::Cancelled),
+            res = write => res,
         }
     }
 
@@ -276,15 +292,18 @@ impl Session<'_> {
             if self.gate.changed() {
                 return Ok(());
             }
-            if state.paused_or_deleting() || self.link.main.is_cancelled() {
+            if state.paused_or_deleting() {
                 return Err(BtError::Cancelled);
             }
             if matches!(state.task.share, Share::Available | Share::Serving) {
-                let attached = self
-                    .task
-                    .h
-                    .reverse_upload(self.link.source, &self.link.main)
-                    .await;
+                let attached = if self.link.main.is_cancelled() {
+                    Err(NetworkError::Stale)
+                } else {
+                    self.task
+                        .h
+                        .reverse_upload(self.link.source, &self.link.main)
+                        .await
+                };
                 // 上传额度不足时保持 choke。后续对端可在独立的上传连接中获取已完成内容。
                 match attached {
                     Ok(up) => self.link.up = Some(up),
@@ -292,7 +311,14 @@ impl Session<'_> {
                         return Ok(());
                     }
                     Err(NetworkError::Control(Error::Paused)) => return Err(BtError::Cancelled),
-                    Err(_) if self.link.main.is_cancelled() => return Err(BtError::Cancelled),
+                    Err(_) if self.link.main.is_cancelled() => {
+                        self.link.up = Some(
+                            self.link
+                                .main
+                                .completed_bt_upload()
+                                .ok_or(BtError::Cancelled)?,
+                        );
+                    }
                     Err(NetworkError::Capacity | NetworkError::Control(Error::SharingStopped)) => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -322,7 +348,7 @@ impl Session<'_> {
         if let Some(bits) = local {
             self.send(
                 self.writer.stream_control(&bits.frame()),
-                self.link.up.as_ref(),
+                FrameKind::Control,
             )
             .await?;
         }
@@ -412,7 +438,11 @@ impl Session<'_> {
         if self.swarm == Swarm::V2
             && let Some(query) = piece.proof.needed(meta, block)?
         {
-            self.control(query.frame(21, &[])).await?;
+            self.send(
+                self.writer.control(&query.frame(21, &[]), None),
+                FrameKind::DownloadRequest,
+            )
+            .await?;
             self.asking = Some((
                 query,
                 Instant::now()
@@ -584,7 +614,7 @@ impl Session<'_> {
                         Ok(Prepared::Request(b, w)) => (b, w),
                     };
                     if self.gate.changed() {continue;}
-                    match self.send(self.writer.control(&block.header(6), Some(&window)), None).await {
+                    match self.send(self.writer.control(&block.header(6), Some(&window)), FrameKind::DownloadRequest).await {
                         Err(BtError::Kernel(Error::Paused|Error::Stale)|BtError::Network(NetworkError::Stale)) if self.gate.changed()=>continue,
                         Err(BtError::Kernel(Error::Blocked)) => continue,
                         other => other?,
@@ -606,7 +636,7 @@ impl Session<'_> {
 
     // 最后一片可能由另一条连接提交。该连接仍在服务上传时，不随下载方向一起退出。
     async fn promote(&mut self) -> Result<bool> {
-        let Some(up) = self.link.up.take().filter(|u| !u.is_cancelled()) else {
+        let Some(up) = self.retained_upload() else {
             return Ok(false);
         };
         let state = self.task.h.snapshot(self.task.id).await?.task;
@@ -616,6 +646,7 @@ impl Session<'_> {
         {
             return Ok(false);
         }
+        self.link.up = None;
         self.link.main = up;
         self.link.direction = Upload;
         if self.interested {
@@ -756,6 +787,7 @@ impl Session<'_> {
                     .verified
                     .swap(true, std::sync::atomic::Ordering::Relaxed)
             {
+                self.task.h.bt.quality.delivered(activity);
                 super::bt_log!(
                     "peer.verified task={} conn={:?} piece={}",
                     self.task.id.1,
@@ -768,8 +800,8 @@ impl Session<'_> {
         let finished = piece.verified();
         let publication = self.publish(false).await;
         if finished {
-            // 先取得独立上传使用权。完成提交将撤销所有下载通道，已授权的上传可以留在原连接。
-            self.task.h.complete(&lease).await?;
+            // 完成会撤销下载授权。已有上传通道或原位改为上传的通道可继续使用。
+            self.task.finish_download(Some(&lease)).await?;
             publication?;
             return Ok(!self.promote().await?);
         }
@@ -794,59 +826,7 @@ impl Session<'_> {
                 }
                 Event::Eof => return Ok(()),
                 Event::KeepAlive => {}
-                Event::Extended(_, _) if self.parked => {}
-                Event::Extended(id, body) => {
-                    let serving = !self.blocked(Upload)
-                        && self.link.upload().is_some_and(|c| !c.is_cancelled());
-                    let ext = self.extensions.as_mut().ok_or(BtError::Wire)?;
-                    match id {
-                        0 => {
-                            ext.update_with_holepunch(
-                                &body,
-                                self.pex.as_ref().and_then(pex::Channel::settings).is_some(),
-                                self.pex.as_ref().is_some_and(pex::Channel::can_punch),
-                            )?;
-                            super::bt_log!(
-                                "peer.extensions task={} conn={:?} pex={} holepunch={}",
-                                self.task.id.1,
-                                self.link.main.connection(),
-                                ext.pex.is_some(),
-                                ext.holepunch.is_some()
-                            );
-                            if let Some(channel) = &self.pex {
-                                channel.negotiate(ext);
-                            }
-                        }
-                        extension::HOLEPUNCH => {
-                            if let Some(channel) = &self.pex {
-                                channel.holepunch(&body)?;
-                            }
-                        }
-                        extension::PEX => {
-                            if let Some(channel) = &mut self.pex {
-                                channel.receive(&body)?;
-                            }
-                        }
-                        extension::LOCAL => {
-                            let extension::Message::Request(index) = extension::parse(&body)?
-                            else {
-                                return Err(BtError::Wire);
-                            };
-                            let response =
-                                ext.answer(index, serving.then_some(&self.task.torrent().info))?;
-                            if let Some(channel) = self.link.upload().filter(|_| serving) {
-                                tokio::select! {
-                                    biased;
-                                    _ = channel.cancelled() => return Err(BtError::Cancelled),
-                                    res = self.control(response) => res?,
-                                }
-                            } else {
-                                self.control(response).await?;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                Event::Extended(id, body) => self.extended(id, &body).await?,
                 Event::Choke(stop) => {
                     self.choked = stop;
                     // v2 被阻塞时在途请求仍需等 piece 或 reject，不能把匹配的迟到响应当作未请求的数据。

@@ -34,21 +34,12 @@ pub(crate) struct StreamEnd {
     pub digest: [u8; 32],
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct Stamp(u64, SystemTime);
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct Stamp(u64, SystemTime);
 
 impl OwnedFile {
-    fn stamp(&self) -> Result<Stamp, Error> {
-        let meta = match self.path.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                super::diagnostics::report("metadata", &self.path, &e, None, false);
-                return Err(Error::FileChanged);
-            }
-            other => other.storage("metadata", &self.path)?,
-        };
-        if Identity::of(&meta)? != self.identity {
-            return Err(Error::FileChanged);
-        }
+    pub(super) fn stamp(&self) -> Result<Stamp, Error> {
+        let meta = self.identity.checked_metadata(&self.path)?;
         Ok(Stamp(
             meta.len(),
             meta.modified().storage("modified", &self.path)?,

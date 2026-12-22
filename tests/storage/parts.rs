@@ -1,6 +1,13 @@
 //! 用真实文件和原始逻辑偏移验证整片存储，不复用被测的记录解析逻辑。
 use super::*;
 
+#[path = "parts/lifecycle.rs"]
+mod lifecycle;
+
+#[cfg(any(unix, windows))]
+#[path = "parts/retired.rs"]
+mod retired;
+
 fn record(index: u32, data: &[u8]) -> Vec<u8> {
     let mut result = index.to_be_bytes().to_vec();
     result.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -13,7 +20,11 @@ fn received() -> Vec<u8> {
 }
 
 fn path(f: &Store) -> PathBuf {
-    let parts: Vec<_> = fs::read_dir(&f.0)
+    parts_path(f.0.path())
+}
+
+fn parts_path(dir: &std::path::Path) -> PathBuf {
+    let parts: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|v| v == "parts"))

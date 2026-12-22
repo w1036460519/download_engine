@@ -30,9 +30,24 @@ async fn advance_peer_clock(seconds: u64) {
 }
 
 pub(crate) async fn open(dir: &TempDir) -> Runtime {
+    open_with_sources(dir, common::limits().sources).await
+}
+
+async fn open_with_sources(dir: &TempDir, sources: usize) -> Runtime {
     let mut limits = common::limits();
     limits.inbound = 4;
-    let config = app::settings(
+    limits.sources = sources;
+    open_with_limits(dir, limits).await
+}
+
+async fn open_with_limits(dir: &TempDir, limits: download_kernel::network::Limits) -> Runtime {
+    Runtime::open_trial(runtime_config(limits), dir.path())
+        .await
+        .unwrap()
+}
+
+fn runtime_config(limits: download_kernel::network::Limits) -> download_kernel::runtime::Config {
+    app::settings(
         limits,
         WindowConfig {
             requests: 16,
@@ -43,8 +58,7 @@ pub(crate) async fn open(dir: &TempDir) -> Runtime {
             disk_low: 32768,
         },
         TIME,
-    );
-    Runtime::open_trial(config, dir.path()).await.unwrap()
+    )
 }
 pub(crate) fn settings() -> BtConfig {
     BtConfig {
@@ -377,6 +391,11 @@ async fn pasted_magnet_downloads_from_next_tracker_after_empty_announce() {
     finished(&site).await;
     wait(&mut task, BtState::Seeding).await;
     assert_eq!(std::fs::read(dir.path().join("out")).unwrap(), b"data");
+    let quality = app.management().session().await.unwrap().bt_quality;
+    assert_eq!(quality.metadata.verified, 1);
+    assert_eq!(quality.metadata.pending, 0);
+    assert_eq!(quality.direct.delivered, 1);
+    assert_eq!(quality.rates, Default::default());
     // 两站均已 Started，即使候选为空也必须独立收尾。
     finished(&empty).await;
     let (result, (), ()) = tokio::join!(app.shutdown(), stopped(&site), stopped(&empty));

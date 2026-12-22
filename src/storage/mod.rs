@@ -6,6 +6,7 @@ mod layout;
 mod managed;
 mod manifest;
 mod parts;
+mod retired;
 mod selection;
 mod sparse;
 mod trial;

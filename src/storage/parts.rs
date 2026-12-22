@@ -9,6 +9,10 @@ use std::{
 
 const HEADER: u64 = 8;
 
+pub(super) fn parts_stem(id: crate::TaskId) -> String {
+    format!(".{}-{}", id.0, id.1)
+}
+
 impl Manifest {
     pub(super) fn cross_index(&self) -> Vec<u32> {
         let Layout::Torrent { piece_length, .. } = self.layout else {
@@ -46,7 +50,7 @@ impl Manifest {
             .find_map(|p| p.file.as_ref())
             .and_then(|f| f.path.parent())
             .ok_or(Error::InvalidInput)?;
-        let path = parent.join(format!(".{}-{}.parts", id.0, id.1));
+        let path = parent.join(format!("{}.parts", parts_stem(id)));
         OwnedFile::numbered(path, check)
     }
 }

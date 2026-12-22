@@ -31,6 +31,9 @@ impl Store {
         self.try_open().await.unwrap()
     }
     async fn try_open(&self) -> Result<(EngineHandle, JoinHandle<()>), Error> {
+        Self::open_at(self.path("tasks.db")).await
+    }
+    async fn open_at(path: PathBuf) -> Result<(EngineHandle, JoinHandle<()>), Error> {
         EngineHandle::open(
             Config {
                 slots: Slots {
@@ -48,7 +51,7 @@ impl Store {
                 queue_capacity: 32.try_into().unwrap(),
                 completed_history: 16.try_into().unwrap(),
             },
-            self.path("tasks.db"),
+            path,
         )
         .await
     }

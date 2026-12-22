@@ -2,7 +2,11 @@
 #[cfg(test)]
 mod tests;
 use super::{Arrival, Endpoint, Key, Kind, Route, Router, Stream, stream::Pipe};
-use std::{collections::HashMap, io, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, timeout_at},
+};
 
 pub(super) enum Open {
     Dial,
@@ -63,6 +67,48 @@ impl Punch {
     /// 两端都有窗口时按线上编号和序号裁决，不依赖经 NAT 改写的端口。
     pub fn prefer_remote(&self, syn: &Arrival) -> bool {
         syn.packet.window == 0 || (syn.packet.id, syn.packet.seq) < (self.key.1, self.sequence)
+    }
+
+    /// BEP 55 的两个拨号可能同时成功。对本端 SYN 的回复先到时，给反方向
+    /// SYN 留一个固定窗口。重复 STATE 不得提前结束或延长等待。RESET 只拒绝
+    /// 本端发起的方向，不能用它否定对端并行发起的连接。
+    pub async fn wait_for_crossing(
+        &self,
+        inbound: &mut mpsc::Receiver<Arrival>,
+        reply: &mut Arrival,
+    ) -> io::Result<Option<Arrival>> {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < deadline {
+            let Ok(Some(next)) = timeout_at(deadline, inbound.recv()).await else {
+                break;
+            };
+            if next.generation != reply.generation {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            match next.packet.kind {
+                Kind::Syn => {
+                    if reply.packet.kind == Kind::Reset || self.prefer_remote(&next) {
+                        *reply = next;
+                    }
+                    break;
+                }
+                Kind::Reset => *reply = next,
+                Kind::State => {
+                    if reply.packet.kind == Kind::State
+                        && next.packet.ack == reply.packet.ack
+                        && next.packet.seq == reply.packet.seq
+                    {
+                        *reply = next;
+                    }
+                }
+                // 已选方向收到正文或有序关闭时立即交给接收窗口，不能吞掉首包。
+                Kind::Data | Kind::Fin if reply.packet.kind == Kind::State => {
+                    return Ok(Some(next));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
     }
 
     /// 转为应答方时沿用原来的队列和物理连接许可，不再申请入站名额。

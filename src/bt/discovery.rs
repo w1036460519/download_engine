@@ -83,8 +83,34 @@ pub struct Peer {
 /// 连接退出后用于重置相应阶段的连续失败次数。
 #[derive(Default)]
 pub(crate) struct Activity {
+    /// 候选直连失败后可切换到协调路径。记录本地角色，交叉 SYN 不改变角色。
+    pub route: std::sync::OnceLock<super::quality::Path>,
+    pub(super) introduction: std::sync::Mutex<Option<crate::network::Introduction>>,
+    pub(super) syn_sent: std::sync::atomic::AtomicBool,
+    pub(super) downloading: std::sync::atomic::AtomicBool,
     pub connected: std::sync::atomic::AtomicBool,
     pub verified: std::sync::atomic::AtomicBool,
+}
+
+impl Activity {
+    /// 从 B 的发送队列一直保留到网络层实际发放拨号许可。未能开始时随尝试释放。
+    pub(super) fn expect_dial(&self, task: &Task, epoch: u64) {
+        self.introduction
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| task.h.network().awaiting_connect(task.id(), epoch));
+    }
+
+    pub(super) fn dialing(&self) {
+        self.introduction.lock().unwrap().take();
+    }
+
+    pub(super) fn path(&self) -> super::quality::Path {
+        self.route
+            .get()
+            .copied()
+            .unwrap_or(super::quality::Path::Direct)
+    }
 }
 
 pub(super) struct Origin<'a> {
@@ -288,7 +314,8 @@ impl Peer {
         }
         if grants.is_empty() {
             return Err(if denied {
-                BtError::Handshake
+                // 撤销后的本地地址策略拒绝不能记成对端身份错误。
+                crate::network::NetworkError::Policy.into()
             } else {
                 BtError::Cancelled
             });
@@ -337,15 +364,24 @@ impl Peer {
         let Owner::Task(task) = &self.owner else {
             return Err(BtError::Unsupported);
         };
-        let (config, origin) = self.authorize(config)?;
-        task.drive(
-            self.swarm,
-            Route::Dial(self.address, utp),
-            config,
-            deadline,
-            Some(origin),
-        )
-        .await
+        let observation = task
+            .h
+            .bt
+            .quality
+            .observe(self.activity.as_deref(), task.needs_data());
+        let result = async {
+            let (config, origin) = self.authorize(config)?;
+            task.drive(
+                self.swarm,
+                Route::Dial(self.address, utp),
+                config,
+                deadline,
+                Some(origin),
+            )
+            .await
+        }
+        .await;
+        observation.finish(result)
     }
 
     /// 直连已经失败才调用。来源快照可能早于 PEX 到达，因此按当前在线的引荐方复核。
@@ -362,7 +398,14 @@ impl Peer {
         {
             return None;
         }
-        super::pex::request(task, self.swarm, self.address, deadline).await
+        super::pex::request(
+            task,
+            self.swarm,
+            self.address,
+            deadline,
+            self.activity.as_deref(),
+        )
+        .await
     }
 
     /// 打洞只允许一次握手。收到 CONNECT 的 C 使用一次性邀请，A 使用原候选和 B 的答复。
@@ -376,34 +419,69 @@ impl Peer {
         let Owner::Task(task) = &self.owner else {
             return Err(BtError::Unsupported);
         };
-        let (config, origin) = self.authorize_route(config, reply.is_none())?;
-        let ticket = reply
-            .or_else(|| origin.grants.iter().find_map(|g| g.invitation.as_ref()))
-            .ok_or(BtError::Cancelled)?;
-        if !ticket.claim() {
-            return Err(BtError::Cancelled);
+        if let Some(activity) = &self.activity {
+            let path = if reply.is_some() {
+                super::quality::Path::Initiator
+            } else {
+                super::quality::Path::Target
+            };
+            activity.route.set(path).map_err(|_| BtError::Cancelled)?;
         }
-        let round = ticket.round;
-        let result = task
-            .drive(
-                self.swarm,
-                Route::Punch(self.address, endpoint, ticket),
-                config,
-                deadline,
-                Some(origin),
-            )
-            .await;
-        if !self
-            .activity
-            .as_ref()
-            .is_some_and(|a| a.connected.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            super::bt_log!(
-                "punch.failed task={} round={round} result={result:?}",
-                task.id().1
-            );
+        let downloading = reply.map_or_else(|| task.needs_data(), |offer| offer.downloading);
+        let observation = task
+            .h
+            .bt
+            .quality
+            .observe(self.activity.as_deref(), downloading);
+        let result = async {
+            let (config, origin) = self.authorize_route(config, reply.is_none())?;
+            let ticket = reply
+                .or_else(|| origin.grants.iter().find_map(|g| g.invitation.as_ref()))
+                .ok_or(BtError::Cancelled)?;
+            if !ticket.claim() {
+                return Err(BtError::Cancelled);
+            }
+            if reply.is_none()
+                && let Some(activity) = &self.activity
+            {
+                // 被邀请端 C 不经过发起端的等待队列。
+                activity.expect_dial(task, self.epoch);
+            }
+            let round = ticket.round;
+            let result = task
+                .drive(
+                    self.swarm,
+                    Route::Punch(self.address, endpoint, ticket),
+                    config,
+                    deadline,
+                    Some(origin),
+                )
+                .await;
+            if !self
+                .activity
+                .as_ref()
+                .is_some_and(|a| a.connected.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                if matches!(
+                    result,
+                    Err(BtError::Network(crate::network::NetworkError::Capacity))
+                ) {
+                    // 这是失败后的瞬时占用。不能据此把资源不足推断为对方 NAT 失败。
+                    super::bt_log!(
+                        "punch.capacity task={} round={round} usage={:?}",
+                        task.id().1,
+                        task.h.network().usage()
+                    );
+                }
+                super::bt_log!(
+                    "punch.failed task={} round={round} result={result:?}",
+                    task.id().1
+                );
+            }
+            result
         }
-        result
+        .await;
+        observation.finish(result)
     }
 
     /// 为已明确允许公开发现的磁力任务取回元数据。解析出私有标志会拒绝继续。
@@ -430,11 +508,15 @@ impl Peer {
         let Owner::Magnet(task) = &self.owner else {
             return Err(BtError::Unsupported);
         };
+        let observation = task.h.bt.quality.metadata();
+        let result = async {
         let (config, origin) = self.authorize(config)?;
         tokio::select! {
             biased;
             _=origin.closed()=>Err(BtError::Cancelled),
             result=task.fetch_at(self.address,self.swarm,config,deadline,self.epoch,utp)=>result,
         }
+        }.await;
+        observation.finish(result)
     }
 }

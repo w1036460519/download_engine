@@ -8,12 +8,13 @@ use crate::{
     controller::{Command, Outcome},
     network::Source,
     storage::{Entry, Evidence, Layout},
+    task::registry::{Registered, TaskRegistry},
 };
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
 
@@ -28,10 +29,17 @@ pub enum PeerState {
 
 #[derive(Clone, Default)]
 pub(crate) struct Registry {
-    tasks: Arc<Mutex<HashMap<TaskId, Weak<Shared>>>>,
+    tasks: TaskRegistry<Shared>,
     pub(super) ident: super::ident::Registry,
     pub(super) pacing: super::sx::Pacing, // 同一对端跨文件限频
     pub(super) waiting: super::upload::Waiting,
+}
+
+#[cfg(test)]
+impl Registry {
+    pub(crate) fn registered_tasks(&self) -> usize {
+        self.tasks.len()
+    }
 }
 
 struct Shared {
@@ -56,7 +64,7 @@ pub struct Task {
     pub(super) h: EngineHandle,
     pub(super) id: TaskId,
     pub(super) file: File,
-    shared: Arc<Shared>,
+    shared: Arc<Registered<Shared>>,
 }
 
 impl Link {
@@ -127,29 +135,19 @@ impl Link {
             }
             recovered.push(index);
         }
-        let shared = {
-            let mut registry = h.ed2k.tasks.lock().unwrap();
-            registry.retain(|_, v| v.strong_count() != 0);
-            if let Some(active) = registry.get(&id).and_then(Weak::upgrade) {
-                active
-            } else {
-                let shared = Arc::new(Shared {
-                    queue: Default::default(),
-                    exchange: Default::default(),
-                    name: self.name,
-                    changed: watch::channel(()).0,
-                    book: Mutex::new(Book {
-                        sources: Vec::new(),
-                        parts: None,
-                        done: vec![false; file.parts()],
-                        busy: HashSet::new(),
-                        peers: HashMap::new(),
-                    }),
-                });
-                registry.insert(id, Arc::downgrade(&shared));
-                shared
-            }
-        };
+        let shared = h.ed2k.tasks.get_or_insert_with(id, || Shared {
+            queue: Default::default(),
+            exchange: Default::default(),
+            name: self.name,
+            changed: watch::channel(()).0,
+            book: Mutex::new(Book {
+                sources: Vec::new(),
+                parts: None,
+                done: vec![false; file.parts()],
+                busy: HashSet::new(),
+                peers: HashMap::new(),
+            }),
+        });
         {
             let mut book = shared.book.lock().unwrap();
             if let Some(v) = parts {
@@ -339,7 +337,7 @@ pub(super) struct Peer {
     pub address: SocketAddr,            // TCP 的实际对端
     pub epoch: u64,                     // 拨号前的网络代次
     pub sx: Option<super::sx::Session>, // 仅当前握手协商的交换权限
-    shared: Arc<Shared>,
+    shared: Arc<Registered<Shared>>,
 }
 impl Peer {
     pub fn set(&self, state: PeerState) {
@@ -367,7 +365,7 @@ impl Drop for Peer {
 pub(super) struct Part {
     pub index: usize,
     pub expected: Hash,
-    shared: Arc<Shared>,
+    shared: Arc<Registered<Shared>>,
 }
 impl Part {
     pub fn verified(self) -> bool {

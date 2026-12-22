@@ -4,6 +4,29 @@
 
 **联调升级**　首次打开任务库会把 `user_version` 升至 5，旧内核将拒绝打开。升级前若需保留回退能力，请在引擎停止时一起备份任务库、下载文件和旧 `.parts`。已有无头整片文件转换期间需为新副本留出可用空间。新版采用[原始片号、长度和完整 Piece](../docs/bt-parts.md)，补选文件无需为较小片号挪动旧记录。
 
+## 公开 BT 样本验收
+
+[手动测试](src/api/tasks/bt_download/samples.rs)仅在测试构建中包含。准备 UTF-8 的 `magnet.txt`（每行一条公开磁链）或公开的 `.torrent` 文件。M01 对应第 1 行，T01 对应按文件名排序后的第 1 个种子。相同哈希组合标为同组，仍分别启动独立任务。仅在已确认可以公开发现的资源上启用联网，磁链在元数据到达前无法判断私有性。
+
+从 Rust 仓库根目录执行。第一条只解析。第二条会向公网 Tracker、DHT、Peer 发送正常协议数据，参与者可看到公网地址和资源标识。`cargo --offline` 仅控制包管理器。
+
+```sh
+export KERNEL_BT_SAMPLES="/path/to/public-samples"
+cargo test --offline --locked -p download-kernel-native --lib public_samples -- --ignored --nocapture
+KERNEL_BT_ONLY=M01 KERNEL_BT_PUBLIC=default KERNEL_BT_SECONDS=100 DOWNLOAD_KERNEL_BT_LOG=1 \
+  cargo test --offline --locked -p download-kernel-native --lib public_samples -- --ignored --nocapture
+```
+
+- `KERNEL_BT_PUBLIC=default` 使用原生 TCP 优先策略，`utp` 只让 Peer 使用 µTP。省略此变量只解析。样本编号可用逗号分隔，省略 `KERNEL_BT_ONLY` 将每次并行两项。追踪连接时每次指定一项，避免独立内核的任务编号相同。
+- 默认观察 100 秒，可设为 1–300 秒。采样器只选择授权范围内最大的非空文件，关闭入站、正文分享和完成后的通告，下载正文限 128 KiB/s。约每 250 毫秒检查一次 12 MiB 正文停止阈值，允许少量在途数据，控制流量单列。临时任务库和文件在正常退出时清理。
+- `BT_SAMPLE` 是运行中累计快照。用最后一条 `final=true` 核对收到、写入、校验和各阶段质量。`BT_STOP` 记录禁网后占用和流量。测试通过表示采样与清理正常，资源可用性看 `verified`，协调交付看 `quality.initiator.delivered`。收到 CONNECT 后依然可能被本机准入拒绝，只有发出 SYN 且建连已结算的尝试进入 `rates.punch`。
+
+### 公网生命周期回归
+
+在上述联网命令中另设 `KERNEL_BT_CYCLE=1`。首次运行按原生策略或指定的 µTP 传输方式，复用样本里的地址检查 Tracker 去重，下载中把全局限速从 128 KiB/s 调为 64 KiB/s 再恢复。收到写入或用掉一半观察时间后开始 8 秒限速观察，随后暂停，留 1.2 秒收尾，检查 2 秒静默窗口，再恢复。首次最多约 8 MiB。过短的观察时间或提前下载完成可能无法覆盖暂停。
+
+第一次禁网检查空闲资源和 1 秒内流量，关库后按原始入口、元数据和授权路径重开。第二段强制 MSE，时长为首段的一半且最多 90 秒，正文停止阈值约 4 MiB，结束后仅清理临时任务。用 `BT_PAUSE`、`BT_OFFLINE`、`BT_RESTORE` 和 `BT_PURGED` 核对各阶段。`BT_SAMPLE.peak` 为轮询观察到的峰值。只在同一次启动内比较累计计数，恢复前后不能重复计算已验证字节。未遇到所需对端或异常时登记未覆盖。
+
 ## Actions
 
 - **Build Download Kernel** 只手动触发。勾选“全部平台”或任选一个至九个目标，两种选择互斥。空选直接报错。Linux、Windows、Android 各分 ARM64 和 x64。macOS 与 iOS 模拟器分别为双架构通用库，iOS 真机为 ARM64。
@@ -13,6 +36,23 @@
 - 本地从仓库根目录执行 `python3 -B scripts/build_native.py macos-universal`。需先安装对应 Rust targets 和 SDK。输出在 `target/package/`。桌面包会实测动态库。iOS 包按每个目标架构链接最小 C 宿主，Android 包核对动态导出符号。移动包仍需真机或模拟器联测。
 - 在 Linux 或 macOS 上本地构建 Android 时，将 `ANDROID_NDK_HOME` 指向 NDK 版本目录，安装 `aarch64-linux-android` 和 `x86_64-linux-android` 两个 Rust 目标。分别运行 `python3 -B scripts/build_native.py android-arm64` 与 `python3 -B scripts/build_native.py android-x64`，再从 Flutter 项目运行 `python3 -B scripts/fetch_native_libs.py --platform android --local`。
 - Windows 在对应架构的 [Visual Studio 开发人员命令提示符](https://learn.microsoft.com/zh-cn/cpp/build/building-on-the-command-line)中执行 `python -B scripts/build_native.py windows-x64` 或 `python -B scripts/build_native.py windows-arm64`。用 `where.exe link.exe` 确认首项位于 MSVC 工具目录。工作流通过 `vswhere.exe` 定位 `vcvarsall.bat`，在同一个 `cmd` 会话中初始化、检查链接器并构建，避免 Git Bash 选中 Git 自带的同名程序。
+
+## 本机资源验收
+
+[压测脚本](../scripts/soak_native.py)在临时目录编译[独立 C 宿主](../scripts/soak_host.c)，再通过正式入口加载指定的原生库。需 Python 3、C 编译器及 macOS 或 Linux。所有流量均在回环地址，测试进程临时启用入站并使用随机端口和独立任务库。脚本手动执行，不进入发布流程。
+
+```sh
+cargo build --release --locked -p download-kernel-native
+lib=target/release/libdownload_kernel_native.dylib
+python3 -B scripts/soak_native.py "$lib" --tasks 96 --rounds 60 > mixed.csv
+python3 -B scripts/soak_native.py "$lib" --tasks 1024 --rounds 2 > tasks.csv
+python3 -B scripts/soak_native.py "$lib" --tasks 12 --rounds 12 --piece-kib 16384 > pieces.csv
+```
+
+Linux 用同名 `.so`。每轮先创建、查询和移除指定数量的暂停任务，再同时保持 6 条 BT 下载、1 条 ED2K 和 1 条 HTTP 连接，核验文件、反向索取 BT 正文、暂停、继续、禁网和删除。最后检查任务、网络、窗口、控制额度和套接字回收。脚本只在测试进程模拟对端，原生库保持正式限额。
+
+- **进程指标**由 C 宿主采集。RSS、峰值 RSS 以字节计，CPU 为进程累计毫秒，FD 包含标准输入输出和运行时句柄。macOS 另记物理占用、malloc 各区在用字节和块数。Linux 不可用的字段填 -1。
+- **内核指标**来自 `/v1/session`。进程与内核先后采样，`stopped` 行的内核计数取自停止前最后一次查询。暂停可保留空闲 BT 连接，禁网且清空任务后仅保留本机管理端口，停止后应无套接字。比较同一负载各轮清空后的趋势，分配器可能保留已经释放的空间。
 
 ## 存储诊断
 
@@ -122,7 +162,27 @@ try {
 需要评估一次完整下载时，使用独立引擎只运行一个任务。恢复前记录基线，下载完成时记录一次，停止分享及连接收尾后再记录一次。相邻快照相减即可分开下载阶段与后续分享。若通过 `engine_stop` 收尾，启用上述诊断并用 `traffic.final` 作末次快照。多个任务共享 DHT 和 µTP 端口，入站握手也可能无法归属任务，因此不能直接把引擎增量当成其中一个任务的用量。
 
 - Tracker 按事件和间隔重新通告。HTTP(S) 每次建立连接，UDP 每次使用独立套接字，连接 ID 仅在当次交换中使用，60 秒后失效。常规间隔取服务端 interval，HTTP(S) 还取 min interval 的较大值，限制在 60 秒到 7 天。失败按站点从 15 秒指数退避到 1 小时。原生配置对解析和每个地址的交换分别给 12 秒，通常先于 UDP 首次 15 秒重传计时到期。主动退出留给停止通告的总时间为 1 秒，不能保证送达。
-- Peer 优先 TCP，拒绝、超时或不可达时可在剩余时限内尝试 µTP。原生配置空闲时限 45 秒，单次会话总时限 180 秒，正常进度不延长总时限。普通等待可被收到的零长度帧刷新，已发出的块请求、哈希证明和元数据等待有独立截止时间。当前没有定时发送 BT 心跳。µTP 的确认、重传和零窗口探测由传输层处理。
+- BT Peer 通常先拨 TCP，建连被拒、超时或不可达时才在剩余时限内尝试 µTP。新拨号和握手受 180 秒的会话期限及网络层更短的尝试期限约束。托管正文连接按实际进展回收，收到保活帧不能延长空闲期限。当前没有定时发送 BT 心跳。µTP 的确认、重传和零窗口探测由传输层处理。
+
+### BT 质量统计
+
+`GET /v1/session` 的 `bt_quality` 由 Rust 在协议事件发生时累计，涵盖同一引擎内多个任务。重启清零，读取不会清零，不依赖日志开关。只保留固定分类和在途状态。该对象不含地址、任务编号、文件名或内容哈希，不会自动上报。
+
+- `version` 为 1。`run` 是启动时临时生成的随机标识，`sequence` 是本次运行的快照序号，`elapsed_ms` 使用单调时钟。仅相同版本和相同非空 run 的递增序号可以做差。run 为空或发生变化时重新建立基线。
+- `metadata` 统计通过候选 Peer 获取元数据的尝试、验证成功、取消和失败分类。`pex_added` 统计经过策略、容量和去重处理后新加入当前 PEX 表的地址。撤回后再次加入会重新计数。
+- `direct`、`initiator`、`target` 分别统计托管文件任务的主动直连、主动协调和受邀协调。TCP 和 µTP 分别尝试会记两次直连。握手模式回退或 SYN 重传不另起一轮。`pending` 表示尚未确认身份或失败，`observing` 表示有下载需求且仍在等待首个有效分片。两者是当前值，不可当作累计次数。
+- `requests` 记录 A 的会合请求。只有完整写出才记 `sent`。排队到期记 `unsent`，发出后无回复记 `timed_out`。B 的 `relay.queued` 每次会合计一次，`relay.connect_frames_sent` 对两端的通知分别计一次。C 的 `invitations` 只计接纳的邀请。三个角色各自统计，不能直接加在一起。
+
+`rates` 仅统计本机作为 A 的结果。每项提供 `successes` 和 `settled`。区间成功率按两个快照之间新增的成功次数除以新增的结算次数计算。分母为零时显示“暂无样本”。取消和未结束的轮次不进入对应阶段的分母。
+
+| 字段 | 成功条件 | 结算范围 |
+|---|---|---|
+| `response` | 收到匹配且仍获授权的 CONNECT | 已收到有效答复、被拒或发出后超时 |
+| `connection` | 完成正确的 BT 身份握手 | 已写出的会合请求中，收到拒绝、等待超时、协调建连失败或成功 |
+| `punch` | 完成正确的 BT 身份握手 | 首个协调 SYN 已实际发出，且建连成功或失败 |
+| `download` | 该连接交付首个通过校验的选中分片 | 发起时有下载需求，且已被拒、超时、失败、交付首片或结束观察。排除纯做种 |
+
+结果只描述协议路径。首次获得有效分片即可结算下载转化，后续保活或分享不重复计数。回环、局域网和公网样本应分别评估。
 
 ### 用户命令
 
@@ -147,12 +207,14 @@ try {
 - 添加 BT 任务时可在与 `source` 同级传 `announce_after_complete`，默认 `true`。详情接口返回相同字段，未恢复来源时为 `null`。关闭后，已开始的会话在整种完成时通告 completed，再尽力发送 stopped。部分文件完成跳过 completed。此开关不关闭 Peer 分享、DHT 或 PEX。
 - 启动配置可传 `start_offline: true`，等待宿主恢复任务和下发网络策略后再开放端口。Flutter 在移动端和桌面端都使用该模式。
 - `POST /v1/online` 可同时传 `network_disabled` 和 `mobile_restricted`。主动禁网持续到显式传 `network_disabled: false`。仅传 `online: true` 无法解除主动禁网。`GET /v1/session` 返回 `network_disabled` 和 `offline_reason`，后者为 `user_disabled`、`mobile_data_restricted`、`no_network` 或在线时的 null。离线保留任务暂停状态和本地管理接口，网络名额 5 秒内未归还时返回 Draining。
-- BT Peer 调度按任务及寻址版本区分地址。连接、无响应和协议错误分开退避。暂停保留冷却，换网清理旧授权。每条下载连接只领取一个 Piece，片内最多 32 个在途 Block，仍受共享窗口限制。新请求等待首帧最多 30 秒，单个 Block 接收正文累计等待对端最多 60 秒。持续传输的托管连接无固定总寿命。
-- 公开 BT 任务在绑定元数据后可通过 PEX 引荐发现新节点。到期的 BEP 55 邀请、新引荐与普通候选轮流取用，保留单地址退避。直连失败后可向在线引荐方请求协调，计入已有 Peer 通道流量。仅开启 `bt_inbound` 才接受他人发起的会合，通告端口未绑定成功时不在扩展握手中声明。原生 App 不转发第三方地址，私有任务禁用此路径。
-- 暂停 BT 任务会停止该任务的 Tracker、DHT 查询、PEX 交换和新拨号，撤销待处理的会合，取消在途请求，释放正文窗口和选片权。已握手的文件传输连接可短暂保留，仍计入连接数。暂停期间可以收发取消、阻塞等控制帧，也可能收到已经发出的数据。需要断开全部连接时请用 `network_disabled`。
+- BT Peer 调度按任务及寻址版本区分地址。建连失败、无响应和协议错误分别退避。收到错误的 infohash 后至少等待 5 分钟，反复失败时指数退避，最长 2 小时。本机策略拒绝后冷却 30 秒，不累计远端失败。暂停保留冷却，换网清理旧授权。每条下载连接只领取一个 Piece，片内最多 32 个在途 Block，仍受共享窗口限制。新请求等待首帧最多 30 秒，单个 Block 接收正文累计等待对端最多 60 秒。持续传输的托管连接无固定总寿命。
+- `GET /v1/session` 的 `network.sources` 统计已占用的来源名额。内建 BT 出站连接在同一任务、同一寻址版本、同一端点下共用一个候选名额。TCP、直接 µTP 和协调 µTP 各自保留路径授权和失败记录，路径总数受 `routes` 限制。物理连接、并发拨号、同 IP 和带宽限额仍分别执行。
+- 公开 BT 任务在绑定元数据后可通过 PEX 引荐发现新节点。有效的 BEP 55 邀请、新引荐与普通候选轮流取用。普通直连在传输层失败后，一次性邀请可以在直连退避期间尝试协调。邀请失效或协调失败不会提前重试直连。身份错误、策略拒绝、无数据和资源限制继续生效。直接 µTP 建连被拒、超时或不可达时，可向在线引荐方请求协调，计入已有 Peer 通道流量。身份不匹配、握手失败、本机策略禁止或名额不足均不触发协调。仅开启 `bt_inbound` 才接受他人发起的会合，通告端口未绑定成功时不在扩展握手中声明。原生 App 不转发第三方地址，私有任务禁用此路径。
+- 关闭入站仍可主动申请协调。多方引荐时优先选可观察到本机 UDP 地址的 µTP 对端。若 A 通过 TCP 主动连接本项目的 B 且没有声明可用端口，B 无法据此向 C 提供 A 的 UDP 地址。B 的诊断日志记录 `reason=missing_initiator_endpoint`，A 只记录实际收到的错误码。
+- 暂停 BT 任务会停止该任务的 Tracker、DHT 查询、主动 PEX 通告和新拨号，撤销待处理的会合，取消在途请求，释放正文窗口和选片权。已握手的文件传输连接可短暂保留，仍计入连接数。暂停期间保留扩展编号和能力变更、处理已引荐地址的撤回，忽略新引荐。仍可收发取消、阻塞等控制帧，也可能收到已经发出的数据。需要断开全部连接时请用 `network_disabled`。
 - BT 位图按片数校验帧长和尾部填充。位图较大时分段竞争控制字节令牌，整帧只计一次控制消息。控制预算按许可计费，实际传输流量仍读 `bt_traffic`。其他控制消息的单帧限制不变。
 - 原生 BT 连接连续 180 秒没有正文收发进展时回收，暂停和继续分别重新计时。保活帧不延长时限。对端关闭、删除任务或禁网会提前释放连接，名额紧张时优先回收符合限制的暂停连接。继续时复用仍然可用的连接，其余按调度策略重连。
-- 公开磁链按时间顺序调度。网络层对每个任务最多批准 10 个 Tracker 请求，Hybrid 两个版本共享，仍受总拨号和同 IP 等限制。原始 announce-list 保持分层，私有任务只用一个活动站点。增量更新不会重置已有地址的统计和冷却时间。任务库保存手动新增的完整 URL，注意保护其中的访问参数。原始来源由宿主重传。常规统计约每 30 秒批量保存，暂停和正常退出时刷新。
+- 公开磁链按时间顺序调度。网络层对每个任务最多批准 10 个 Tracker 请求，Hybrid 两个版本共享，仍受总拨号和同 IP 等限制。原始 announce-list 保持分层，私有任务只用一个活动站点。增量更新不会重置已有地址的统计和冷却时间。暂停时加入首个 Tracker 会按已知寻址版本立即出现 `unchecked` 统计行，恢复前不发起通告。Hybrid 同一地址有两行，共用一个站点编号。任务库保存手动新增的完整 URL，注意保护其中的访问参数。原始来源由宿主重传。常规统计约每 30 秒批量保存，暂停和正常退出时刷新。
 - `state` 取值区分 `unchecked` 未检测、`blocked` 策略禁止、`timeout` 超时、`unreachable` 解析或连接失败、`rejected` 拒绝、`invalid_response` 回包无效、`empty` 正常响应但无节点、`filtered` 全部候选被过滤和 `available` 有可用候选。候选仍需实际拨号和握手。暂停、取消和本地额度耗尽不会将站点记为不可达。
 - `view.recovery_blocked=true` 表示本次启动无法读写或复核该任务的输出。宿主应提示检查挂载点和访问权限，修复后重启内核再复核。保留原暂停意图及恢复证据，本轮不授权下载或分享。可用 `Remove` 移除任务并保留真实文件。任务库损坏、数据库 I/O 错误仍会阻止启动。
 - `Resume` 仅解除指定范围的暂停。BT 和 ED2K 驱动进入 `Failed` 后，用户手动重试时需先用原编号和完整来源调用 `/v1/tasks/restore`。核对返回的任务号及驱动状态后，再向同一任务发送 `Resume`。不自动解除协议或全局暂停。HTTP 的 `Failed` 仍使用 `/v1/tasks/retry-http`。

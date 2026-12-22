@@ -314,7 +314,9 @@ async fn full_candidate_list_keeps_independent_grants_and_applies_hot_address_po
     assert!(s.peers().await.unwrap().is_empty());
     assert_eq!(
         peer.connect(config(), Instant::now() + TIME).await,
-        Err(BtError::Handshake)
+        Err(BtError::Network(
+            download_kernel::network::NetworkError::Policy
+        ))
     );
     assert!(
         timeout(Duration::from_millis(20), target.accept())

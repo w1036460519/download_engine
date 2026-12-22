@@ -5,7 +5,7 @@ use crate::{
     Bandwidth,
     Direction::{Download, Upload},
     network::{
-        Endpoint, Failure, Path,
+        Endpoint, Failure, NetworkError, Path, Registration,
         direct::{Protocol, Stream, Target},
     },
 };
@@ -19,7 +19,10 @@ const UPGRADE: u8 = 0x10;
 
 #[derive(Clone)]
 pub(super) struct Connector {
-    punch: bool,              // 只有收到有效 Connect 的本次拨号允许匹配交叉 SYN
+    punch: Option<(
+        super::quality::Counters,
+        std::sync::Arc<super::discovery::Activity>,
+    )>, // 只有收到有效 Connect 的本次拨号允许匹配交叉 SYN
     utp: Option<UtpEndpoint>, // 重拨继续使用已授权的传输端口
     counters: mse::Counters,  // 已完成及中断的握手按连接分类
     workers: mse::Workers,    // 重拨共用引擎计算上限
@@ -57,7 +60,7 @@ impl Connector {
             return Err(BtError::Unsupported);
         }
         Ok(Self {
-            punch: false,
+            punch: None,
             utp: None,
             counters: h.bt.handshakes.clone(),
             workers: mse::Workers(h.crypto.clone()),
@@ -98,11 +101,37 @@ impl Connector {
         Ok(Swarm::V1)
     }
 }
+// 只在建立传输时识别可协调的网络故障。握手和正文期间同名的 I/O 错误不能触发打洞。
+fn dial_error(error: io::Error) -> BtError {
+    use io::ErrorKind;
+    match error.kind() {
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset => {
+            NetworkError::Failed(Failure::Refused).into()
+        }
+        ErrorKind::TimedOut => NetworkError::Failed(Failure::Timeout).into(),
+        ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
+            NetworkError::Failed(Failure::Unreachable).into()
+        }
+        ErrorKind::PermissionDenied => NetworkError::Policy.into(),
+        ErrorKind::AddrInUse | ErrorKind::WouldBlock | ErrorKind::OutOfMemory => {
+            NetworkError::Capacity.into()
+        }
+        ErrorKind::Interrupted | ErrorKind::NotConnected => NetworkError::Stale.into(),
+        _ => error.into(),
+    }
+}
+
 impl Protocol for Connector {
     type Data = mse::Negotiated;
     type Socket = Stream;
+    fn registration(&self) -> Registration {
+        match self.initial {
+            Swarm::V1 => Registration::BtV1,
+            Swarm::V2 => Registration::BtV2,
+        }
+    }
     fn coordinated(&self) -> bool {
-        self.punch
+        self.punch.is_some()
     }
     fn path(&self) -> Path {
         if self.utp.is_some() {
@@ -111,25 +140,49 @@ impl Protocol for Connector {
             Path::Tcp
         }
     }
-    async fn dial(&self, address: SocketAddr) -> std::result::Result<Stream, Failure> {
-        match &self.utp {
-            Some(ep) if self.punch => ep.punch(address).map(Stream::Utp),
+    async fn dial(&self, address: SocketAddr) -> Result<Stream> {
+        // 驱动启动前已扣除实际拨号名额。现在可解除对本任务其他新请求的让位要求。
+        if let Some((_, activity)) = &self.punch {
+            activity.dialing();
+        }
+        let stream = match &self.utp {
+            Some(ep) if self.punch.is_some() => ep.punch(address).map(Stream::Utp),
             Some(ep) => ep.outgoing(address).map(Stream::Utp),
             None => TcpStream::connect(address)
                 .await
                 .map(|s| Stream::bt_tcp(s, &self.budget)),
         }
-        .map_err(|_| Failure::Refused)
+        .map_err(dial_error)?;
+        // µTP 创建字节流时还未收到 SYN 的响应。等它就绪后才进入 BT 握手阶段。
+        if let (Some((quality, activity)), Stream::Utp(socket)) = (&self.punch, &stream) {
+            socket
+                .start_with(|| quality.syn(activity))
+                .await
+                .map_err(dial_error)?;
+        } else {
+            stream.start().await.map_err(dial_error)?;
+        }
+        Ok(stream)
     }
     type Error = BtError;
     const CANCELLED: BtError = BtError::Cancelled;
     const TIMEOUT: BtError = BtError::Timeout;
     fn failure(e: BtError) -> Failure {
         match e {
+            BtError::Network(NetworkError::Failed(reason)) => reason,
+            BtError::Network(NetworkError::Capacity) => Failure::Throttled,
+            BtError::Network(_) | BtError::Cancelled => Failure::Revoked,
             BtError::Handshake => Failure::Content,
-            BtError::Cancelled => Failure::Revoked,
+            BtError::Encryption => Failure::Credentials,
             BtError::Timeout => Failure::Timeout,
             _ => Failure::Refused,
+        }
+    }
+    fn report(error: BtError) -> BtError {
+        match error {
+            // 外部调用沿用握手身份不匹配的错误码。保留加密、策略、资源等其他原因。
+            BtError::Handshake => NetworkError::Failed(Failure::Content).into(),
+            _ => error,
         }
     }
     fn fallback(&self, error: &BtError) -> Option<Self> {
@@ -148,9 +201,12 @@ impl Protocol for Connector {
         incoming: bool,
         until: Instant,
     ) -> Result<Self::Data> {
-        stream.start().await?;
+        if incoming {
+            stream.start().await?;
+        }
         // 交叉 SYN 可能让本端变成应答方，只改变握手方向，不扩大原候选授权。
-        let incoming = incoming || self.punch && stream.utp().is_some_and(|s| s.accepted_syn());
+        let incoming =
+            incoming || self.punch.is_some() && stream.utp().is_some_and(|s| s.accepted_syn());
         let mut attempt = mse::Attempt {
             counters: &self.counters,
             incoming,
@@ -172,6 +228,7 @@ impl Protocol for Connector {
             .unwrap_or(Err(BtError::Timeout));
         // 控制预算或本地计算慢不能触发重拨。收到有效 MSE 确认后也不再试明文。
         if self.retry
+            && Instant::now() < until
             && channel.waiting
             && matches!(
                 result,
@@ -186,7 +243,7 @@ impl Protocol for Connector {
             return Err(BtError::HandshakeInterrupted);
         }
         let (swarm, extended, peer_id) = result?;
-        if self.punch && self.initial == Swarm::V2 && swarm != Swarm::V2 {
+        if self.punch.is_some() && self.initial == Swarm::V2 && swarm != Swarm::V2 {
             return Err(BtError::Handshake);
         }
         let mut data = channel.finish(swarm);
@@ -409,11 +466,14 @@ impl Task {
             stream.is_some(),
         )?
         .via(utp);
+        let activity = origin.as_ref().and_then(|o| o.activity.clone());
         if punch.is_some() {
-            protocol.punch = true;
+            protocol.punch = Some((
+                self.h.bt.quality.clone(),
+                activity.clone().ok_or(BtError::Cancelled)?,
+            ));
             protocol.retry = false;
         }
-        let activity = origin.as_ref().and_then(|o| o.activity.clone());
         let managed = activity.is_some();
         let transfer = async {
             let direction = if self.finish_if_ready().await? {
@@ -471,9 +531,7 @@ impl Task {
                 );
             }
             let clock = if let Some(activity) = activity {
-                activity
-                    .connected
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.h.bt.quality.connected(&activity);
                 session::Clock::Managed(Some(activity))
             } else {
                 session::Clock::Fixed(deadline)

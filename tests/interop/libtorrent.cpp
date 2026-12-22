@@ -35,9 +35,11 @@ int main(int argc, char** argv) try {
         return 0;
     }
     const bool introduce = std::string(argv[1]) == "pex-hub";
-    const bool pex = introduce || std::string(argv[1]) == "pex";
-    const bool utp = std::string(argv[1]) == "utp";
-    const int mode = (pex || utp) ? 2 : std::stoi(argv[1]);
+    // 只接受回环 µTP 连接。B 只协调，测试在提供任何正文前就会关闭此进程。
+    const bool broker = std::string(argv[1]) == "bep55";
+    const bool pex = broker || introduce || std::string(argv[1]) == "pex";
+    const bool utp = broker || std::string(argv[1]) == "utp";
+    const int mode = broker ? 0 : (pex || utp) ? 2 : std::stoi(argv[1]);
     if (utp) {
         cfg.set_bool(settings::enable_incoming_tcp, false);
         cfg.set_bool(settings::enable_outgoing_tcp, false);
@@ -47,7 +49,7 @@ int main(int argc, char** argv) try {
     // 多个真实 TCP 监听端点都在同一台测试机上。
     if (pex) cfg.set_bool(settings::allow_multiple_connections_per_ip, true);
     const int port = std::stoi(argv[2]);
-    const bool seed = port == 0;
+    const bool seed = port == 0 && !broker;
     const int policy = mode == 0 ? settings::pe_disabled : settings::pe_forced;
     cfg.set_int(settings::in_enc_policy, policy);
     cfg.set_int(settings::out_enc_policy, policy);
@@ -73,6 +75,10 @@ int main(int argc, char** argv) try {
             (seed ? status.is_seeding : status.state == lt::torrent_status::downloading)) {
             ready = true;
             std::cout << session.listen_port() << std::endl;
+            if (broker) {
+                std::cin.get();
+                return 0;
+            }
             if (!seed) {
                 task.connect_peer({lt::make_address("127.0.0.1"), static_cast<unsigned short>(port)},
                     {}, utp ? (lt::pex_encryption | lt::pex_utp) : (mode ? lt::pex_encryption : lt::pex_flags_t{}));

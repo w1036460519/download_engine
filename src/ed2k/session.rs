@@ -371,9 +371,6 @@ impl Session<'_> {
                 self.identify(frame).await?;
                 continue;
             }
-            if self.stage == Stage::Serving {
-                self.phase_end = Instant::now() + self.config.idle_timeout;
-            }
             match frame.op {
                 INFO | INFO_ANSWER => {
                     let answer =

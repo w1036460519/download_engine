@@ -2,6 +2,8 @@
 use super::*;
 #[path = "../common/runtime.rs"]
 mod app;
+#[path = "runtime/lifecycle.rs"]
+mod lifecycle;
 use app::command;
 use download_kernel::{
     Limit, Protocol, SharePolicy,

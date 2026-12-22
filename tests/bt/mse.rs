@@ -4,7 +4,7 @@ use download_kernel::bt::{Encryption, ModeCounts, Payload, Policy};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "../interop/reference.rs"]
-mod reference;
+pub(crate) mod reference;
 
 fn settings(policy: Policy, payload: Payload, prefer_mse: bool) -> Config {
     Config {

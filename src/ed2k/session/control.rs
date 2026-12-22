@@ -231,6 +231,11 @@ impl Session<'_> {
             }
             _ => return Err(Wire),
         }
+        // 仅当前文件的有效请求延长上传空闲期限。忽略的扩展帧、拒绝的请求
+        // 以及下载中的反向查询都不能替对端续期。
+        if self.stage == Stage::Serving {
+            self.phase_end = Instant::now() + self.config.idle_timeout;
+        }
         Ok(())
     }
 }

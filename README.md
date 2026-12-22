@@ -506,7 +506,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 
 [候选和权限回归](tests/bt/discovery.rs)覆盖双来源撤销、重复拨号、暂停恢复、容量和策略热改。[磁力联合回归](tests/bt/discovery/metadata.rs)用纯 `btmh` 同时取得 Tracker 和 DHT 候选，校验后合并 PEX 对同一地址的引荐，再分别只保留 Tracker 或 DHT，通过 µTP 与 MSE 完成下载。混合磁力单独验证两套寻址版本的开关。上游代码、变更记录和实际复现见[回归记录](docs/upstream-regressions.md)。
 
-B5 勾选范围为本机协议验收。应用层调度、持久化发现开关、真实网络变化、长期做种及跨平台验证分别留给 A1 和 T2。BEP 55 已通过本机三节点验证，真实 NAT 和自有会合服务仍待独立验收。
+B5 勾选范围为本机协议验收。应用层调度、持久化发现开关、真实网络变化、长期做种及跨平台验证分别留给 A1 和 T2。BEP 55 已通过本机三节点及[独立 libtorrent 作为 B 的协调测试](tests/bt/runtime/libtorrent_broker.rs)。[公开样本测试](native/README.md#公开-bt-样本验收)区分会合应答、µTP 建连和分片交付。真实双 NAT 及自有会合服务仍待独立验收。
 
 ## E1 指定对端的 ED2K
 
@@ -738,7 +738,7 @@ settings.user_hash = user;
 
 K8 的管理与持久化回归已通过。M1、H2、B2–B5、E2.1–E2.8、A1.1 和 A1.2 的本机验收已完成。下一步由 A1.3 接入 Flutter 独立试用入口。发布前的跨平台、独立客户端和长时间混跑验收见 T2。
 
-推送和 PR 不触发工作流。手动发布时，所选平台全部构建并通过[产物验证](native/README.md#actions)后才会发布。需要检查格式、Clippy、文档或运行回归测试时，在仓库根目录执行以下命令。常规测试默认跳过 7 个依赖本机独立 libtorrent 的互通用例。
+推送和 PR 不触发工作流。手动发布时，所选平台全部构建并通过[产物验证](native/README.md#actions)后才会发布。需要检查格式、Clippy、文档或运行回归测试时，在仓库根目录执行以下命令。常规测试默认跳过 8 个依赖本机独立 libtorrent 的互通用例，以及两个需手动指定输入的原生下载测试。
 
 ```sh
 cargo fmt --all --check

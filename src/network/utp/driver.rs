@@ -7,6 +7,7 @@ use super::{
     wire::{Kind, MSS, Packet},
 };
 use bytes::Bytes;
+use futures_util::FutureExt;
 use std::{
     io,
     sync::{Arc, atomic::Ordering},
@@ -117,24 +118,35 @@ impl Driver {
         self.state().await
     }
 
-    async fn initiate(&mut self) -> io::Result<()> {
+    async fn initiate(&mut self, sent: impl FnOnce()) -> io::Result<()> {
+        let mut first_send = Some(sent);
         let mut punch = self.punch.take();
         let seq = punch.as_ref().map_or(1, |p| p.sequence);
         let mut saw_syn = false;
         for seconds in [1, 2, 4, 8] {
             self.send(Kind::Syn, seq, Bytes::new()).await?;
+            if let Some(sent) = first_send.take() {
+                sent();
+            }
             let reply = timeout(Duration::from_secs(seconds), async {
                 while let Some(p) = self.inbound.recv().await {
                     if p.generation != self.generation {
                         return Err(io::ErrorKind::Interrupted);
                     }
                     match p.packet.kind {
-                        Kind::Reset => return Err(io::ErrorKind::ConnectionRefused),
+                        Kind::Reset => return Ok(p),
                         Kind::State if p.packet.ack == seq => return Ok(p),
                         Kind::Syn => {
+                            let Some(crossing) = &punch else { continue };
+                            let first = !saw_syn;
                             saw_syn = true;
-                            if punch.as_ref().is_some_and(|q| q.prefer_remote(&p)) {
+                            if crossing.prefer_remote(&p) {
                                 return Ok(p);
+                            }
+                            // 首包可能比对端的 CONNECT 先到。仅在首个重传周期内
+                            // 尝试补发一次，额度不足时继续收包，沿用原定时器。
+                            if first && seconds == 1 {
+                                let _ = self.send(Kind::Syn, seq, Bytes::new()).now_or_never();
                             }
                         }
                         _ => {}
@@ -149,27 +161,18 @@ impl Driver {
             let mut response = response?;
             let mut queued = None;
             if let Some(punch) = &mut punch {
-                // libtorrent 可能同时回应本机 SYN 并发起出站连接。若 STATE 先到，
-                // 限时等下一包，避免重复连接裁决丢掉已选中的方向。普通拨号不等待。
-                if !saw_syn
-                    && let Ok(Some(next)) =
-                        timeout(Duration::from_millis(100), self.inbound.recv()).await
-                {
-                    if next.generation != self.generation {
-                        return Err(io::ErrorKind::Interrupted.into());
-                    }
-                    if next.packet.kind == Kind::Syn {
-                        if punch.prefer_remote(&next) {
-                            response = next;
-                        }
-                    } else {
-                        queued = Some(next);
-                    }
+                if !saw_syn {
+                    queued = punch
+                        .wait_for_crossing(&mut self.inbound, &mut response)
+                        .await?;
                 }
                 if response.packet.kind == Kind::Syn {
                     self.key = punch.adopt(&self.pipe, &response)?;
                     return self.acknowledge_syn(response).await;
                 }
+            }
+            if response.packet.kind == Kind::Reset {
+                return Err(io::ErrorKind::ConnectionRefused.into());
             }
             self.measure(&response);
             self.send_id = self.key.1.wrapping_add(1);
@@ -184,10 +187,10 @@ impl Driver {
         Err(io::ErrorKind::TimedOut.into())
     }
 
-    pub async fn start(&mut self) -> io::Result<()> {
+    pub async fn start(&mut self, sent: impl FnOnce()) -> io::Result<()> {
         match self.syn.take() {
             Some(syn) => self.acknowledge_syn(syn).await?,
-            None => self.initiate().await?,
+            None => self.initiate(sent).await?,
         }
         self.update_credit();
         Ok(())

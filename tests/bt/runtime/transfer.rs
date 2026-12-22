@@ -647,6 +647,65 @@ async fn disabled_completed_announces_keep_upload_alive_and_can_restart() {
 }
 
 #[tokio::test]
+async fn first_tracker_is_visible_before_resume_for_each_authorized_swarm() {
+    use download_kernel::bt::tracker::Reachability;
+    for versions in [vec![Swarm::V1], vec![Swarm::V2], vec![Swarm::V1, Swarm::V2]] {
+        let dir = tempfile::tempdir().unwrap();
+        let site = server().await;
+        let cfg = Arc::new(settings());
+        let source = || {
+            if versions == [Swarm::V1] {
+                return BtSource::Torrent {
+                    torrent: Torrent::parse(&single(b"data", 4)).unwrap(),
+                    entries: files(&dir, 4),
+                };
+            }
+            let mut uri = format!("magnet:?xt=urn:btmh:1220{}", "ab".repeat(32));
+            if versions.contains(&Swarm::V1) {
+                uri.push_str(&format!("&xt=urn:btih:{}", "cd".repeat(20)));
+            }
+            BtSource::PublicMagnet {
+                magnet: Magnet::parse(&uri).unwrap(),
+                directory: dir.path().into(),
+            }
+        };
+        let app = open(&dir).await;
+        let mut t = app.add_bt(source(), cfg.clone(), true).await.unwrap();
+        let id = t.id();
+        wait(&mut t, BtState::Paused).await;
+        assert!(app.bt_trackers(id).await.unwrap().is_empty());
+        let url = endpoint(&site);
+        let update = app
+            .update_bt_trackers(id, vec![url.clone(), url], None)
+            .await
+            .unwrap();
+        assert_eq!((update.added, update.duplicated, update.total), (1, 1, 1));
+        let paused = app.bt_trackers(id).await.unwrap();
+        assert_eq!(paused.iter().map(|s| s.swarm).collect::<Vec<_>>(), versions);
+        for status in &paused {
+            assert_eq!((status.index, status.state), (1, Reachability::Unchecked));
+            assert_eq!(
+                (status.requests, status.in_flight, status.next_at_ms),
+                (0, false, None)
+            );
+            assert_eq!(status.traffic, Default::default());
+        }
+        app.shutdown().await.unwrap();
+        let app = open(&dir).await;
+        let mut restored = app.restore_bt(id, source(), cfg).await.unwrap();
+        wait(&mut restored, BtState::Paused).await;
+        assert_eq!(app.bt_trackers(id).await.unwrap(), paused);
+        quiet(&site).await;
+        command(&app, Command::Resume(Target::Task(id))).await;
+        for _ in versions {
+            assert!(reply(&site, &response(&[])).await.contains("event=started"));
+        }
+        app.set_online(false).await.unwrap();
+        app.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn tracker_increment_is_idempotent_wakes_waiter_and_restores_policy_and_backoff() {
     let dir = tempfile::tempdir().unwrap();
     let app = open(&dir).await;

@@ -1,5 +1,5 @@
 //! 按连接记录真实邻居和引荐关系。引荐列表与已验证的邻居分开，永远不直接转发引荐。
-use super::{Swarm, reachable, wire::Delta};
+use super::{Settings, Swarm, reachable, wire::Delta};
 use crate::network::ConnectionId;
 use std::{
     collections::{HashMap, HashSet},
@@ -21,6 +21,13 @@ pub(super) struct Contact {
     pub encrypted: bool,       // 仅转发对端的偏好
 }
 impl Contact {
+    /// 出站 TCP 的本地临时端口与本机对外通告的监听端口可能不同。
+    pub(super) fn is_local(&self, addr: SocketAddr, settings: &Settings) -> bool {
+        addr == self.local
+            || (addr.ip() == self.local.ip()
+                && settings.port.is_some_and(|p| p.get() == addr.port()))
+    }
+
     pub(super) fn endpoint(&self) -> Option<SocketAddr> {
         if self.incoming {
             Some(SocketAddr::new(self.remote.ip(), self.port?))
@@ -60,9 +67,10 @@ impl Book {
         });
     }
 
-    pub fn apply(&mut self, id: ConnectionId, delta: Delta, limit: usize) {
+    /// 返回完成授权、去重和容量裁剪后真正新增的候选数。
+    pub fn apply(&mut self, id: ConnectionId, delta: Delta, limit: usize) -> usize {
         let Some(sender) = self.live.get(&id).copied() else {
-            return;
+            return 0;
         };
         let swarm = sender.swarm;
         for addr in delta.dropped {
@@ -76,6 +84,10 @@ impl Book {
                 }
             }
         }
+        if delta.added.is_empty() {
+            return 0;
+        }
+        let before = self.leads.len();
         let mut used = self
             .leads
             .values()
@@ -111,6 +123,7 @@ impl Book {
                 used += 1;
             }
         }
+        self.leads.len() - before
     }
 
     pub fn candidates(&self) -> Vec<(Swarm, SocketAddr, CancellationToken)> {
@@ -134,7 +147,7 @@ impl Book {
         result
     }
 
-    pub fn outbound(&self, id: ConnectionId) -> Option<Outbound> {
+    pub fn outbound(&self, id: ConnectionId, settings: &Settings) -> Option<Outbound> {
         let to = self.live.get(&id)?;
         let extension = to.extension?;
         let mut list = Vec::new();
@@ -154,8 +167,8 @@ impl Book {
             };
             if Some(addr) == to.endpoint()
                 || addr == to.remote
-                || addr == to.local
-                || addr == peer.local
+                || to.is_local(addr, settings)
+                || peer.is_local(addr, settings)
                 || !reachable(to.remote, addr)
             {
                 continue;

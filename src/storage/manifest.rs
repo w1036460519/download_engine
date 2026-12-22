@@ -199,8 +199,10 @@ impl Database {
             )?;
             tx.commit()?;
         }
-        if !ranges.is_empty() && !identity.matches(&path).map_err(RecoveryError::output)? {
-            return Err(Error::FileChanged.into());
+        if !ranges.is_empty() {
+            identity
+                .checked_metadata(&path)
+                .map_err(RecoveryError::output)?;
         }
         Ok(ranges)
     }

@@ -6,7 +6,7 @@ use std::{
     process::{Child, Command as Process, Stdio},
 };
 
-fn compile(dir: &Path) -> PathBuf {
+pub(crate) fn compile(dir: &Path) -> PathBuf {
     let binary = dir.join("reference-peer");
     let status = Process::new("clang++")
         .args([
@@ -37,11 +37,16 @@ fn compile(dir: &Path) -> PathBuf {
     binary
 }
 
-struct Client(Child);
+pub(crate) struct Client(Child);
 async fn launch(binary: &Path, dir: &Path, mode: u8, target: u16) -> (Client, u16) {
     launch_mode(binary, dir, &mode.to_string(), target).await
 }
-async fn launch_mode(binary: &Path, dir: &Path, mode: &str, target: u16) -> (Client, u16) {
+pub(crate) async fn launch_mode(
+    binary: &Path,
+    dir: &Path,
+    mode: &str,
+    target: u16,
+) -> (Client, u16) {
     let mut client = Client(
         Process::new(binary)
             .current_dir(dir)

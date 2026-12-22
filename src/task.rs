@@ -1,4 +1,5 @@
 //! 单写者任务控制器。运行句柄代表工作仍未退出，取消后须释放所有副本。
+pub(crate) mod registry;
 mod run;
 use crate::{
     Bandwidth, Direction, Protocol,
@@ -389,6 +390,8 @@ impl Engine {
         }
         self.keys.remove(&task.key);
         self.tasks.remove(&id);
+        registry::trim(&mut self.keys);
+        registry::trim(&mut self.tasks);
         self.bandwidth.forget(id);
         Ok(())
     }

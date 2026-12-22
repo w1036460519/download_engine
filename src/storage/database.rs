@@ -125,6 +125,7 @@ impl Database {
             snapshot BLOB NOT NULL
         ) STRICT;",
         )?;
+        tx.execute_batch(include_str!("retired.sql"))?;
         let namespace =
             tx.query_row("SELECT namespace FROM kernel WHERE singleton=1", [], |r| {
                 r.get(0)
@@ -286,6 +287,7 @@ impl Database {
 
     pub fn recover(&mut self) -> Result<Recovery, Error> {
         self.recover_moves()?;
+        self.retry_retired_parts()?;
         let settings = decode(
             self.conn
                 .query_row("SELECT settings FROM kernel", [], |r| r.get(0))?,

@@ -1,4 +1,5 @@
 //! RustRover 手动下载入口。仅测试编译，普通 cargo test 不会访问公网。
+mod samples;
 use super::archive;
 use crate::{
     config::Settings,
@@ -45,19 +46,7 @@ async fn download_magnet() -> Result<()> {
     );
 
     // 正式配置只接受数字地址。DNS 不可用时仍可以使用链接里的 Tracker 和直连节点。
-    let mut nodes = Vec::new();
-    for host in [
-        "router.bittorrent.com:6881",
-        "router.utorrent.com:6881",
-        "dht.transmissionbt.com:6881",
-    ] {
-        if let Ok(Ok(mut addresses)) =
-            timeout(Duration::from_secs(3), tokio::net::lookup_host(host)).await
-            && let Some(addr) = addresses.find(|a| a.is_ipv4() && crate::config::allowed(false, *a))
-        {
-            nodes.push(addr);
-        }
-    }
+    let nodes = bootstrap().await;
     println!("DHT 引导节点数={}", nodes.len());
     if nodes.is_empty() && magnet.trackers().is_empty() && magnet.peers().is_empty() {
         return Err("没有可用的节点发现来源，请检查 DNS 或使用带 Tracker 的磁力链接".into());
@@ -208,4 +197,21 @@ async fn reopen_pending_magnet() -> Result<()> {
         app.shutdown().await?;
     }
     Ok(())
+}
+
+async fn bootstrap() -> Vec<std::net::SocketAddr> {
+    let mut nodes = Vec::new();
+    for host in [
+        "router.bittorrent.com:6881",
+        "router.utorrent.com:6881",
+        "dht.transmissionbt.com:6881",
+    ] {
+        if let Ok(Ok(mut addresses)) =
+            timeout(Duration::from_secs(3), tokio::net::lookup_host(host)).await
+            && let Some(addr) = addresses.find(|a| a.is_ipv4() && crate::config::allowed(false, *a))
+        {
+            nodes.push(addr);
+        }
+    }
+    nodes
 }

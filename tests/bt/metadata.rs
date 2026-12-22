@@ -96,7 +96,13 @@ async fn layout_mismatch_and_duplicate_changes_do_not_touch_disk_or_extend_grant
 async fn empty_selection_finishes_without_an_artificial_wire_request() {
     let f = Fixture::new().await;
     let t = f.task(b"", 4).await;
-    assert!(t.finish_if_ready().await.unwrap());
+    // 多个会话可能同时看到完成条件，只有一次提交，其余会话也能转入做种。
+    let (a, b, c) = tokio::join!(
+        t.finish_if_ready(),
+        t.finish_if_ready(),
+        t.finish_if_ready()
+    );
+    assert_eq!([a, b, c], [Ok(true); 3]);
     assert_eq!(
         f.h.snapshot(t.id()).await.unwrap().task.download,
         Download::Completed

@@ -196,3 +196,60 @@ async fn mass_resume_and_network_rotation_never_reset_the_shared_dial_window() {
     drop(c);
     close(h, w).await;
 }
+
+/// 只使用内存握手，分批拨号后同时持有全部连接。每次换网都复用四个任务，
+/// 让上代来源、连接或计数残留在下一轮实际阻塞准入。
+#[tokio::test(start_paused = true)]
+async fn full_pool_reclaims_every_slot_across_network_rotations() {
+    let mut l = limits();
+    l.connections = 128;
+    l.per_task = 32;
+    l.task_streams = 32;
+    l.sources = 32;
+    l.dialing = 16;
+    l.dials_per_second = 20;
+    l.callback_reserve = 0;
+    let (h, w) = start(l, policy());
+    let net = h.network();
+    let mut tasks = Vec::new();
+    for (i, protocol) in [Bt, Ed2k, Bt, Ed2k].into_iter().enumerate() {
+        tasks.push((task(&h, protocol, &format!("pool-{i}")).await, protocol));
+    }
+    let mut epoch = net.usage().epoch;
+    for round in 0..stress::rounds() {
+        // 开启 ED2K 入站时预留两个回调，其他普通连接不得占用。
+        l.callback_reserve = (round % 2) * 2;
+        assert_eq!(net.configure(l, policy()).unwrap(), epoch);
+        let capacity = l.connections - l.callback_reserve;
+        let mut leases = Vec::with_capacity(capacity);
+        let driver = Driver::script([]);
+        for i in 0..capacity {
+            if i % l.dials_per_second == 0 {
+                advance(Duration::from_secs(1)).await;
+            }
+            let (id, protocol) = tasks[i % tasks.len()];
+            let mut candidate = spec(protocol, (i + 1) as u8);
+            candidate.epoch = epoch;
+            let lease = channel(&h, source(&h, id, candidate).await).await;
+            lease.connect(driver.clone(), None).await.unwrap();
+            leases.push(lease);
+        }
+        let u = net.usage();
+        assert_eq!(
+            (u.occupied, u.connected, u.sources, u.streams),
+            (capacity, capacity, capacity, capacity)
+        );
+        assert_eq!(
+            net.inbound(addr(201), None).err(),
+            Some(NetworkError::Capacity)
+        );
+        assert_eq!(driver.count(), capacity);
+
+        epoch = net.network_changed().unwrap();
+        assert!(leases.iter().all(ChannelLease::is_cancelled));
+        drop(leases);
+        stress::assert_drained(&h).await;
+        assert_eq!(net.usage().sources, 0);
+    }
+    close(h, w).await;
+}

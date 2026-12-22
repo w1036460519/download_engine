@@ -135,6 +135,8 @@ impl Default for Policy {
 }
 
 /// 调用方提供所有资源边界。次数使用过去一秒的滑动窗口，零代表不准入。
+/// 同一 BT 任务同版本同地址的内建出站路径共用一个 sources 名额。
+/// TCP、普通 µTP 和临时协调 µTP 各占一条 routes，物理连接仍逐次申请。
 #[derive(Clone, Copy)]
 pub struct Limits {
     pub connections: usize,            // 物理连接与在途尝试总数

@@ -32,27 +32,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class NativeTest(unittest.TestCase):
-    def setUp(self):
-        library = ctypes.CDLL(str(LIBRARY.resolve(strict=True)))
-        self.start = library.engine_start
-        self.start.argtypes = [ctypes.c_char_p]
-        self.start.restype = ctypes.c_int32
-        self.stop = library.engine_stop
-        self.stop.argtypes = []
-        self.stop.restype = None
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.addCleanup(self.stop)
-        self.root = Path(tmp.name)
-        self.config = dict(document_path=tmp.name, client_id="ci", loopback_only=True,
-                           auth_token=secrets.token_hex(32), bt_port=54666, ed2k_port=54662)
-        self.port = self.launch()
-
-    def launch(self):
-        port = self.start(json.dumps(self.config).encode())
-        self.assertGreater(port, 0)
-        return port
+class LoopbackApi(unittest.TestCase):
+    """Shared management API assertions for native smoke and soak runs."""
 
     def call(self, path, data=None, *, token=None, code=0, diagnostics=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -82,8 +63,31 @@ class NativeTest(unittest.TestCase):
             if "Finished" in r["phase"]:
                 self.assertEqual(r["phase"]["Finished"], {"Ok": "Applied"})
                 return r["operation_id"]
-            time.sleep(0.02)
+            time.sleep(0.005)
         self.fail("command did not drain")
+
+
+class NativeTest(LoopbackApi):
+    def setUp(self):
+        library = ctypes.CDLL(str(LIBRARY.resolve(strict=True)))
+        self.start = library.engine_start
+        self.start.argtypes = [ctypes.c_char_p]
+        self.start.restype = ctypes.c_int32
+        self.stop = library.engine_stop
+        self.stop.argtypes = []
+        self.stop.restype = None
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(self.stop)
+        self.root = Path(tmp.name)
+        self.config = dict(document_path=tmp.name, client_id="ci", loopback_only=True,
+                           auth_token=secrets.token_hex(32), bt_port=54666, ed2k_port=54662)
+        self.port = self.launch()
+
+    def launch(self):
+        port = self.start(json.dumps(self.config).encode())
+        self.assertGreater(port, 0)
+        return port
 
     def test_offline_start_and_repeated_transitions_release_inbound_ports(self):
         self.stop()
@@ -426,9 +430,19 @@ class NativeTest(unittest.TestCase):
                 peer["sent"] += len(chunk)
         self.assertEqual(path.read_bytes(), payload)
         self.assertEqual(task["verified"], len(payload))
+        quality = self.call("session")["bt_quality"]
+        self.assertEqual(quality["version"], 1)
+        self.assertEqual(quality["metadata"]["verified"], 1)
+        self.assertEqual(quality["direct"]["delivered"], 1)
+        self.assertEqual(quality["rates"]["punch"], {"successes": 0, "settled": 0})
+        again = self.call("session")["bt_quality"]
+        self.assertEqual(quality["run"], again["run"])
+        self.assertGreater(again["sequence"], quality["sequence"])
+        self.assertEqual(again["direct"]["delivered"], 1)
         end = time.monotonic() + 8
         while True:
-            traffic = self.call("session")["bt_traffic"]
+            session = self.call("session")
+            traffic = session["bt_traffic"]
             if any(b"event=stopped" in e for e in events) and traffic["tracker_http"] == tracker:
                 break
             self.assertLess(time.monotonic(), end, (traffic, tracker, len(events)))

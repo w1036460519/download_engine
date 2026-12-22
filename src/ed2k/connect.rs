@@ -11,7 +11,7 @@ use crate::{
     Direction::{Download, Upload},
     Error, Share,
     network::{
-        Endpoint, Failure,
+        Endpoint, Failure, NetworkError,
         direct::{Link, Protocol, Target},
     },
 };
@@ -72,14 +72,14 @@ impl Protocol for Connector {
     fn path(&self) -> crate::network::Path {
         crate::network::Path::Tcp
     }
-    async fn dial(&self, address: SocketAddr) -> std::result::Result<Socket, Failure> {
+    async fn dial(&self, address: SocketAddr) -> Result<Socket> {
         if !self.approval.valid(address) {
-            return Err(Failure::Revoked);
+            return Err(NetworkError::Failed(Failure::Revoked).into());
         }
         TcpStream::connect(address)
             .await
             .map(Socket::new)
-            .map_err(|_| Failure::Unreachable)
+            .map_err(|_| NetworkError::Failed(Failure::Unreachable).into())
     }
     type Error = Ed2kError;
     type Data = Capabilities;
@@ -87,6 +87,7 @@ impl Protocol for Connector {
     const CANCELLED: Ed2kError = Ed2kError::Cancelled;
     fn failure(e: Ed2kError) -> Failure {
         match e {
+            Ed2kError::Network(NetworkError::Failed(reason)) => reason,
             Ed2kError::Cancelled => Failure::Revoked,
             Ed2kError::Handshake => Failure::Credentials,
             _ => Failure::Refused,

@@ -186,6 +186,7 @@ enum Message {
         TaskId,
         SourcePhase,
         Box<SourceSpec>,
+        crate::network::Registration,
         Reply<Result<Source, NetworkError>>,
     ),
     Channel(
@@ -254,7 +255,13 @@ impl EngineHandle {
         task: TaskId,
         spec: SourceSpec,
     ) -> Result<Source, NetworkError> {
-        self.register_at(task, SourcePhase::Transfer, spec).await
+        self.register_at(
+            task,
+            SourcePhase::Transfer,
+            spec,
+            crate::network::Registration::Standard,
+        )
+        .await
     }
 
     pub(crate) async fn server_lease(
@@ -304,8 +311,9 @@ impl EngineHandle {
         task: TaskId,
         phase: SourcePhase,
         spec: SourceSpec,
+        kind: crate::network::Registration,
     ) -> Result<Source, NetworkError> {
-        self.call(|tx| Message::Register(task, phase, Box::new(spec), tx))
+        self.call(|tx| Message::Register(task, phase, Box::new(spec), kind, tx))
             .await?
     }
 

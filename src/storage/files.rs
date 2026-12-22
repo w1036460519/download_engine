@@ -47,6 +47,23 @@ impl Identity {
     pub fn matches(&self, path: &Path) -> Result<bool, Error> {
         Ok(Self::inspect(path)?.as_ref() == Some(self))
     }
+
+    /// 已登记的输出文件复核。只有父目录可达时，文件缺失才足以撤销原有断点。
+    /// 卷离线时让恢复流程隔离该任务，保留证据，待下次启动重新核对。
+    pub(super) fn checked_metadata(&self, path: &Path) -> Result<Metadata, Error> {
+        let meta = match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                canonical(path)?;
+                super::diagnostics::report("metadata", path, &e, None, false);
+                return Err(Error::FileChanged);
+            }
+            other => other.storage("metadata", path)?,
+        };
+        if Self::of(&meta)? != *self {
+            return Err(Error::FileChanged);
+        }
+        Ok(meta)
+    }
 }
 
 pub(super) fn metadata(path: &Path) -> Result<Option<Metadata>, Error> {
@@ -93,9 +110,7 @@ impl Checkpoint {
     }
 
     pub(super) fn verify(&self, identity: &Identity, sync: bool) -> Result<(), Error> {
-        if !identity.matches(&self.path)? {
-            return Err(Error::FileChanged);
-        }
+        identity.checked_metadata(&self.path)?;
         // Windows 的 FlushFileBuffers 要求 GENERIC_WRITE。恢复复核只读即可。
         let mut file = File::options()
             .read(true)
@@ -134,10 +149,8 @@ impl Checkpoint {
         }
         let after = file.metadata().storage("metadata", &self.path)?;
         let actual: [u8; 32] = digest.finalize().into();
-        if actual != self.sha256
-            || before.modified().ok() != after.modified().ok()
-            || !identity.matches(&self.path)?
-        {
+        identity.checked_metadata(&self.path)?;
+        if actual != self.sha256 || before.modified().ok() != after.modified().ok() {
             return Err(Error::FileChanged);
         }
         Ok(())

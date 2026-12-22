@@ -2,24 +2,32 @@
 use super::{BtError, Result, Torrent, wire::Bits};
 use crate::{
     Download, EngineHandle, Error, Protocol, TaskId, TaskKey,
-    controller::{Command, Outcome},
+    controller::{Command, Lease, Outcome},
     integrity::ProofKind,
     storage::{Entry, Layout, Unit},
+    task::registry::{Registered, TaskRegistry},
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     ops::Range,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex},
 };
 use tokio::sync::watch;
 
 #[derive(Clone, Default)]
 pub(crate) struct Registry {
+    pub(crate) quality: super::quality::Counters, // 当前引擎所有托管 BT 任务的累计快照
     pub(crate) trackers: super::tracker::Registry, // 同一实例只保留一套通告时序和来源授权
-    pub(super) metadata: super::magnet::Budget,    // 每引擎并行解析数量，独立于正文名额
-    tasks: Arc<Mutex<HashMap<TaskId, Weak<Shared>>>>, // 当前引擎内同一任务共用选片表
-    pub(super) handshakes: super::mse::Counters,   // 按引擎统计握手结果，释放任务不会重复计算
+    pub(super) metadata: super::magnet::Budget,   // 每引擎并行解析数量，独立于正文名额
+    tasks: TaskRegistry<Shared>,                  // 当前引擎内同一任务共用选片表
+    pub(super) handshakes: super::mse::Counters,  // 按引擎统计握手结果，释放任务不会重复计算
+}
+
+#[cfg(test)]
+impl Registry {
+    pub(crate) fn registered_tasks(&self) -> usize {
+        self.tasks.len()
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -60,7 +68,7 @@ struct Shared {
 pub struct Task {
     pub(super) h: EngineHandle,
     pub(super) id: TaskId,
-    shared: Arc<Shared>,
+    shared: Arc<Registered<Shared>>,
 }
 
 pub(super) enum Install {
@@ -176,24 +184,14 @@ impl Torrent {
             h.network().protect_private(id)?;
         }
 
-        let shared = {
-            let mut map = h.bt.tasks.lock().unwrap();
-            map.retain(|_, w| w.strong_count() > 0);
-            if let Some(active) = map.get(&id).and_then(Weak::upgrade) {
-                active
-            } else {
-                let shared = Arc::new(Shared {
-                    pex: Default::default(),
-                    received: Default::default(),
-                    meta: self,
-                    proof_cache: Default::default(),
-                    book: Mutex::new(Book::new(slots)),
-                    changes: watch::channel(()).0,
-                });
-                map.insert(id, Arc::downgrade(&shared));
-                shared
-            }
-        };
+        let shared = h.bt.tasks.get_or_insert_with(id, || Shared {
+            pex: Default::default(),
+            received: Default::default(),
+            meta: self,
+            proof_cache: Default::default(),
+            book: Mutex::new(Book::new(slots)),
+            changes: watch::channel(()).0,
+        });
         let task = Task {
             h: h.clone(),
             id,
@@ -206,7 +204,7 @@ impl Torrent {
 
 impl Task {
     pub(super) fn current(h: &EngineHandle, id: TaskId) -> Option<Self> {
-        let shared = h.bt.tasks.lock().unwrap().get(&id)?.upgrade()?;
+        let shared = h.bt.tasks.get(id)?;
         (!shared.meta.is_private()).then(|| Self {
             h: h.clone(),
             id,
@@ -277,17 +275,39 @@ impl Task {
         Ok(())
     }
 
+    /// 仅按选中范围判断下载需求，未选文件可能仍有缺片。
+    pub(super) fn needs_data(&self) -> bool {
+        self.shared.book.lock().unwrap().remaining != 0
+    }
+
     /// 零长选择或最后一个断点已提交但完成事务尚未落库时，可通过本方法原地完成。
     /// 缺片时返回 false，暂停及删除等状态由控制器拒绝。
     pub async fn finish_if_ready(&self) -> Result<bool> {
-        if self.shared.book.lock().unwrap().remaining != 0 {
+        if self.needs_data() {
             return Ok(false);
         }
         if self.h.snapshot(self.id).await?.task.download != Download::Completed {
-            let lease = self.h.download_ready(self.id).await?;
-            self.h.complete(&lease).await?;
+            self.finish_download(None).await?;
         }
         Ok(true)
+    }
+
+    /// 最后一片发布后，已有会话和刚完成握手的会话都可能发起完成提交。
+    /// 只在同一任务确已完成时接受过期回执，暂停、删除和写盘错误仍须向上传递。
+    pub(super) async fn finish_download(&self, lease: Option<&Lease>) -> Result<()> {
+        let result = match lease {
+            Some(lease) => self.h.complete(lease).await,
+            None => match self.h.download_ready(self.id).await {
+                Ok(lease) => self.h.complete(&lease).await,
+                Err(e) => Err(e),
+            },
+        };
+        if matches!(result, Err(Error::Stale | Error::Completed))
+            && self.h.snapshot(self.id).await?.task.download == Download::Completed
+        {
+            return Ok(());
+        }
+        Ok(result?)
     }
 
     pub(super) fn left(&self) -> u64 {
@@ -359,7 +379,7 @@ impl Registry {
         manifest: &crate::storage::Manifest,
         ranges: &[Range<u64>],
     ) {
-        let Some(shared) = self.tasks.lock().unwrap().get(&id).and_then(Weak::upgrade) else {
+        let Some(shared) = self.tasks.get(id) else {
             return;
         };
         let size = shared.meta.size;
@@ -415,7 +435,7 @@ impl Book {
 
 pub(super) struct Piece {
     generation: u64,
-    shared: Arc<Shared>,
+    shared: Arc<Registered<Shared>>,
     pub index: u32,
     digest: Sha256,
     offset: u32,

@@ -151,23 +151,10 @@ async fn sqlite_error_during_recheck_still_fails_store_startup() {
     assert_eq!(f.try_open().await.err(), Some(Error::Storage));
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn unreadable_stream_and_checkpoint_keep_evidence_across_management_changes() {
-    use download_kernel::controller::Target;
-    use std::os::unix::fs::PermissionsExt;
-
-    let f = Store::new();
-    let (h, w) = f.open().await;
-    let stream = create(&h, add(Http, "stream", Layout::Stream(f.path("out")))).await;
-    let d = h.download_ready(stream).await.unwrap();
-    write(&h, &d, 0, b"abcd").await.unwrap();
-    h.complete(&d).await.unwrap();
-    drop(d);
-    let file = f.path("unmanaged");
+async fn checkpoint(h: &EngineHandle, file: PathBuf) -> TaskId {
     fs::write(&file, b"data").unwrap();
     let bt = create(
-        &h,
+        h,
         Command::Add {
             key: TaskKey {
                 protocol: Bt,
@@ -184,7 +171,7 @@ async fn unreadable_stream_and_checkpoint_keep_evidence_across_management_change
     h.checkpoint(
         &d,
         Checkpoint {
-            path: file.clone(),
+            path: file,
             range: unit.range,
             sha256: unit.sha256,
             evidence: unit.evidence,
@@ -193,6 +180,97 @@ async fn unreadable_stream_and_checkpoint_keep_evidence_across_management_change
     .await
     .unwrap();
     drop(d);
+    bt
+}
+
+#[tokio::test]
+async fn offline_output_directory_preserves_units_and_checkpoints_until_it_returns() {
+    let f = Store::new();
+    let root = f.path("volume");
+    let offline = f.path("offline");
+    fs::create_dir(&root).unwrap();
+    let (h, w) = f.open().await;
+    let healthy = single(&f, &h).await;
+    let bt = checkpoint(&h, root.join("unmanaged")).await;
+    let managed = create(
+        &h,
+        add(
+            Bt,
+            "managed",
+            Layout::Files(vec![f.selected("volume/out", 4, true)]),
+        ),
+    )
+    .await;
+    let d = h.download_ready(managed).await.unwrap();
+    write(&h, &d, 0, b"data").await.unwrap();
+    h.verify_unit(&d, v1(0, b"data")).await.unwrap();
+    h.complete(&d).await.unwrap();
+    drop(d);
+    close(h, w).await;
+
+    // 任务库所在卷仍可用。仅下载目录暂时消失，不能由一次启动永久清空已提交证据。
+    fs::rename(&root, &offline).unwrap();
+    let (h, w) = f.open().await;
+    for id in [managed, bt] {
+        let view = h.snapshot(id).await.unwrap();
+        assert!(view.recovery_blocked, "task {id:?}");
+        assert_eq!(
+            (
+                view.task.verified,
+                view.task.shareable,
+                view.task.recoverable
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(h.upload_ready(id, 0..4).await.err(), Some(Error::Storage));
+    }
+    assert!(h.units(managed).await.unwrap().is_empty());
+    assert!(h.checkpoints(bt).await.unwrap().is_empty());
+    assert_eq!(h.snapshot(healthy).await.unwrap().task.recoverable, 8);
+    close(h, w).await;
+
+    fs::rename(&offline, &root).unwrap();
+    let (h, w) = f.open().await;
+    assert_eq!(h.units(managed).await.unwrap(), vec![v1(0, b"data")]);
+    assert_eq!(h.checkpoints(bt).await.unwrap().len(), 1);
+    for id in [managed, bt] {
+        let view = h.snapshot(id).await.unwrap();
+        assert!(!view.recovery_blocked);
+        assert_eq!(view.task.recoverable, 4);
+        drop(h.upload_ready(id, 0..4).await.unwrap());
+    }
+    close(h, w).await;
+
+    // 卷仍在线、仅文件被删除时，原有内容授权必须失效。
+    for name in ["out", "unmanaged"] {
+        fs::remove_file(root.join(name)).unwrap();
+    }
+    let (h, w) = f.open().await;
+    for id in [managed, bt] {
+        let view = h.snapshot(id).await.unwrap();
+        assert!(!view.recovery_blocked);
+        assert_eq!(view.task.recoverable, 0);
+    }
+    assert!(h.units(managed).await.unwrap().is_empty());
+    assert!(h.checkpoints(bt).await.unwrap().is_empty());
+    close(h, w).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_stream_and_checkpoint_keep_evidence_across_management_changes() {
+    use download_kernel::controller::Target;
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let stream = create(&h, add(Http, "stream", Layout::Stream(f.path("out")))).await;
+    let d = h.download_ready(stream).await.unwrap();
+    write(&h, &d, 0, b"abcd").await.unwrap();
+    h.complete(&d).await.unwrap();
+    drop(d);
+    let file = f.path("unmanaged");
+    let bt = checkpoint(&h, file.clone()).await;
     close(h, w).await;
     let paths = [f.path("out"), file];
     for path in &paths {

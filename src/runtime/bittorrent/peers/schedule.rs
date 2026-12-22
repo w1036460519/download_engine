@@ -38,7 +38,7 @@ pub(super) struct Schedule {
 }
 
 impl Schedule {
-    /// Tracker 已有的地址也能收到 PEX 引荐。只移动优先级变化的条目，保留原排队时间。
+    /// Tracker 和 PEX 共用直连排队时间。切换到邀请或退回直连时按各自的期限重新排队。
     /// 重复通告不重复入队，候选消失或已在拨号时从队列删除。
     pub(super) fn refresh(&mut self, entries: impl Iterator<Item = Entry>) {
         let mut pending: HashMap<_, _> = entries.map(|e| (e.key, e)).collect();
@@ -48,7 +48,9 @@ impl Schedule {
                     return false;
                 };
                 if old.priority != next.priority {
-                    next.at = old.at;
+                    if old.priority != Priority::Invited && next.priority != Priority::Invited {
+                        next.at = old.at;
+                    }
                     return false;
                 }
                 pending.remove(&old.key);
@@ -159,6 +161,22 @@ mod tests {
             batch.retain(|e| e.key != first.key);
         }
         assert_eq!(queue.first(now), None);
+    }
+
+    #[test]
+    fn invitation_withdrawal_restores_the_original_direct_deadline() {
+        let mut queue = Schedule::default();
+        let now = Instant::now();
+        let direct = entry(1, now + Duration::from_secs(15), Ordinary);
+        let invite = entry(1, now, Invited);
+        queue.insert(direct);
+        queue.refresh([invite].into_iter());
+        assert_eq!(queue.first(now), Some(invite));
+        // 未取得连接名额前撤销邀请，保留普通地址的原退避时间。
+        queue.refresh([direct].into_iter());
+        assert_eq!(queue.first(now), Some(direct));
+        assert_eq!(take(&mut queue, direct.at), direct);
+        assert_eq!(queue.first(direct.at), None);
     }
 
     #[test]

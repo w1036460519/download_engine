@@ -108,6 +108,11 @@ impl Stream {
         self.0.router.socket.local_addr()
     }
     pub(crate) async fn start(&self) -> io::Result<()> {
+        self.start_with(|| {}).await
+    }
+
+    /// 在首次 SYN 实际发出后同步通知一次。准入拒绝、排队取消和重传不会触发。
+    pub(crate) async fn start_with(&self, sent: impl FnOnce()) -> io::Result<()> {
         let mut driver = self
             .0
             .initial
@@ -119,7 +124,7 @@ impl Stream {
         tokio::select! {
             biased;
             _=stop.cancelled()=>return Err(io::ErrorKind::Interrupted.into()),
-            result=driver.start()=>result?,
+            result=driver.start(sent)=>result?,
         }
         let pipe = self.0.pipe.clone();
         tokio::spawn(async move {

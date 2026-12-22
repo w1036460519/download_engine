@@ -56,6 +56,30 @@ impl Context {
         self.status.send_modify(|s| s.last_error = Some(error));
     }
 
+    // 删除意图也会使任务显示为暂停。此时控制器已禁止更新断点，不能把正常
+    // 删除期间的写入冲突报告成 Peer 故障。显式修改 Tracker 仍返回真实错误。
+    async fn flush_paused(&self) {
+        let Some(plan) = self.h.bt.trackers.get(self.id) else {
+            return;
+        };
+        if self.removing().await {
+            return;
+        }
+        if let Err(e) = plan.flush(&self.h, self.id).await {
+            if matches!(e, Error::Missing | Error::Conflict) && self.removing().await {
+                return;
+            }
+            self.error(Peer(e.into()));
+        }
+    }
+
+    async fn removing(&self) -> bool {
+        match self.h.snapshot(self.id).await {
+            Ok(view) => view.task.deleting,
+            Err(e) => e == Error::Missing,
+        }
+    }
+
     async fn state(&self) -> Result<BtState> {
         let v = match self.h.snapshot(self.id).await {
             Err(Error::Missing) => return Ok(BtState::Removed),
@@ -268,11 +292,8 @@ impl Driver {
                 epoch = ctx.h.network().epoch();
             }
             ctx.publish(state);
-            if state == BtState::Paused
-                && let Some(plan) = ctx.h.bt.trackers.get(ctx.id)
-                && let Err(e) = plan.flush(&ctx.h, ctx.id).await
-            {
-                ctx.error(Peer(e.into()));
+            if state == BtState::Paused {
+                ctx.flush_paused().await;
             }
             if ctx.status.borrow().metadata.is_some() {
                 let approval = tokio::select! {
@@ -286,6 +307,13 @@ impl Driver {
                             ctx.id.1,
                             task.torrent().files().len()
                         );
+                        if let Some(plan) = ctx.h.bt.trackers.get(ctx.id) {
+                            let meta = task.torrent();
+                            plan.promote([
+                                meta.info_hash_v1().is_some(),
+                                meta.info_hash_v2().is_some(),
+                            ]);
+                        }
                         self.bound = Bound::Files(task);
                         ctx.status.send_modify(|s| {
                             s.metadata = None;
@@ -412,11 +440,7 @@ impl Driver {
             if state == BtState::Paused {
                 drop(live);
                 ctx.publish(state);
-                if let Some(plan) = ctx.h.bt.trackers.get(ctx.id)
-                    && let Err(e) = plan.flush(&ctx.h, ctx.id).await
-                {
-                    ctx.error(Peer(e.into()));
-                }
+                ctx.flush_paused().await;
                 if matches!(bound, Bound::Pending(_)) {
                     return Ok(None);
                 }

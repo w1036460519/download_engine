@@ -4,9 +4,11 @@ pub(crate) mod direct;
 mod directory;
 mod discovery;
 mod expiry;
+#[cfg(test)]
+mod fixture;
 pub(crate) use expiry::Expiry;
 mod kad;
-pub(crate) use discovery::{DhtLease, Discovery, DiscoveryKind};
+pub(crate) use discovery::{DhtLease, Discovery, DiscoveryKind, Introduction};
 pub(crate) use kad::{KadLease, KadRound};
 mod planner;
 pub(crate) use planner::CallbackAttempt;
@@ -18,7 +20,7 @@ pub(crate) mod udp;
 pub(crate) mod utp;
 
 use crate::{Direction, Error, Protocol, TaskId, controller::Target, transfer::Pool};
-use directory::Binding;
+pub(crate) use directory::Registration;
 pub use directory::SourceStats;
 pub use pool::{ChannelLease, Incoming};
 use pool::{Connection, Pending, Stream};
@@ -95,7 +97,7 @@ pub struct ConnectionView {
 pub struct Usage {
     pub epoch: u64,          // 当前网络版本
     pub occupied: usize,     // 按 connections 的准入口径计数，含共享服务和在途尝试，重叠项只计一次
-    pub sources: usize,      // 当前仍登记的来源，包括持有活动通道的过期项
+    pub sources: usize,      // 候选名额占用量，含仍有通道的过期项
     pub connected: usize,    // 已握手物理连接
     pub streams: usize,      // 使用中的任务通道
     pub draining: usize,     // 仍在释放的尝试，已拨号部分也计入 dialing
@@ -128,7 +130,7 @@ struct State {
     epoch: u64,
     online: bool,
     closed: bool,
-    sources: HashMap<Source, Binding>,
+    sources: directory::Directory,
     expiry: Expiry,
     hints: HashMap<TaskId, CancellationToken>, // 断开连接后仍有效的 ED2K 提示，任务撤销时整体失效
     bt_grants: CancellationToken, // 单独关闭 P2P 时撤销 BT 发现授权，保留 HTTP 网络版本
@@ -141,6 +143,8 @@ struct State {
     server_owner: Option<CancellationToken>, // 当前网络唯一的 Server 驱动
     server_link: Option<server::Link>, // 从准入到套接字实际释放一直计费
     discoveries: HashMap<(TaskId, u8), discovery::Request>,
+    // 同一任务等待共同邻居应答的数量。只影响该任务的新发现请求，不占物理拨号名额。
+    introductions: HashMap<(TaskId, u64), usize>,
     disabled: HashSet<TaskId>,
     privacy: HashMap<TaskId, bool>,
     private_torrents: HashSet<TaskId>, // 由已验证的元数据锁定，通用来源登记不能自行声明授权
@@ -166,7 +170,7 @@ impl Network {
                 epoch: 1,
                 online: true,
                 closed: false,
-                sources: HashMap::new(),
+                sources: directory::Directory::default(),
                 expiry: Expiry::default(),
                 hints: HashMap::new(),
                 bt_grants: CancellationToken::new(),
@@ -179,6 +183,7 @@ impl Network {
                 server_owner: None,
                 server_link: None,
                 discoveries: HashMap::new(),
+                introductions: HashMap::new(),
                 disabled: HashSet::new(),
                 privacy: HashMap::new(),
                 private_torrents: HashSet::new(),
@@ -303,7 +308,7 @@ impl Network {
         Usage {
             epoch: s.epoch,
             occupied: s.total(),
-            sources: s.sources.len(),
+            sources: s.sources.occupied(),
             connected: s.live.len() + usize::from(s.server_link.as_ref().is_some_and(|a| a.online)),
             streams: s.streams.len(),
             draining: s.draining.len(),
@@ -468,6 +473,7 @@ impl Network {
             }
         }
         let mut revoked = false;
+        let mut completed = Vec::new();
         for stream in s.streams.values().filter(|u| !u.cancel.is_cancelled()) {
             let result = access(stream.source.task, stream.direction);
             if let Some(signal) = stream
@@ -482,12 +488,38 @@ impl Network {
                 }
                 if result.is_ok() {
                     signal.send_if_modified(std::mem::take);
+                } else if result == Err(Error::Completed)
+                    && stream.source.protocol == Protocol::Bt
+                    && stream.direction == Direction::Download
+                    && allowed(stream.source.task, Direction::Upload)
+                {
+                    // 最后一片可能由别的连接提交。即使没有预先取得反向使用权，
+                    // 活动会话也能在相同的物理连接和流配额内转为做种。
+                    completed.push(stream.id);
+                    continue;
                 }
             }
             if result.is_err() {
                 stream.cancel.cancel();
                 revoked = true;
             }
+        }
+        if !completed.is_empty() {
+            let uploading: HashSet<_> = s
+                .streams
+                .values()
+                .filter(|u| u.direction == Direction::Upload && !u.cancel.is_cancelled())
+                .filter_map(|u| u.connection)
+                .collect();
+            for id in completed {
+                let stream = s.streams.get_mut(&id).expect("completed BT stream");
+                stream.cancel.cancel();
+                if stream.connection.is_some_and(|c| !uploading.contains(&c)) {
+                    stream.direction = Direction::Upload;
+                    stream.cancel = CancellationToken::new();
+                }
+            }
+            revoked = true;
         }
         if revoked {
             s.reap();

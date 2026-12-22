@@ -43,6 +43,7 @@ pub struct Settings {
 pub(super) struct Slot(Mutex<Weak<Core>>);
 
 struct Core {
+    quality: super::quality::Counters,
     punches: Option<bool>, // 未启用 µTP 时不协商打洞。被动邀请还要求宿主显式允许。
     settings: Settings,    // 用户为该任务提供的授权范围
     net: Network,          // 拨号及地址版本由公共网络管理器掌握
@@ -106,6 +107,7 @@ impl Session {
         }
         let (tx, changed) = watch::channel(());
         let core = Arc::new(Core {
+            quality: task.h.bt.quality.clone(),
             punches,
             settings,
             net,

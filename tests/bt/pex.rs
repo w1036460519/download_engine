@@ -276,7 +276,9 @@ async fn inbound_filters_dual_stack_flags_and_hot_policy_then_revokes_on_disable
     assert!(session.peers().unwrap().is_empty());
     assert_eq!(
         peers[0].connect(config(), end()).await,
-        Err(BtError::Handshake)
+        Err(BtError::Network(
+            download_kernel::network::NetworkError::Policy
+        ))
     );
     allowed.store(true, Ordering::Release);
     send(&mut s, &negotiate(0)).await;

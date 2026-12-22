@@ -55,7 +55,7 @@ struct Attempt {
 impl ChannelLease {
     pub(crate) fn reserve_callback(&self, until: Instant) -> Result<CallbackAttempt> {
         let step = {
-            let mut s = self.0.net.inner.lock().unwrap();
+            let mut s = self.slot.net.inner.lock().unwrap();
             let deadline = until.min(Instant::now() + s.limits()?.timeout);
             s.plan(
                 self,
@@ -78,7 +78,7 @@ impl ChannelLease {
         transport: Arc<dyn Transport>,
         provider: Option<Arc<dyn RendezvousProvider>>,
     ) -> Result<ConnectionId> {
-        let net = &self.0.net;
+        let net = &self.slot.net;
         let exclusive = transport.exclusive();
         let timeout = net.inner.lock().unwrap().limits()?.timeout;
         let deadline = Instant::now() + timeout;
@@ -154,10 +154,10 @@ impl State {
         let callback_wait = matches!(mode, Mode::CallbackAttempt);
         self.sweep();
         let limits = self.limits()?;
-        let src = channel.0.source;
-        let id = channel.0.id;
+        let src = channel.slot.source;
+        let id = channel.slot.id;
         let user = self.streams.get_mut(&id).ok_or(NetworkError::Stale)?;
-        if user.cancel.is_cancelled() {
+        if channel.is_cancelled() || user.cancel.is_cancelled() {
             return Err(NetworkError::Stale);
         }
         if let Some(c) = user.connection {
@@ -271,7 +271,7 @@ impl State {
                 ) => true,
                 _ => false,
             };
-            if !context || channel.0.direction != Direction::Download {
+            if !context || channel.direction != Direction::Download {
                 return Err(NetworkError::Policy);
             }
             if self.inbound_count() >= limits.inbound {
@@ -362,7 +362,7 @@ impl State {
                 exclusive,
                 callback_wait,
                 source: src,
-                direction: channel.0.direction,
+                direction: channel.direction,
                 connection,
                 path,
                 address,
@@ -373,7 +373,7 @@ impl State {
             },
         );
         Ok(Step::Start(Box::new(Attempt {
-            net: channel.0.net.clone(),
+            net: channel.slot.net.clone(),
             id: attempt,
             first: id,
             epoch: self.epoch,

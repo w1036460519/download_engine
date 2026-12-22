@@ -367,7 +367,7 @@ impl Worker {
                 });
                 let _ = reply.send(result);
             }
-            Message::Register(id, phase, spec, reply) => {
+            Message::Register(id, phase, spec, kind, reply) => {
                 let result = self.engine.snapshot(id).and_then(|t| {
                     let pending = t.protocol == crate::Protocol::Bt && t.selected_size.is_none();
                     if pending && spec.invitation.is_some() {
@@ -388,6 +388,7 @@ impl Worker {
                         t.protocol,
                         *spec,
                         phase == super::SourcePhase::PrivateTracker,
+                        kind,
                     ))
                 });
                 let _ = reply.send(result);

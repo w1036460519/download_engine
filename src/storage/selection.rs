@@ -5,6 +5,7 @@ use super::{
     files,
     layout::OwnedFile,
     parts::Parts,
+    retired::RetiredParts,
 };
 use crate::{Error, Protocol, controller::OperationId};
 use rusqlite::{OptionalExtension, params};
@@ -25,7 +26,7 @@ impl Database {
         let old = state.manifest.take().ok_or(Error::InvalidStore)?;
         self.validate_claims(id, &old)?;
         previous.check_versions()?;
-        // 命令回放时清理上次未提交的输出，或已切换布局后尚未清理的旧整片文件。
+        // 命令回放时清理上次未提交的输出。已切换布局的整片文件由独立清理记录管理。
         self.clean_selection(op)?;
         let mut created = Vec::new();
         let result = (|| {
@@ -37,9 +38,14 @@ impl Database {
                 .ids
                 .iter()
                 .any(|id| after.ids.binary_search(id).is_err());
-            let mut retired = Vec::new();
+            let mut retired = None;
             if repack || plan.cross_file.is_none() {
-                retired.extend(plan.cross_file.take());
+                retired = plan
+                    .cross_file
+                    .take()
+                    .as_ref()
+                    .map(|file| RetiredParts::capture(id, file))
+                    .transpose()?;
                 if !after.ids.is_empty() {
                     let f = plan.create_parts(id, |p| self.free_path(p))?;
                     created.push(f.clone());
@@ -108,11 +114,10 @@ impl Database {
                 "UPDATE tasks SET state=?1 WHERE id=?2",
                 params![encode(&state)?, id.1],
             )?;
-            tx.execute(
-                "UPDATE staged_layouts SET manifest=?1 WHERE operation=?2",
-                params![encode(&retired)?, op.1],
-            )?;
+            let pending = retired.map(|item| item.enqueue(&tx)).transpose()?;
+            tx.execute("DELETE FROM staged_layouts WHERE operation=?1", [op.1])?;
             tx.commit()?;
+            self.clean_retired_parts(pending);
             Ok(RecoveredTask {
                 state,
                 ranges,
@@ -124,8 +129,6 @@ impl Database {
             for f in created {
                 let _ = f.unlink();
             }
-        } else if self.clean_selection(op).is_err() {
-            crate::bt::bt_log!("parts.cleanup_pending task={}", id.1);
         }
         result
     }

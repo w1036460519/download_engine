@@ -94,19 +94,26 @@ impl Channel {
         {
             return;
         }
+        let previous = contact.observed();
         contact.extension = ext.pex;
         contact.port = ext.port;
         contact.encrypted = ext.encrypted;
+        // 入站 TCP 使用 p。出站 TCP 和 µTP 仍使用已连接的真实端点，
+        // 对端补充监听端口不能撤销这种情况下仍有效的 CONNECT。
+        let moved = previous != contact.observed();
         if disabled {
             contact.reset = true;
             book.withdraw(self.id);
+        }
+        if moved {
+            book.punch.endpoint_changed(self.id);
         }
         drop(book);
         self.core.topology.send_replace(());
         self.core.changed.send_replace(());
     }
 
-    pub(in crate::bt) fn receive(&mut self, body: &[u8]) -> Result<()> {
+    pub(in crate::bt) fn receive(&mut self, body: &[u8], paused: bool) -> Result<()> {
         if self.core.stop.is_cancelled() {
             return Ok(());
         }
@@ -115,29 +122,42 @@ impl Channel {
             return Ok(());
         }
         let now = Instant::now();
-        // 容忍跨分钟的网络抖动。过早的批次不解析，连续洪泛则结束连接。
-        if self
+        // 暂停期间的撤销即使早于下一接收窗口也要生效。仍沿用原限频，
+        // 不允许通过撤回或重复握手清零累计违规次数。
+        let early = self
             .last
-            .is_some_and(|at| now - at < Duration::from_secs(55))
-        {
+            .is_some_and(|at| now - at < Duration::from_secs(55));
+        if early {
             self.strikes += 1;
-            return if self.strikes >= 3 {
-                Err(BtError::Wire)
-            } else {
-                Ok(())
-            };
+            if self.strikes >= 3 {
+                return Err(BtError::Wire);
+            }
+            if !paused {
+                return Ok(());
+            }
         }
         let mut delta = wire::parse(body, self.last.is_none())?;
-        self.last = Some(now);
-        self.strikes = 0;
-        let limit = self.core.capacity()?;
-        let settings = &self.core.settings;
-        delta.added.retain(|&addr| {
-            reachable(sender.remote, addr)
-                && !(sender.local.ip() == addr.ip()
-                    && settings.port.is_some_and(|p| p.get() == addr.port()))
-                && (settings.peer)(addr)
-        });
+        if !early {
+            self.last = Some(now);
+            self.strikes = 0;
+        }
+        let limit = if paused {
+            // 混合增删批次只应用 dropped，不能在恢复后拨打暂停期间新增的节点。
+            if delta.dropped.is_empty() {
+                return Ok(());
+            }
+            delta.added.clear();
+            0
+        } else {
+            let limit = self.core.capacity()?;
+            let settings = &self.core.settings;
+            delta.added.retain(|&addr| {
+                reachable(sender.remote, addr)
+                    && !sender.is_local(addr, settings)
+                    && (settings.peer)(addr)
+            });
+            limit
+        };
         crate::bt::bt_log!(
             "peer.pex task={} via={:?} added={} dropped={}",
             self.core.task.1,
@@ -145,7 +165,10 @@ impl Channel {
             delta.added.len(),
             delta.dropped.len()
         );
-        self.core.book.lock().unwrap().apply(self.id, delta, limit);
+        let added = self.core.book.lock().unwrap().apply(self.id, delta, limit);
+        if added > 0 {
+            self.core.quality.record(|s| s.pex_added += added as u64);
+        }
         self.core.changed.send_replace(());
         Ok(())
     }
@@ -168,7 +191,12 @@ impl Sender {
         if self.core.capacity().ok()? == 0 {
             return None;
         }
-        let snapshot = self.core.book.lock().unwrap().outbound(self.id)?;
+        let snapshot = self
+            .core
+            .book
+            .lock()
+            .unwrap()
+            .outbound(self.id, &self.core.settings)?;
         let mut live = BTreeMap::new();
         for (addr, flags) in snapshot.items {
             if (self.core.settings.forward)(snapshot.remote, addr) {

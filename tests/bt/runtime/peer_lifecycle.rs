@@ -20,6 +20,136 @@ async fn wait_body_bytes(app: &Runtime, bytes: u128) {
     .unwrap();
 }
 
+/// 只有一个流名额时，没有空间提前附加反向上传。最后一片提交须在原连接
+/// 通知 HAVE 并响应上传，且禁用分享后不能重新取得下载权限。
+#[tokio::test]
+async fn seeding_reuses_the_last_stream_only_while_sharing_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut limits = common::limits();
+    limits.task_streams = 1;
+    limits.streams_per_connection = 1;
+    let app = open_with_limits(&dir, limits).await;
+    let (site, peer) = (server().await, server().await);
+    let mut task = app
+        .add_bt(source(&dir, &site, false), Arc::new(settings()), false)
+        .await
+        .unwrap();
+    announce(&site, &peer).await;
+    let hash = tracker::torrent(&[endpoint(&site)], false).info_hash();
+    let mut s = socket(&peer, hash).await;
+    start(&mut s, 0x80, 0).await;
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
+    let id = task.id();
+    let before = app.management().connections(id).await.unwrap();
+    assert_eq!((before[0].downloads, before[0].uploads), (1, 0));
+    send(&mut s, &piece(0, 0, b"data")).await;
+    let mut updates = [read(&mut s).await, read(&mut s).await];
+    updates.sort();
+    assert_eq!(updates, [vec![3], vec![4, 0, 0, 0, 0]]);
+    finished(&site).await;
+    wait(&mut task, BtState::Seeding).await;
+    let after = app.management().connections(id).await.unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!((after[0].downloads, after[0].uploads), (0, 1));
+    send(&mut s, &[2]).await;
+    assert_eq!(read(&mut s).await, [1]);
+    send(&mut s, &request(6, 0, 0, 4)).await;
+    assert_eq!(read(&mut s).await, piece(0, 0, b"data"));
+    tokio::join!(command(&app, Command::Sharing(id, false)), stopped(&site));
+    assert_peer_released(&app, &mut s).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_bitfield_survives_completion_by_another_peer() {
+    queued_bitfield(false).await;
+}
+
+#[tokio::test]
+async fn stopping_sharing_revokes_a_queued_bitfield_after_completion() {
+    queued_bitfield(true).await;
+}
+
+/// 第二条连接在等待首份位图的控制预算时，第一条连接提交最后一片。
+/// 原下载名额已转给上传，只有分享仍获准时才能继续通告新片。
+async fn queued_bitfield(stop_sharing: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut limits = common::limits();
+    limits.task_streams = 2;
+    limits.streams_per_connection = 1;
+    let mut config = runtime_config(limits);
+    config.control_upload.burst_messages = 1.try_into().unwrap();
+    config.control_upload.messages_per_second = 50.try_into().unwrap();
+    let app = Runtime::open_trial(config, dir.path()).await.unwrap();
+    let (site, first, second) = (server().await, server().await, server().await);
+    let mut cfg = settings();
+    cfg.connection.expected_peer = None;
+    let task = app
+        .add_bt(source(&dir, &site, false), Arc::new(cfg), false)
+        .await
+        .unwrap();
+    let mut peers = compact(first.local_addr().unwrap());
+    peers.extend(compact(second.local_addr().unwrap()));
+    reply(&site, &response(&peers)).await;
+    let hash = tracker::torrent(&[endpoint(&site)], false).info_hash();
+    let mut seed = socket(&first, hash).await;
+    start(&mut seed, 0x80, 0).await;
+    assert_eq!(read(&mut seed).await, request(6, 0, 0, 4));
+    let (mut other, _) = timeout(TIME, second.accept()).await.unwrap().unwrap();
+    let mut hello = [0; 68];
+    timeout(TIME, other.read_exact(&mut hello))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hello.as_slice(), extended(hash, OUR));
+
+    // 固定时钟，让扩展握手用掉唯一令牌。回环 I/O 和落盘仍按真实时间设置上限。
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let deadline = std::time::Instant::now() + TIME;
+    let watchdog = async {
+        while std::time::Instant::now() < deadline {
+            // 保持就绪，避免 Tokio 在等待真实套接字时自动推进虚拟时钟。
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = async {
+            other.write_all(&extended(hash, [3; 20])).await.unwrap();
+            assert_eq!(&read(&mut other).await[..2], &[20, 0]);
+            while app.management().session().await.unwrap().control_upload.waiting == 0 {
+                tokio::task::yield_now().await;
+            }
+            send(&mut seed, &piece(0, 0, b"data")).await;
+            while app.management().snapshot(task.id()).await.unwrap().task.download != Download::Completed {
+                tokio::task::yield_now().await;
+            }
+            if stop_sharing {
+                command(&app, Command::Sharing(task.id(), false)).await;
+                assert_eq!(other.read(&mut [0; 1]).await.unwrap(), 0);
+                assert!(app.management().connections(task.id()).await.unwrap().is_empty());
+            }
+        } => {}
+        _ = watchdog => panic!("排队位图期间的任务完成或分享撤销超时"),
+    }
+    tokio::time::resume();
+    if stop_sharing {
+        app.set_online(false).await.unwrap();
+        app.shutdown().await.unwrap();
+        return;
+    }
+    assert_eq!(read(&mut other).await, [5, 0]);
+    assert_eq!(read(&mut other).await, [4, 0, 0, 0, 0]);
+    send(&mut other, &[2]).await;
+    assert_eq!(read(&mut other).await, [1]);
+    send(&mut other, &request(6, 0, 0, 4)).await;
+    assert_eq!(read(&mut other).await, piece(0, 0, b"data"));
+    finished(&site).await;
+    let (result, ()) = tokio::join!(app.shutdown(), stopped(&site));
+    result.unwrap();
+}
+
 /// 叠加任务和协议暂停后，必须等最后一道闸门打开才能继续请求。
 /// 暂停前发出的请求可能在取消后收到正文，不能沿用已经归还的写入窗口。
 #[tokio::test]
@@ -136,6 +266,143 @@ async fn assert_peer_released(app: &Runtime, s: &mut TcpStream) {
     })
     .await
     .expect("Peer 退出后仍有资源未回收");
+}
+
+/// 每轮推进一分钟，实际经回环传输乱序正文和分享数据。1440 轮覆盖一天的协议时钟。
+/// 反复在同一条连接上撤销预取、归还窗口、复用上传方向，最后断网收回整个连接。
+#[tokio::test]
+async fn one_peer_recycles_windows_and_uploads_across_repeated_pauses() {
+    let rounds = churn::rounds();
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let (site, remote) = (server().await, server().await);
+    let payload = [vec![1; 16384], vec![2; 16384]].concat();
+    let torrent =
+        tracker::metainfo_with_trackers(&[endpoint(&site)], false, single(&payload, payload.len()));
+    let hash = torrent.info_hash();
+    let source = BtSource::Torrent {
+        torrent,
+        entries: files(&dir, payload.len() as u64),
+    };
+    let mut cfg = settings();
+    cfg.connection.idle_timeout = Duration::from_secs(120);
+    let mut task = app.add_bt(source, Arc::new(cfg), false).await.unwrap();
+    let id = task.id();
+    // 站点在模拟期内只处理 started 和 completed，避免把重复通告误算成 Peer 资源。
+    let response = |peers: &[u8]| {
+        encoding::dict(&[
+            (b"interval", encoding::int(604800)),
+            (b"peers", encoding::bytes(peers)),
+        ])
+    };
+    let head = reply(&site, &response(&compact(remote.local_addr().unwrap()))).await;
+    assert!(head.contains("event=started"));
+    let mut s = socket(&remote, hash).await;
+    s.set_nodelay(true).unwrap();
+    start(&mut s, 0x80, 0).await;
+    let original = app.management().connections(id).await.unwrap()[0].id;
+    for round in 1..=rounds {
+        for offset in [0, 16384] {
+            assert_eq!(read(&mut s).await, request(6, 0, offset, 16384));
+        }
+        send(&mut s, &piece(0, 16384, &payload[16384..])).await;
+        wait_body_bytes(&app, round as u128 * 16384).await;
+        command(&app, Command::Pause(Target::Task(id))).await;
+        wait(&mut task, BtState::Paused).await;
+        assert_eq!(read(&mut s).await, request(8, 0, 0, 16384));
+        assert_eq!(read(&mut s).await, [3]);
+        let view = app.management().session().await.unwrap();
+        assert_eq!(view.windows, Default::default());
+        assert_eq!(view.active.downloads, 0);
+        assert_eq!(view.network.occupied, 1);
+        advance_peer_clock(30).await;
+        command(&app, Command::Resume(Target::Task(id))).await;
+        wait(&mut task, BtState::Downloading).await;
+        assert_eq!(read(&mut s).await, [2]);
+    }
+    for (i, bytes) in payload.as_chunks::<16384>().0.iter().enumerate() {
+        let offset = i as u32 * 16384;
+        assert_eq!(read(&mut s).await, request(6, 0, offset, 16384));
+        send(&mut s, &piece(0, offset, bytes)).await;
+    }
+    assert!(
+        reply(&site, &response(&[]))
+            .await
+            .contains("event=completed")
+    );
+    wait(&mut task, BtState::Seeding).await;
+    assert_eq!(fs::read(dir.path().join("out")).unwrap(), payload);
+    assert_eq!(read(&mut s).await, [4, 0, 0, 0, 0]);
+    assert_eq!(read(&mut s).await, [3]);
+    send(&mut s, &[2]).await;
+    assert_eq!(read(&mut s).await, [1]);
+    for round in 1..=rounds {
+        advance_peer_clock(30).await;
+        send(&mut s, &request(6, 0, 0, 16384)).await;
+        assert_eq!(read(&mut s).await, piece(0, 0, &payload[..16384]));
+        command(&app, Command::Pause(Target::Task(id))).await;
+        wait(&mut task, BtState::Paused).await;
+        assert_eq!(read(&mut s).await, [0]);
+        let view = app.management().session().await.unwrap();
+        assert_eq!(view.bt_traffic.body.sent, round as u128 * 16384);
+        assert_eq!(view.windows, Default::default());
+        assert_eq!(view.active.uploads, 0);
+        assert_eq!(view.network.occupied, 1);
+        command(&app, Command::Resume(Target::Task(id))).await;
+        wait(&mut task, BtState::Seeding).await;
+        assert_eq!(read(&mut s).await, [1]);
+    }
+    assert_eq!(
+        app.management().connections(id).await.unwrap()[0].id,
+        original
+    );
+    app.set_online(false).await.unwrap();
+    assert_peer_released(&app, &mut s).await;
+    app.shutdown().await.unwrap();
+}
+
+/// 只有一个候选名额。每次换网，旧请求、超时退避和来源授权都不能阻碍新网络上的同一地址。
+#[tokio::test]
+async fn network_rotations_reclaim_outstanding_requests_and_expired_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open_with_sources(&dir, 1).await;
+    let (site, remote) = (server().await, server().await);
+    let mut task = app
+        .add_bt(source(&dir, &site, false), Arc::new(settings()), false)
+        .await
+        .unwrap();
+    let hash = tracker::torrent(&[endpoint(&site)], false).info_hash();
+    for round in 0..churn::rounds() {
+        announce(&site, &remote).await;
+        let mut s = socket(&remote, hash).await;
+        s.set_nodelay(true).unwrap();
+        start(&mut s, 0x80, 0).await;
+        assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
+        let view = app.management().session().await.unwrap();
+        assert_eq!(view.windows.requests, 1);
+        if round.is_multiple_of(2) {
+            advance_peer_clock(11).await;
+            assert_eq!(read(&mut s).await, request(8, 0, 0, 4));
+            assert_peer_released(&app, &mut s).await;
+        }
+        app.set_online(false).await.unwrap();
+        wait(&mut task, BtState::Offline).await;
+        if !round.is_multiple_of(2) {
+            assert_peer_released(&app, &mut s).await;
+        }
+        let net = app.management().session().await.unwrap().network;
+        assert!(net.epoch > view.network.epoch);
+        assert_eq!((net.sources, net.occupied, net.discoveries), (0, 0, 0));
+        app.set_online(true).await.unwrap();
+    }
+    announce(&site, &remote).await;
+    let mut s = socket(&remote, hash).await;
+    download(&mut s).await;
+    finished(&site).await;
+    wait(&mut task, BtState::Seeding).await;
+    assert_eq!(fs::read(dir.path().join("out")).unwrap(), b"data");
+    app.set_online(false).await.unwrap();
+    app.shutdown().await.unwrap();
 }
 
 /// 暂停时仍需轮询已建立连接，及时发现 EOF、超时和强制关闭。
