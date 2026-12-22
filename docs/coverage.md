@@ -39,7 +39,7 @@ python3 scripts/coverage.py --include-ignored
 | 错误传播 | 0 | 6 | [超时与取消分类、底层原因、失败片号、重试等待和敏感文本](../tests/errors.rs) |
 | HTTP | 45 | 56 | [HTTP/1.1 分帧](../tests/http/framing.rs)、[HTTP/2 尾部和空帧](../tests/http/multiplex/framing.rs)、[创建试用库前检查重试配置](../tests/http/runtime.rs) |
 | 网络 | 29 | 39 | [入站身份、策略与额度变更、回调撤销、跨控制器误用](../tests/network/admission.rs) |
-| 持久化 | 25 | 33 | [文件发布中断模拟、重名、断点缺口、身份及归属异常](../tests/persistence/publication.rs) |
+| 持久化 | 25 | 33 | [文件发布中断模拟、重名、断点缺口及路径归属异常](../tests/persistence/publication.rs) |
 | 文件存储 | 18 | 34 | [校验证据、交叠区间、私有尾片](../tests/storage/evidence.rs)和[事务中断、重启复核、文件被替换或改写](../tests/storage/recovery.rs) |
 | 控制报文、混跑、任务、窗口 | 33 | 33 | 原有用例全部复跑 |
 | **合计** | **509** | **600** | 完整模式包含 6 项独立 libtorrent 互通测试 |

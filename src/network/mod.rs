@@ -125,6 +125,7 @@ pub struct Network {
 }
 
 struct State {
+    activity: Arc<crate::bandwidth::Activity>,
     limits: Option<Limits>,
     policy: Policy,
     epoch: u64,
@@ -159,12 +160,17 @@ struct State {
 }
 
 impl Network {
-    pub(crate) fn new(changed: Arc<Notify>, pool: Pool) -> Self {
+    pub(crate) fn new(
+        changed: Arc<Notify>,
+        pool: Pool,
+        activity: Arc<crate::bandwidth::Activity>,
+    ) -> Self {
         Self {
             changed,
             signals: tokio::sync::watch::channel(()).0,
             pool,
             inner: Arc::new(Mutex::new(State {
+                activity,
                 limits: None,
                 policy: Policy::default(),
                 epoch: 1,
@@ -500,7 +506,7 @@ impl Network {
                 }
             }
             if result.is_err() {
-                stream.cancel.cancel();
+                stream.cancel_bound(&s.activity);
                 revoked = true;
             }
         }
@@ -511,9 +517,10 @@ impl Network {
                 .filter(|u| u.direction == Direction::Upload && !u.cancel.is_cancelled())
                 .filter_map(|u| u.connection)
                 .collect();
+            let activity = s.activity.clone();
             for id in completed {
                 let stream = s.streams.get_mut(&id).expect("completed BT stream");
-                stream.cancel.cancel();
+                stream.cancel_bound(&activity);
                 if stream.connection.is_some_and(|c| !uploading.contains(&c)) {
                     stream.direction = Direction::Upload;
                     stream.cancel = CancellationToken::new();

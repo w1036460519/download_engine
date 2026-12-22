@@ -1,8 +1,52 @@
 //! 持久化只传递用户意图和可靠进度，运行凭证、在途分享和带宽余额不跨重启。
 use super::*;
-use crate::storage::{RecoveredTask, TaskState};
+use crate::storage::{RecoveredTask, RecoveryBlock, TaskState};
 
 impl Engine {
+    pub(crate) fn needs_prepare(&self, id: TaskId) -> bool {
+        self.tasks.get(&id).is_some_and(|t| t.needs_prepare)
+    }
+
+    pub(crate) fn block_checkpoints(
+        &mut self,
+        id: TaskId,
+        reason: RecoveryBlock,
+    ) -> Result<(), Error> {
+        let task = self.task_mut(id)?;
+        let completed = task.progress.lock().unwrap().completed_size.is_some();
+        task.deferred_completion = Some((reason, completed));
+        self.invalidate_file(id)
+    }
+
+    pub(crate) fn directory_unavailable(&self, id: TaskId) -> bool {
+        self.tasks.get(&id).is_some_and(|t| {
+            !t.deleting
+                && matches!(
+                    t.deferred_completion,
+                    Some((RecoveryBlock::DirectoryUnavailable, _))
+                )
+        })
+    }
+
+    /// 只重建调度前的状态。调度器必须重新确认目录和文件，才能签发读写凭证。
+    pub(crate) fn retry_directory(
+        &mut self,
+        id: TaskId,
+        snapshot: RecoveredTask,
+    ) -> Result<(), Error> {
+        if !self.directory_unavailable(id) {
+            return Err(Error::Storage);
+        }
+        self.end_selection(id, Some(snapshot))?;
+        self.task_mut(id)?.needs_prepare = true;
+        Ok(())
+    }
+
+    pub(crate) fn prepared(&mut self, id: TaskId) -> Result<(), Error> {
+        self.task_mut(id)?.needs_prepare = false;
+        Ok(())
+    }
+
     pub(crate) fn changed_uploads(&self) -> Vec<TaskId> {
         self.tasks
             .iter()
@@ -17,6 +61,7 @@ impl Engine {
         let task = self.task_mut(id)?;
         task.stop();
         task.verified = Ranges::default();
+        task.verified_by_part = Box::default();
         task.authorized = Ranges::default();
         task.stream_end = None;
         task.http_length = None;
@@ -50,7 +95,9 @@ impl Engine {
             policy: p.policy,
             uploaded: p.uploaded,
             served: p.elapsed(),
-            completed: t.deferred_completion.unwrap_or(p.completed_size.is_some()),
+            completed: t
+                .deferred_completion
+                .map_or(p.completed_size.is_some(), |(_, completed)| completed),
         })
     }
 
@@ -62,7 +109,8 @@ impl Engine {
         self.add_with_id(s.key, s.size, s.paused, Some(s.id))?;
         let t = self.task_mut(s.id)?;
         t.manual_stop = s.manual_stop;
-        t.deferred_completion = recovered.recovery_blocked.then_some(s.completed);
+        t.deferred_completion = recovered.blocked.map(|reason| (reason, s.completed));
+        t.needs_prepare = recovered.managed.is_some() || !recovered.ranges.is_empty();
         t.managed = recovered.managed;
         t.stream_end = s.stream_end;
         t.http_length = s.http_length;
@@ -75,7 +123,7 @@ impl Engine {
         p.policy = s.policy;
         p.uploaded = s.uploaded;
         p.served = s.served;
-        if !recovered.recovery_blocked
+        if recovered.blocked.is_none()
             && s.completed
             && Some(t.durable.bytes) == t.selected_size()
             && !s.purging
@@ -101,7 +149,11 @@ impl Engine {
     pub(crate) fn synced(&mut self, run: &Run, range: Range<u64>) -> Result<bool, Error> {
         let t = self.current_download(run)?;
         let was_empty = t.authorized.bytes == 0;
+        let before = t.durable.bytes;
         t.accept_unit(range);
+        if before != t.durable.bytes {
+            run.events.publish();
+        }
         Ok(was_empty && t.authorized.bytes != 0)
     }
 

@@ -1,6 +1,5 @@
 //! RustRover 手动下载入口。仅测试编译，普通 cargo test 不会访问公网。
 mod samples;
-use super::archive;
 use crate::{
     config::Settings,
     sources::{self, Sources},
@@ -86,7 +85,12 @@ async fn attach(app: &Runtime, dir: &Path, magnet: &Magnet, cfg: Arc<BtConfig>) 
     };
     println!("恢复任务 {id:?} 可恢复字节={}", view.task.recoverable);
     let source = if view.task.selected_size.is_some() {
-        let torrent = sources::torrent(dir.join("metadata.torrent")).await?;
+        let bytes = app
+            .management()
+            .cached_metadata(magnet)
+            .await?
+            .ok_or("缺少已绑定元数据")?;
+        let torrent = Torrent::parse(&bytes)?;
         let entries = layout(magnet, &torrent, &directory)?;
         BtSource::BoundMagnet {
             magnet: magnet.clone(),
@@ -161,7 +165,6 @@ async fn observe(app: &Runtime, dir: &Path, magnet: &Magnet, task: BtTask) -> Re
                 let bytes = task.metainfo().ok_or("未获取到元数据")?;
                 let torrent = Torrent::parse(&bytes)?;
                 let entries = layout(magnet, &torrent, &dir.join("files"))?;
-                archive(dir.join("metadata.torrent"), &bytes)?;
                 task.bind_files(entries).await?;
                 bound = true;
             }

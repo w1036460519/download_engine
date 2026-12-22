@@ -2,13 +2,15 @@
 mod driver;
 mod peers;
 mod ports;
+#[cfg(test)]
+mod tests;
 pub use ports::{BtDht, BtUtp};
 
 use super::Runtime;
 use super::jobs;
 use crate::{
     EngineHandle, Error, Protocol, TaskId,
-    bt::{self, BtError, Magnet, MagnetTask, Task, Torrent, discovery, pex, tracker},
+    bt::{self, BtError, Magnet, MagnetTask, Task, Torrent, bt_log, discovery, pex, tracker},
     network::Limits,
     storage::Entry,
 };
@@ -24,7 +26,8 @@ pub enum BtSource {
         torrent: Torrent,
         entries: Vec<Entry>,
     },
-    /// 仅用于获准参与公开发现的磁力任务。校验通过后等待应用授权文件。
+    /// 仅用于获准参与公开发现的磁力任务。x.pe 须通过已配置的全部 Peer 地址策略。
+    /// 校验通过后等待应用授权文件。
     PublicMagnet { magnet: Magnet, directory: PathBuf },
     /// 重启后补回已绑定磁力任务的最小种子及原布局。站点仍来自原磁力地址。
     BoundMagnet {
@@ -107,7 +110,7 @@ impl BtTask {
             .map(|s| s.state)
             .map_err(|_| Error::Closed)
     }
-    /// 已通过完整身份和片层校验的最小种子。宿主在确认布局前保管它，供重启恢复。
+    /// 已通过完整身份和片层校验的最小种子。缓存命中时，暂停或离线也可以读取并绑定布局。
     pub fn metainfo(&self) -> Option<Arc<[u8]>> {
         self.status.borrow().metadata.clone()
     }
@@ -133,6 +136,14 @@ pub(super) enum Bound {
     Files(Task),
     Pending(MagnetTask),
 }
+
+/// 任务来源提示随驱动存活，不随着元数据绑定丢失，也不写入其他任务可复用的种子。
+pub(super) struct Attachment {
+    bound: Bound,
+    explicit: Option<discovery::ExplicitPeers>,
+    cached: Option<bt::Metadata>,
+}
+
 impl Bound {
     fn id(&self) -> TaskId {
         match self {
@@ -143,7 +154,33 @@ impl Bound {
 }
 
 impl BtConfig {
-    fn validate(&self, source: &BtSource) -> Result<(), BtError> {
+    fn explicit_peers(&self, source: &BtSource) -> Option<discovery::ExplicitPeers> {
+        let magnet = match source {
+            BtSource::PublicMagnet { magnet, .. } | BtSource::BoundMagnet { magnet, .. } => magnet,
+            BtSource::Torrent { .. } => return None,
+        };
+        if magnet.peers().is_empty() {
+            return None;
+        }
+        // 磁链只能提供地址。没有宿主授权时不能拨号，多个发现来源的策略不同时从严处理。
+        let policies: Vec<_> = [
+            self.tracker.as_ref().map(tracker::Client::peer_policy),
+            self.dht.as_ref().map(|d| d.peer_policy()),
+            self.pex.as_ref().map(|p| p.peer.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if policies.is_empty() {
+            return None;
+        }
+        Some(discovery::ExplicitPeers::new(
+            magnet,
+            Arc::new(move |addr| policies.iter().all(|allow| allow(addr))),
+        ))
+    }
+
+    fn validate(&self, source: &BtSource) -> Result<Option<discovery::ExplicitPeers>, BtError> {
         let id = self.connection.peer_id;
         let now = Instant::now();
         if [self.connection.idle_timeout, self.session_timeout]
@@ -165,27 +202,61 @@ impl BtConfig {
         {
             return Err(BtError::Private);
         }
-        if self.tracker.is_none() && self.dht.is_none() {
+        let explicit = self.explicit_peers(source);
+        if self.tracker.is_none()
+            && self.dht.is_none()
+            && !explicit
+                .as_ref()
+                .is_some_and(discovery::ExplicitPeers::allowed)
+        {
             return Err(BtError::Unsupported);
         }
-        Ok(())
+        Ok(explicit)
     }
 }
 
 impl BtSource {
+    /// 在注册驱动前查询本地内容，避免暂停、禁网或没有可用 Peer 时阻塞布局审批。
+    /// 损坏或不匹配的内容不能越过完整认证，也不能为本任务添加来源。
+    async fn cached_metadata(&self, h: &EngineHandle) -> Result<Option<bt::Metadata>, BtError> {
+        let Self::PublicMagnet { magnet, .. } = self else {
+            return Ok(None);
+        };
+        let Some(bytes) = h.cached_metadata(magnet).await? else {
+            return Ok(None);
+        };
+        let parsed = tokio::task::spawn_blocking(move || bt::Metadata::parse(bytes))
+            .await
+            .map_err(|_| Error::Closed)?;
+        let metadata = parsed.map_err(|_| Error::InvalidStore)?;
+        let torrent = metadata.torrent();
+        magnet.verify(torrent)?;
+        // 已确认私有的资源禁止回退到公开发现。
+        if torrent.is_private() {
+            return Err(BtError::Private);
+        }
+        if !torrent.trackers().is_empty() {
+            return Err(Error::InvalidStore.into());
+        }
+        Ok(Some(metadata))
+    }
+
     async fn attach(
         self,
         h: &EngineHandle,
         existing: Option<TaskId>,
         paused: bool,
+        input: Option<crate::controller::TaskInput>,
     ) -> Result<Bound, BtError> {
         match self {
             Self::Torrent { torrent, entries } => Ok(Bound::Files(match existing {
                 Some(id) => torrent.restore(h, id, entries).await?,
-                None => torrent.add(h, entries, paused).await?,
+                None => torrent.add_with_input(h, entries, paused, input).await?,
             })),
             Self::PublicMagnet { magnet, directory } => Ok(Bound::Pending(
-                magnet.attach(h, &directory, paused, existing).await?,
+                magnet
+                    .attach(h, &directory, paused, existing, input)
+                    .await?,
             )),
             Self::BoundMagnet {
                 magnet,
@@ -197,7 +268,7 @@ impl BtSource {
                 if torrent.is_private() || !torrent.trackers().is_empty() {
                     return Err(BtError::Private);
                 }
-                let pending = magnet.attach(h, &directory, false, Some(id)).await?;
+                let pending = magnet.attach(h, &directory, false, Some(id), None).await?;
                 if h.snapshot(id).await?.task.selected_size.is_none() {
                     return Err(Error::Conflict.into());
                 }
@@ -209,15 +280,82 @@ impl BtSource {
 
 pub(super) enum Request {
     Attach(
-        Box<Bound>,
+        Box<Attachment>,
         Arc<BtConfig>,
         Option<bool>,
         oneshot::Sender<Result<BtTask, BtError>>,
     ),
-    State(TaskId, oneshot::Sender<Result<BtState, Error>>),
+}
+
+/// 仅恢复站点及通告设置，不产生新的任务、驱动、Peer 或文件授权。
+pub enum TrackerInput<'a> {
+    Magnet(&'a Magnet, &'a std::path::Path),
+    Import(&'a str),
+}
+
+enum Origin<'a> {
+    Magnet(&'a Magnet),
+    Torrent(&'a Torrent),
+}
+
+impl Origin<'_> {
+    async fn plan(
+        self,
+        h: &EngineHandle,
+        id: TaskId,
+        client: Option<tracker::Client>,
+        announce: Option<bool>,
+    ) -> Result<Arc<tracker::Plan>, Error> {
+        let (private, urls, swarms) = match self {
+            Self::Torrent(m) => (
+                m.is_private(),
+                m.trackers().iter().flatten().cloned().collect(),
+                [
+                    m.info_hash_v1().is_some(),
+                    m.info_hash_v2().is_some() && (!m.is_private() || m.info_hash_v1().is_none()),
+                ],
+            ),
+            Self::Magnet(m) => (
+                false,
+                m.trackers().to_vec(),
+                [m.info_hash_v1().is_some(), m.info_hash_v2().is_some()],
+            ),
+        };
+        tracker::Plan::load(h, id, private, client, urls, announce, swarms).await
+    }
 }
 
 impl Runtime {
+    /// 任务仍离线或暂停时也可以增量更新 Tracker。写回同一份恢复数据，不触发调度。
+    pub async fn merge_bt_trackers(
+        &self,
+        id: TaskId,
+        source: TrackerInput<'_>,
+        client: Option<tracker::Client>,
+        urls: Vec<String>,
+        announce: Option<bool>,
+    ) -> Result<tracker::UpdateResult, BtError> {
+        let h = &self.handle;
+        let plan = if let Some(plan) = h.bt.trackers.get(id) {
+            plan
+        } else {
+            match source {
+                TrackerInput::Magnet(magnet, dir) => {
+                    h.check_p2p_source(id, magnet.key(dir)?, None).await?;
+                    Origin::Magnet(magnet).plan(h, id, client, None).await?
+                }
+                TrackerInput::Import(request) => {
+                    let torrent = self
+                        .management()
+                        .restore_import(id, request.to_owned())
+                        .await?;
+                    Origin::Torrent(&torrent).plan(h, id, client, None).await?
+                }
+            }
+        };
+        Ok(plan.update(h, id, urls, announce).await?)
+    }
+
     /// 宿主在绑定成功后中断时，按原始来源和最小种子找回已提交的路径。
     /// 只读，不恢复驱动。省略显式填充及 v2 对齐间隙，保留未选择的真实文件空位。
     pub async fn bound_magnet_outputs(
@@ -262,12 +400,16 @@ impl Runtime {
         Ok(outputs)
     }
 
-    /// 当前 BT 会话的站点通告结果，查询本身不触发网络操作。
+    /// 优先读取当前会话。尚未调度时只查脱敏的历史结果，不加载驱动或触发通告。
     pub async fn bt_trackers(&self, id: TaskId) -> Result<Vec<tracker::TrackerStatus>, Error> {
-        if self.handle.snapshot(id).await?.task.protocol != Protocol::Bt {
+        let task = self.handle.snapshot(id).await?.task;
+        if task.protocol != Protocol::Bt {
             return Err(Error::Unsupported);
         }
-        Ok(tracker::statuses(&self.handle, id))
+        if task.deleting {
+            return Ok(tracker::statuses(&self.handle, id));
+        }
+        tracker::task_statuses(&self.handle, id).await
     }
 
     /// 尚未恢复来源的任务没有活跃配置。
@@ -277,6 +419,22 @@ impl Runtime {
             .trackers
             .get(id)
             .map(|p| p.announce_after_complete())
+    }
+
+    /// 当前配置优先。任务尚未调度时返回保存的通告开关，没有快照时不推断默认值。
+    pub async fn saved_bt_announce_after_complete(
+        &self,
+        id: TaskId,
+    ) -> Result<Option<bool>, Error> {
+        let task = self.handle.snapshot(id).await?.task;
+        if task.protocol != Protocol::Bt {
+            return Err(Error::Unsupported);
+        }
+        let live = self.bt_announce_after_complete(id);
+        if live.is_some() || task.deleting {
+            return Ok(live);
+        }
+        tracker::saved_announce(&self.handle, id).await
     }
 
     /// 对目标任务增量添加公开 Tracker，或独立改变完成后的通告策略。
@@ -301,8 +459,35 @@ impl Runtime {
         paused: bool,
         announce_after_complete: bool,
     ) -> Result<BtTask, BtError> {
-        self.attach_bt(source, config, None, paused, Some(announce_after_complete))
-            .await
+        self.attach_bt(
+            source,
+            config,
+            None,
+            paused,
+            Some(announce_after_complete),
+            None,
+        )
+        .await
+    }
+
+    /// 原始来源与首次清单或磁链实例一同建档，后续绑定沿用该记录。
+    pub async fn add_bt_with_input(
+        &self,
+        source: BtSource,
+        config: Arc<BtConfig>,
+        paused: bool,
+        announce_after_complete: bool,
+        input: crate::controller::TaskInput,
+    ) -> Result<BtTask, BtError> {
+        self.attach_bt(
+            source,
+            config,
+            None,
+            paused,
+            Some(announce_after_complete),
+            Some(input),
+        )
+        .await
     }
 
     pub async fn add_bt(
@@ -311,7 +496,8 @@ impl Runtime {
         config: Arc<BtConfig>,
         paused: bool,
     ) -> Result<BtTask, BtError> {
-        self.attach_bt(source, config, None, paused, None).await
+        self.attach_bt(source, config, None, paused, None, None)
+            .await
     }
 
     /// 恢复从不重放添加。原实例、来源和存储映射必须全部匹配。
@@ -321,7 +507,27 @@ impl Runtime {
         source: BtSource,
         config: Arc<BtConfig>,
     ) -> Result<BtTask, BtError> {
-        self.attach_bt(source, config, Some(id), false, None).await
+        self.restore_bt_with_announce(id, source, config, None)
+            .await
+    }
+
+    /// 任务已提交、首次 Tracker 快照尚未写入时，沿用用户添加时的通告设置。
+    /// 任何后续通过更新接口保存的选择都优先。
+    pub async fn restore_bt_with_announce(
+        &self,
+        id: TaskId,
+        source: BtSource,
+        config: Arc<BtConfig>,
+        initial: Option<bool>,
+    ) -> Result<BtTask, BtError> {
+        let fallback =
+            if initial.is_some() && self.saved_bt_announce_after_complete(id).await?.is_none() {
+                initial
+            } else {
+                None
+            };
+        self.attach_bt(source, config, Some(id), false, fallback, None)
+            .await
     }
 
     async fn attach_bt(
@@ -331,13 +537,19 @@ impl Runtime {
         existing: Option<TaskId>,
         paused: bool,
         announce: Option<bool>,
+        input: Option<crate::controller::TaskInput>,
     ) -> Result<BtTask, BtError> {
-        config.validate(&source)?;
-        let bound = source.attach(&self.handle, existing, paused).await?;
+        let explicit = config.validate(&source)?;
+        let cached = source.cached_metadata(&self.handle).await?;
+        let bound = source.attach(&self.handle, existing, paused, input).await?;
         let (tx, rx) = oneshot::channel();
         self.requests
             .send(super::Request::Bt(Request::Attach(
-                Box::new(bound),
+                Box::new(Attachment {
+                    bound,
+                    explicit,
+                    cached,
+                }),
                 config,
                 announce,
                 tx,
@@ -348,12 +560,10 @@ impl Runtime {
     }
 
     pub async fn bt_state(&self, id: TaskId) -> Result<BtState, Error> {
-        let (tx, rx) = oneshot::channel();
-        self.requests
-            .send(super::Request::Bt(Request::State(id, tx)))
-            .await
-            .map_err(|_| Error::Closed)?;
-        rx.await.map_err(|_| Error::Closed)?
+        match self.task_status(id).await?.driver {
+            super::DriverState::Bt(state) => Ok(state),
+            _ => Err(Error::Unsupported),
+        }
     }
 }
 
@@ -373,18 +583,8 @@ pub(super) type Registry = jobs::Jobs<Status>;
 impl Registry {
     pub(super) async fn request(&mut self, request: Request, h: &EngineHandle, limits: Limits) {
         match request {
-            Request::State(id, tx) => {
-                let result = h.snapshot(id).await.and_then(|v| {
-                    if v.task.protocol != Protocol::Bt {
-                        Err(Error::Unsupported)
-                    } else {
-                        Ok(self.state(id, BtState::AwaitingSource, BtTask::state))
-                    }
-                });
-                let _ = tx.send(result);
-            }
-            Request::Attach(bound, config, announce, tx) => {
-                let _ = tx.send(self.attach(h, limits, *bound, config, announce).await);
+            Request::Attach(attachment, config, announce, tx) => {
+                let _ = tx.send(self.attach(h, limits, *attachment, config, announce).await);
             }
         }
     }
@@ -393,10 +593,11 @@ impl Registry {
         &mut self,
         h: &EngineHandle,
         limits: Limits,
-        bound: Bound,
+        attachment: Attachment,
         config: Arc<BtConfig>,
         announce: Option<bool>,
     ) -> Result<BtTask, BtError> {
+        let bound = &attachment.bound;
         let id = bound.id();
         let task = h.snapshot(id).await?.task;
         if task.deleting {
@@ -408,43 +609,20 @@ impl Registry {
         if task.selected_size.is_none() != matches!(bound, Bound::Pending(_)) {
             return Err(Error::Conflict.into());
         }
-        let (private, urls, swarms) = match &bound {
-            Bound::Files(t) => {
-                let m = t.torrent();
-                (
-                    m.is_private(),
-                    m.trackers().iter().flatten().cloned().collect(),
-                    [
-                        m.info_hash_v1().is_some(),
-                        m.info_hash_v2().is_some()
-                            && (!m.is_private() || m.info_hash_v1().is_none()),
-                    ],
-                )
-            }
-            Bound::Pending(t) => {
-                let m = t.magnet();
-                (
-                    false,
-                    m.trackers().to_vec(),
-                    [m.info_hash_v1().is_some(), m.info_hash_v2().is_some()],
-                )
-            }
+        let origin = match bound {
+            Bound::Files(t) => Origin::Torrent(t.torrent()),
+            Bound::Pending(t) => Origin::Magnet(t.magnet()),
         };
-        let plan = tracker::Plan::load(
-            h,
-            id,
-            private,
-            config.tracker.clone(),
-            urls,
-            announce,
-            swarms,
-        )
-        .await?;
+        let plan = origin.plan(h, id, config.tracker.clone(), announce).await?;
         h.bt.trackers.install(id, plan);
         let (approval, incoming) = mpsc::channel(1);
+        let metadata = attachment.cached.as_ref().map(bt::Metadata::shared_bytes);
+        if let Some(bytes) = &metadata {
+            bt_log!("metadata.cache.hit task={} bytes={}", id.1, bytes.len());
+        }
         let (publish, status) = watch::channel(Status {
             state: BtState::Queued,
-            metadata: None,
+            metadata,
             last_error: None,
         });
         let observer = BtTask {
@@ -455,12 +633,14 @@ impl Registry {
         let driver = driver::Driver::new(
             h.clone(),
             limits,
-            bound,
+            attachment,
             config.clone(),
             publish.clone(),
             incoming,
             self.stop.clone(),
         );
-        Ok(self.start(id, config, observer, publish, driver.run()))
+        let task = self.start(id, config, observer, publish, driver.run());
+        h.events.publish();
+        Ok(task)
     }
 }

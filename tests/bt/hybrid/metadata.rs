@@ -172,6 +172,7 @@ async fn file_over_32_gib_reopens_with_one_small_checkpoint_instead_of_leaf_mask
         (state.selected_size, state.recoverable, state.shareable),
         (Some(length), size as u64, size as u64)
     );
+    f.h.management().prepare_task(restored.id()).await.unwrap();
     let (mut s, job) = open(&restored, Swarm::V2, Swarm::V2).await;
     assert_eq!(read(&mut s).await, bits);
     drop(s);

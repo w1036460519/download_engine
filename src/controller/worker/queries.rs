@@ -36,8 +36,13 @@ impl Worker {
     fn task_view(&self, id: TaskId) -> Result<TaskView, Error> {
         let task = self.engine.snapshot(id)?;
         Ok(TaskView {
+            needs_prepare: self.engine.needs_prepare(id),
             task,
             recovery_blocked: self.engine.recovery_blocked(id)?,
+            layout_revision: self
+                .engine
+                .current_disk(id)
+                .and_then(|d| d.manifest.layout_revision()),
             global_paused: self.scheduler.gates.all,
             protocol_paused: self.scheduler.gates.protocols.contains(&task.protocol),
             priority: self
@@ -54,6 +59,7 @@ impl Worker {
         SessionView {
             online: self.online,
             global_paused: self.scheduler.gates.all,
+            sharing_enabled: self.engine.global_sharing(),
             paused_protocols: self.scheduler.gates.protocols.clone(),
             slots: self.scheduler.slots,
             active: self.scheduler.usage(),
@@ -66,11 +72,11 @@ impl Worker {
         }
     }
 
-    pub(super) fn answer(&self, query: Query) {
+    pub(super) fn answer(&mut self, query: Query) {
         self.observe(query, Change::Stable, &mut None);
     }
 
-    fn observe(&self, query: Query, change: Change, barrier: &mut Option<watch::Sender<()>>) {
+    fn observe(&mut self, query: Query, change: Change, barrier: &mut Option<watch::Sender<()>>) {
         let wait = || {
             barrier
                 .get_or_insert_with(|| watch::Sender::new(()))
@@ -120,7 +126,11 @@ impl Worker {
                 });
             }
             Query::Lookup(id, expected, reply) => {
-                let _ = reply.send(self.journal.lookup(id, expected.as_deref()));
+                let receipt = self.journal.lookup(id, expected.as_deref());
+                if receipt.is_ok() && !reply.is_closed() {
+                    self.activate_deferred(|p| p.id == id);
+                }
+                let _ = reply.send(receipt);
             }
             Query::Read(id, reply) => {
                 if reply.is_closed() {
@@ -144,7 +154,7 @@ impl Worker {
         change: Change,
         job: impl FnOnce(&mut Database) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let store = self.store.as_ref().ok_or(Error::Unsupported)?;
+        let store = self.store.clone().ok_or(Error::Unsupported)?;
         let call = store.call(move |db| match change {
             Change::State(Target::Task(id)) | Change::Membership(id) => {
                 crate::storage::with_task(id, || job(db))

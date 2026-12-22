@@ -81,6 +81,7 @@ async fn pause_releases_request_restart_publishes_only_durable_prefix() {
         .wait()
         .await
         .unwrap();
+    f.h.management().prepare_task(id).await.unwrap();
     let (mut s, job) = outbound(&t).await;
     start(&mut s, 0xc0, 0x80).await;
     assert_eq!(read(&mut s).await, request(6, 1, 0, 2));

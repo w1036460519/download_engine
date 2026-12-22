@@ -41,10 +41,11 @@ impl Task {
         }
         let allowed = enabled
             && !self.offline
+            && !self.needs_prepare
             && !self.deleting
             && !self.paused
             && !self.finalizing
-            && !self.manual_stop
+            && !self.sharing_stopped()
             && self.authorized.bytes > 0
             && !self.managed.as_ref().is_some_and(|disk| disk.revoked());
         let (deadline, reached) = {

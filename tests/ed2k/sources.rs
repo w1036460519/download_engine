@@ -200,6 +200,7 @@ async fn pause_revokes_old_sx_and_reopening_does_not_reset_the_file_clock() {
     }
     assert!(item.origins().is_empty());
     drop(access);
+    f.h.management().prepare_task(t.id()).await.unwrap();
     let _again = t.source_exchange(config(), local()).await.unwrap();
     let (mut s, job, _) = begin(&t, 3, true).await;
     identify(&mut s, hash).await;

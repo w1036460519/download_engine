@@ -234,7 +234,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let net = Network::new(Arc::new(Notify::new()), pool);
+        let net = Network::new(Arc::new(Notify::new()), pool, Arc::default());
         let mut signals = Vec::new();
         let mut s = net.inner.lock().unwrap();
         for (serial, ip, incoming, paused) in [

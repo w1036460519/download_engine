@@ -1,8 +1,8 @@
 //! 每个发现来源至多一个等待。其它来源到达、Peer 退出或管理查询不会重发在途通告。
 use super::{Active, Driver, Failure, Peer, Report, Session, Source};
-use crate::bt::{Result, dht, tracker};
+use crate::bt::{Magnet, PeerPolicy, Result, Swarm, bt_log, dht, discovery::Grant, tracker};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 use tokio::time::{Instant, sleep};
 
 impl Driver {
@@ -73,16 +73,94 @@ fn next(source: Source, driver: &mut Driver, retry: bool) -> Pending<'_> {
 
 pub(crate) struct Live<'a> {
     active: &'a Active,
+    explicit: Option<&'a tokio_util::sync::CancellationToken>,
     batches: BTreeMap<Source, Vec<Peer>>,
     pending: FuturesUnordered<Pending<'a>>,
     pub(crate) retired: Vec<Source>,
 }
 
+/// 来自原始磁链的静态提示，独立于共享元数据。绑定成 Hybrid 后也不能扩大磁链声明的寻址范围。
+pub(crate) struct ExplicitPeers {
+    addresses: Box<[SocketAddr]>,
+    swarms: [Option<Swarm>; 2],
+    allow: PeerPolicy,
+}
+
+impl ExplicitPeers {
+    pub(crate) fn new(magnet: &Magnet, allow: PeerPolicy) -> Self {
+        Self {
+            addresses: magnet.peers().into(),
+            swarms: [
+                magnet.info_hash_v1().map(|_| Swarm::V1),
+                magnet.info_hash_v2().map(|_| Swarm::V2),
+            ],
+            allow,
+        }
+    }
+
+    pub(crate) fn allowed(&self) -> bool {
+        self.addresses.iter().any(|&a| (self.allow)(a))
+    }
+}
+
 impl Session {
-    pub(crate) fn live(&mut self) -> Result<Live<'_>> {
+    /// 复用网络授权。仅禁用 P2P 时网络代号可能不变，重新启用仍需重新签发。
+    fn explicit_batches(&mut self, hints: &ExplicitPeers) -> BTreeMap<Source, Vec<Peer>> {
+        let mut batches = BTreeMap::new();
+        if self.owner.private() {
+            return batches;
+        }
+        let network = self.owner.handle().network();
+        if self
+            .explicit
+            .as_ref()
+            .is_none_or(|(epoch, token)| *epoch != network.epoch() || token.is_cancelled())
+        {
+            self.explicit = Some(network.bt_grant());
+        }
+        let (epoch, session) = self.explicit.as_ref().unwrap();
+        for swarm in hints.swarms.into_iter().flatten() {
+            let source = Source::Explicit(swarm);
+            let mut peers = Vec::new();
+            for &address in &hints.addresses {
+                if !(hints.allow)(address) {
+                    continue;
+                }
+                peers.push(Peer::new(
+                    self.owner.clone(),
+                    swarm,
+                    address,
+                    *epoch,
+                    self.local,
+                    Grant {
+                        invitation: None,
+                        source,
+                        remote: None,
+                        until: None,
+                        session: session.clone(),
+                        referral: None,
+                        allow: hints.allow.clone(),
+                    },
+                ));
+            }
+            bt_log!(
+                "magnet.peers task={} swarm={swarm:?} hints={} authorized={}",
+                self.owner.id().1,
+                hints.addresses.len(),
+                peers.len()
+            );
+            batches.insert(source, peers);
+        }
+        batches
+    }
+
+    pub(crate) fn live(&mut self, hints: Option<&ExplicitPeers>) -> Result<Live<'_>> {
+        // 静态来源只贡献候选快照，无需等待请求。合并、去重、退避、名额和拨号均走普通 Peer 路径。
+        let batches = hints.map(|h| self.explicit_batches(h)).unwrap_or_default();
         let mut live = Live {
             active: &self.active,
-            batches: BTreeMap::new(),
+            explicit: self.explicit.as_ref().map(|(_, token)| token),
+            batches,
             pending: FuturesUnordered::new(),
             retired: Vec::new(),
         };
@@ -95,6 +173,10 @@ impl Session {
 }
 
 impl Live<'_> {
+    pub(crate) fn explicit_revoked(&self) -> bool {
+        self.explicit.is_some_and(|token| token.is_cancelled())
+    }
+
     pub(crate) fn has_tracker(&self) -> bool {
         self.batches.keys().any(|s| matches!(s, Source::Tracker(_)))
     }

@@ -18,6 +18,13 @@ pub enum Direction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TaskId(pub(crate) i64, pub(crate) i64);
 
+impl TaskId {
+    /// 仅用于当前库内的缺省展示名。控制任务仍必须携带完整实例号。
+    pub fn sequence(self) -> i64 {
+        self.1
+    }
+}
+
 /// 指纹由协议生成，目标由调用方规范化并包含用户作用域。不得传入凭据原文。
 #[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TaskKey {
@@ -96,7 +103,7 @@ pub enum Error {
     NoRuntime,
     Storage,      // 数据库或文件操作失败
     InvalidStore, // 非本内核的数据库、格式损坏或版本不匹配
-    FileChanged,  // 文件身份或内容与校验依据不符
+    FileChanged,  // 文件路径、版本或内容与校验依据不符
     /// 待处理工作已达上限，本次请求尚未受理。
     Busy,
     /// 本次正文的适用范围内存在显式禁用。

@@ -4,10 +4,6 @@ use super::*;
 #[path = "parts/lifecycle.rs"]
 mod lifecycle;
 
-#[cfg(any(unix, windows))]
-#[path = "parts/retired.rs"]
-mod retired;
-
 fn record(index: u32, data: &[u8]) -> Vec<u8> {
     let mut result = index.to_be_bytes().to_vec();
     result.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -21,6 +17,133 @@ fn received() -> Vec<u8> {
 
 fn path(f: &Store) -> PathBuf {
     parts_path(f.0.path())
+}
+
+async fn progress(h: &EngineHandle, id: TaskId) -> Vec<Option<u64>> {
+    let layout = h.management().bt_outputs(id).await.unwrap();
+    assert_eq!(layout.outputs.len(), layout.verified_bytes.len());
+    assert_eq!(
+        layout.verified_bytes.iter().flatten().sum::<u64>(),
+        h.snapshot(id).await.unwrap().task.verified
+    );
+    layout.verified_bytes
+}
+
+#[tokio::test]
+async fn file_progress_uses_only_verified_slices_and_replays_them_on_restart() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let id = create(&h, add(Bt, "progress", layout(&f, true))).await;
+    let d = h.download_ready(id).await.unwrap();
+    write(&h, &d, 8, b"ghUV").await.unwrap();
+    write(&h, &d, 4, b"cdef").await.unwrap();
+    assert_eq!(progress(&h, id).await, [Some(0), Some(0), Some(0)]);
+    h.verify_unit(&d, v1(8, b"ghUV")).await.unwrap();
+    assert_eq!(progress(&h, id).await, [Some(0), Some(2), Some(2)]);
+    h.verify_unit(&d, v1(4, b"cdef")).await.unwrap();
+    assert_eq!(progress(&h, id).await, [Some(0), Some(6), Some(2)]);
+    drop(d);
+    close(h, w).await;
+
+    let (h, w) = f.open().await;
+    assert_eq!(progress(&h, id).await, [Some(0), Some(6), Some(2)]);
+    close(h, w).await;
+}
+
+async fn registered_tree(f: &Store, h: &EngineHandle) -> (TaskId, PathBuf) {
+    fs::create_dir_all(f.path("downloads/root/nested")).unwrap();
+    let root = f.path("downloads/root").canonicalize().unwrap();
+    let id = create(
+        h,
+        add(
+            Bt,
+            "tree",
+            Layout::Torrent {
+                piece_length: 4,
+                entries: vec![
+                    f.selected("downloads/root/a", 2, true),
+                    f.selected("downloads/root/nested/b", 2, true),
+                    f.selected("downloads/root/nested/c", 4, true),
+                ],
+            },
+        ),
+    )
+    .await;
+    h.management()
+        .register_bt_directories(id, vec![root.clone(), root.join("nested")])
+        .await
+        .unwrap();
+    (id, root)
+}
+
+#[tokio::test]
+async fn purge_removes_registered_tree_with_retained_files_and_parts_after_restart() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let (id, root) = registered_tree(&f, &h).await;
+    let parts = parts_path(&root);
+    apply(
+        &h,
+        Command::SelectBt {
+            task: id,
+            expected: None,
+            outputs: vec![Some(root.join("a")), None, None],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(parts.is_file() && root.join("nested/b").is_file());
+    close(h, w).await;
+    let (h, w) = f.open().await;
+    apply(&h, Command::Purge(id)).await.unwrap();
+    assert!(!root.exists());
+    assert!(f.path("downloads").is_dir());
+    close(h, w).await;
+}
+
+#[tokio::test]
+async fn purge_keeps_foreign_entries_in_the_tree_and_other_tasks_in_the_same_parent() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let (id, root) = registered_tree(&f, &h).await;
+    let parts = parts_path(&root);
+    let other = create(
+        &h,
+        add(Http, "other", Layout::Stream(f.path("downloads/other"))),
+    )
+    .await;
+    fs::write(root.join("keep"), b"user").unwrap();
+    fs::create_dir(root.join("empty")).unwrap();
+    apply(&h, Command::Purge(id)).await.unwrap();
+    assert_eq!(fs::read(root.join("keep")).unwrap(), b"user");
+    assert!(root.join("empty").is_dir());
+    assert!(!root.join("nested").exists());
+    assert!(!root.join("a").exists() && !parts.exists());
+    assert_eq!(h.task_ids().await.unwrap(), vec![other]);
+    assert!(f.path("downloads/other").is_file());
+    apply(&h, Command::Purge(other)).await.unwrap();
+    assert!(!f.path("downloads/other").exists());
+    assert!(f.path("downloads").is_dir());
+    close(h, w).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn purge_never_walks_through_a_replaced_directory_in_a_registered_tree() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let (id, root) = registered_tree(&f, &h).await;
+    let parts = parts_path(&root);
+    fs::rename(root.join("nested"), f.path("moved")).unwrap();
+    fs::write(f.path("moved/b"), b"keep").unwrap();
+    std::os::unix::fs::symlink(f.path("moved"), root.join("nested")).unwrap();
+    apply(&h, Command::Purge(id)).await.unwrap();
+    assert!(root.join("nested").is_symlink());
+    assert_eq!(fs::read(f.path("moved/b")).unwrap(), b"keep");
+    assert!(f.path("moved/c").is_file());
+    assert!(!root.join("a").exists() && !parts.exists());
+    assert!(h.task_ids().await.unwrap().is_empty());
+    close(h, w).await;
 }
 
 fn parts_path(dir: &std::path::Path) -> PathBuf {
@@ -74,17 +197,18 @@ async fn download(f: &Store, h: &EngineHandle, all: bool) -> TaskId {
 }
 
 #[tokio::test]
-async fn full_selection_survives_restart_and_remove_keeps_outputs_only() {
+async fn full_selection_survives_restart_and_remove_keeps_outputs_and_parts() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = download(&f, &h, true).await;
     let parts = path(&f);
     close(h, w).await;
-    fs::remove_file(f.path("a")).unwrap();
-    fs::write(f.path("b"), b"xxcdefyy").unwrap();
+    // 已存在的实际输出不得在启动时从 .parts 重新投影，分享跨界片仍使用整片记录。
+    write_with_changed_mtime(&f.path("b"), b"xxcdefyy");
     let (h, w) = f.open().await;
+    prepare(&h, id, 16).await.unwrap();
     assert_eq!(fs::read(f.path("a")).unwrap(), b"XY");
-    assert_eq!(fs::read(f.path("b")).unwrap(), b"abcdefgh");
+    assert_eq!(fs::read(f.path("b")).unwrap(), b"xxcdefyy");
     assert_eq!(fs::read(f.path("c")).unwrap(), b"UVWXYZ");
     assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 16);
     let mut r = buffer(&h, id, 1..3).await;
@@ -96,14 +220,53 @@ async fn full_selection_survives_restart_and_remove_keeps_outputs_only() {
     .unwrap();
     drop(r);
     apply(&h, Command::Remove(id)).await.unwrap();
-    assert!(!parts.exists());
-    assert_eq!(fs::read(f.path("b")).unwrap(), b"abcdefgh");
+    assert_eq!(fs::read(&parts).unwrap(), received());
+    assert_eq!(fs::read(f.path("b")).unwrap(), b"xxcdefyy");
     close(h, w).await;
 }
 
 #[tokio::test]
-async fn damaged_read_only_projection_blocks_only_its_task_and_retries_on_restart() {
+async fn missing_output_drops_its_two_crossings_and_inner_piece_but_keeps_unrelated_units() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let id = download(&f, &h, true).await;
+    close(h, w).await;
+    fs::remove_file(f.path("b")).unwrap();
+    let (h, w) = f.open().await;
+    assert!(!f.path("b").exists());
+    assert_eq!(h.units(id).await.unwrap().len(), 4);
+    prepare(&h, id, 16).await.unwrap();
+    let s = h.snapshot(id).await.unwrap().task;
+    assert_eq!((s.recoverable, s.shareable, s.written), (4, 4, 4));
+    assert_eq!(progress(&h, id).await, [Some(0), Some(0), Some(4)]);
+    assert_ne!(s.download, Download::Completed);
+    assert_eq!(h.units(id).await.unwrap(), vec![v1(12, b"WXYZ")]);
+    assert_eq!(fs::metadata(f.path("b")).unwrap().len(), 0);
+    assert_eq!(fs::read(path(&f)).unwrap(), received());
+    assert_eq!(fs::read(f.path("a")).unwrap(), b"XY");
+    assert_eq!(fs::read(f.path("c")).unwrap(), b"UVWXYZ");
+    close(h, w).await;
+
+    // 重建的空文件和残留的整片记录不能让已撤销的位图在下次启动时复活。
+    let (h, w) = f.open().await;
+    assert_eq!(h.units(id).await.unwrap(), vec![v1(12, b"WXYZ")]);
+    let d = h.download_ready(id).await.unwrap();
+    for (start, bytes) in [(0, b"XYab"), (4, b"cdef"), (8, b"ghUV")] {
+        write(&h, &d, start, bytes).await.unwrap();
+        h.verify_unit(&d, v1(start, bytes)).await.unwrap();
+    }
+    h.complete(&d).await.unwrap();
+    drop(d);
+    assert_eq!(fs::read(f.path("b")).unwrap(), b"abcdefgh");
+    assert_eq!(fs::read(path(&f)).unwrap(), received());
+    close(h, w).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_parts_index_blocks_only_its_task_and_retries_on_restart() {
     use download_kernel::controller::Target;
+    use std::os::unix::fs::PermissionsExt;
 
     let f = Store::new();
     let (h, w) = f.open().await;
@@ -111,20 +274,17 @@ async fn damaged_read_only_projection_blocks_only_its_task_and_retries_on_restar
     let healthy = create(&h, add(Http, "healthy", Layout::Stream(f.path("healthy")))).await;
     close(h, w).await;
 
-    // 首片能复核，中间普通片内容有误，第三片必须从 .parts 修复。
-    // 失败时前缀也不能进入协议位图，复核不完整时不应提前删除普通片证据。
-    let output = f.path("b");
-    fs::write(&output, b"abXXefyy").unwrap();
-    let original = output.metadata().unwrap().permissions();
-    let mut readonly = original.clone();
-    readonly.set_readonly(true);
-    fs::set_permissions(&output, readonly).unwrap();
-    if fs::File::options().write(true).open(&output).is_ok() {
+    // 无法读取索引有别于确认丢失。权限恢复后仍应能取回所有已提交的片。
+    let parts = path(&f);
+    let original = parts.metadata().unwrap().permissions();
+    fs::set_permissions(&parts, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&parts).is_ok() {
         // 特权进程可能绕过文件权限，无法通过权限位注入此故障。
-        fs::set_permissions(&output, original).unwrap();
+        fs::set_permissions(&parts, original).unwrap();
         return;
     }
     let (h, w) = f.open().await;
+    assert_eq!(prepare(&h, id, 8).await, Err(Error::Storage));
     let view = h.snapshot(id).await.unwrap();
     assert!(view.recovery_blocked);
     assert!(!view.task.paused);
@@ -148,19 +308,17 @@ async fn damaged_read_only_projection_blocks_only_its_task_and_retries_on_restar
     drop(d);
     close(h, w).await;
 
-    assert_eq!(fs::read(path(&f)).unwrap(), received());
-    assert_eq!(fs::read(&output).unwrap(), b"abXXefyy");
-    fs::set_permissions(&output, original).unwrap();
-    // 用户恢复普通片后，跨文件片的缺口仍由内核根据 .parts 补齐。
-    fs::write(&output, b"abcdefyy").unwrap();
+    fs::set_permissions(&parts, original).unwrap();
+    assert_eq!(fs::read(&parts).unwrap(), received());
     let (h, w) = f.open().await;
+    prepare(&h, id, 8).await.unwrap();
     let view = h.snapshot(id).await.unwrap();
     assert!(!view.recovery_blocked);
     assert_eq!(view.priority, 42);
     assert_eq!(view.task.download, Download::Completed);
     assert_eq!((view.task.recoverable, view.task.shareable), (8, 4));
     assert_eq!(h.units(id).await.unwrap().len(), 3);
-    assert_eq!(fs::read(&output).unwrap(), b"abcdefgh");
+    assert_eq!(fs::read(f.path("b")).unwrap(), b"abcdefgh");
     assert_eq!(fs::read(f.path("healthy")).unwrap(), b"OK");
     close(h, w).await;
 }
@@ -190,13 +348,17 @@ async fn unavailable_output_directory_allows_removal_without_touching_user_files
     close(h, w).await;
     fs::rename(f.path("outputs"), f.path("offline")).unwrap();
     let (h, w) = f.open().await;
+    assert_eq!(prepare(&h, id, 2).await, Err(Error::Storage));
     assert!(h.snapshot(id).await.unwrap().recovery_blocked);
     assert_eq!(h.download_ready(id).await.err(), Some(Error::Storage));
-    // 挂载点恢复后，移除任务只清理自身的 .parts，保留真实输出。
-    fs::rename(f.path("offline"), f.path("outputs")).unwrap();
+    // 离线时也能移除任务。重新挂载后，真实输出与 .parts 均保留。
     apply(&h, Command::Remove(id)).await.unwrap();
+    fs::rename(f.path("offline"), f.path("outputs")).unwrap();
     assert_eq!(fs::read(f.path("outputs/b")).unwrap(), b"ab");
-    assert_eq!(fs::read_dir(f.path("outputs")).unwrap().count(), 1);
+    assert_eq!(
+        fs::read(parts_path(&f.path("outputs"))).unwrap(),
+        record(0, b"XYab")
+    );
     assert!(h.task_ids().await.unwrap().is_empty());
     close(h, w).await;
 }
@@ -207,8 +369,12 @@ async fn missing_parts_never_reassembled_even_with_all_outputs_present() {
     let (h, w) = f.open().await;
     let id = download(&f, &h, true).await;
     close(h, w).await;
-    fs::remove_file(path(&f)).unwrap();
+    let parts = path(&f);
+    fs::remove_file(&parts).unwrap();
     let (h, w) = f.open().await;
+    assert!(!parts.exists());
+    assert_eq!(h.units(id).await.unwrap().len(), 4);
+    prepare(&h, id, 16).await.unwrap();
     assert_eq!(fs::metadata(path(&f)).unwrap().len(), 0);
     assert_eq!(
         h.units(id).await.unwrap(),
@@ -217,7 +383,6 @@ async fn missing_parts_never_reassembled_even_with_all_outputs_present() {
     let s = h.snapshot(id).await.unwrap().task;
     assert_ne!(s.download, Download::Completed);
     assert_eq!((s.recoverable, s.shareable), (8, 8));
-    let parts = path(&f);
     apply(&h, Command::Purge(id)).await.unwrap();
     assert!(!parts.exists());
     assert!(!f.path("b").exists());
@@ -225,9 +390,8 @@ async fn missing_parts_never_reassembled_even_with_all_outputs_present() {
 }
 
 #[tokio::test]
-async fn bad_body_or_incomplete_record_preserves_valid_prefix_and_can_be_retried() {
+async fn invalid_or_incomplete_record_preserves_valid_prefix_and_can_be_retried() {
     for suffix in [
-        record(2, b"BAD!"),
         record(2, b"ghUV")[..9].to_vec(),
         record(2, b"ghUV")[..5].to_vec(),
         record(0, b"XYab"),
@@ -242,6 +406,7 @@ async fn bad_body_or_incomplete_record_preserves_valid_prefix_and_can_be_retried
         close(h, w).await;
         fs::write(path(&f), damaged).unwrap();
         let (h, w) = f.open().await;
+        prepare(&h, id, 8).await.unwrap();
         assert_eq!(
             h.units(id).await.unwrap(),
             vec![v1(0, b"XYab"), v1(4, b"cdef")]
@@ -366,8 +531,10 @@ async fn padding_is_materialized_only_inside_a_real_cross_file_piece() {
     let d = h.download_ready(id).await.unwrap();
     write(&h, &d, 0, b"abc").await.unwrap();
     h.verify_unit(&d, v1(0, b"abc\0")).await.unwrap();
+    assert_eq!(progress(&h, id).await, [None, Some(2), Some(0)]);
     write(&h, &d, 4, b"x").await.unwrap();
     h.verify_unit(&d, v1(4, b"x\0\0\0")).await.unwrap();
+    assert_eq!(progress(&h, id).await, [None, Some(2), Some(1)]);
     assert_eq!(fs::read(path(&f)).unwrap(), record(0, b"abc\0"));
     assert_eq!(fs::read(f.path("c")).unwrap(), b"x");
     drop(d);
@@ -375,12 +542,14 @@ async fn padding_is_materialized_only_inside_a_real_cross_file_piece() {
 }
 
 #[tokio::test]
-async fn change_selection_reuses_records_then_compacts_by_original_piece_number() {
+async fn change_selection_keeps_all_records_but_only_grants_selected_pieces() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = download(&f, &h, false).await;
+    assert_eq!(progress(&h, id).await, [None, Some(8), None]);
     let original = path(&f);
     let choose = |a, b, c| Command::SelectBt {
+        expected: None,
         task: id,
         outputs: vec![a, b, c],
     };
@@ -407,6 +576,7 @@ async fn change_selection_reuses_records_then_compacts_by_original_piece_number(
     .unwrap();
     assert_eq!(path(&f), original);
     assert_eq!(fs::read(f.path("c")).unwrap(), b"UV");
+    assert_eq!(progress(&h, id).await, [Some(2), Some(8), Some(2)]);
     assert_eq!(fs::read(path(&f)).unwrap(), received());
     let s = h.snapshot(id).await.unwrap().task;
     assert_eq!(
@@ -417,9 +587,10 @@ async fn change_selection_reuses_records_then_compacts_by_original_piece_number(
     apply(&h, choose(None, None, Some(f.path("c"))))
         .await
         .unwrap();
-    let compact = path(&f);
-    assert_eq!(fs::read(&compact).unwrap(), record(2, b"ghUV"));
+    assert_eq!(path(&f), original);
+    assert_eq!(fs::read(&original).unwrap(), received());
     assert_eq!(h.units(id).await.unwrap(), vec![v1(8, b"ghUV")]);
+    assert_eq!(progress(&h, id).await, [None, None, Some(2)]);
     assert_eq!(fs::read(f.path("b")).unwrap(), b"abcdefgh");
     close(h, w).await;
     let (h, w) = f.open().await;
@@ -445,8 +616,8 @@ async fn change_selection_reuses_records_then_compacts_by_original_piece_number(
         h.units(id).await.unwrap(),
         vec![v1(8, b"ghUV"), v1(12, b"WXYZ")]
     );
-    assert_eq!(path(&f), compact);
-    assert_eq!(fs::read(&compact).unwrap(), record(2, b"ghUV"));
+    assert_eq!(path(&f), original);
+    assert_eq!(fs::read(&original).unwrap(), received());
     let d = h.download_ready(id).await.unwrap();
     for (start, bytes) in [(4, b"cdef"), (0, b"XYab")] {
         write(&h, &d, start, bytes).await.unwrap();
@@ -460,12 +631,81 @@ async fn change_selection_reuses_records_then_compacts_by_original_piece_number(
 }
 
 #[tokio::test]
-async fn reselect_rejects_foreign_files_and_rolls_back_new_outputs() {
+async fn unchanged_selection_ignores_padding_and_keeps_the_active_lease() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let id = create(
+        &h,
+        add(
+            Bt,
+            "same",
+            Layout::Torrent {
+                piece_length: 4,
+                entries: vec![f.selected("a", 2, true), Entry::Padding(2), Entry::Skip(4)],
+            },
+        ),
+    )
+    .await;
+    let lease = h.download_ready(id).await.unwrap();
+    write(&h, &lease, 0, b"ab").await.unwrap();
+    let command = Command::SelectBt {
+        expected: None,
+        task: id,
+        outputs: vec![Some(f.path("a")), None],
+    };
+    tokio::time::timeout_at(deadline(), apply(&h, command))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!lease.is_cancelled());
+    h.verify_unit(&lease, v1(0, b"ab\0\0")).await.unwrap();
+    h.complete(&lease).await.unwrap();
+    drop(lease);
+    close(h, w).await;
+}
+
+#[tokio::test]
+async fn an_inactive_first_record_does_not_hide_a_later_selected_crossing() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let id = download(&f, &h, true).await;
+    let original = path(&f);
+    apply(
+        &h,
+        Command::SelectBt {
+            expected: None,
+            task: id,
+            outputs: vec![Some(f.path("a")), None, None],
+        },
+    )
+    .await
+    .unwrap();
+    close(h, w).await;
+    // 前一条记录只涉及已经取消的 B、C，这两份历史输出缺失不影响当前的 A。
+    fs::remove_file(f.path("b")).unwrap();
+    fs::remove_file(f.path("c")).unwrap();
+    let (h, w) = f.open().await;
+    prepare(&h, id, 2).await.unwrap();
+    let s = h.snapshot(id).await.unwrap().task;
+    assert_eq!(
+        (s.selected_size, s.recoverable, s.shareable),
+        (Some(2), 2, 0)
+    );
+    assert_eq!(fs::read(f.path("a")).unwrap(), b"XY");
+    assert_eq!(fs::read(&original).unwrap(), received());
+    assert!(!f.path("b").exists() && !f.path("c").exists());
+    assert_eq!(h.units(id).await.unwrap(), vec![v1(0, b"XYab")]);
+    close(h, w).await;
+}
+
+#[tokio::test]
+async fn reselect_rolls_back_new_conflicts_and_repairs_a_retained_path_from_parts() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = download(&f, &h, false).await;
     fs::write(f.path("c"), b"foreign").unwrap();
     let select_all = || Command::SelectBt {
+        expected: None,
         task: id,
         outputs: vec![Some(f.path("a")), Some(f.path("b")), Some(f.path("c"))],
     };
@@ -479,6 +719,7 @@ async fn reselect_rejects_foreign_files_and_rolls_back_new_outputs() {
     apply(
         &h,
         Command::SelectBt {
+            expected: None,
             task: id,
             outputs: vec![None, Some(f.path("b")), Some(f.path("c"))],
         },
@@ -487,14 +728,46 @@ async fn reselect_rejects_foreign_files_and_rolls_back_new_outputs() {
     .unwrap();
     fs::rename(f.path("a"), f.path("old-a")).unwrap();
     fs::write(f.path("a"), b"xx").unwrap();
-    assert_eq!(apply(&h, select_all()).await, Err(Error::FileChanged));
-    assert_eq!(fs::read(f.path("a")).unwrap(), b"xx");
     assert_eq!(h.snapshot(id).await.unwrap().task.selected_size, Some(14));
+    apply(&h, select_all()).await.unwrap();
+    assert_eq!(fs::read(f.path("a")).unwrap(), b"XY");
+    assert_eq!(fs::read(f.path("old-a")).unwrap(), b"XY");
+    assert_eq!(h.snapshot(id).await.unwrap().task.selected_size, Some(16));
     close(h, w).await;
 }
 
 #[tokio::test]
-async fn replaced_parts_are_never_adopted_or_deleted_even_with_matching_contents() {
+async fn selecting_more_files_does_not_promote_unchecked_ordinary_pieces_to_trusted_data() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let id = download(&f, &h, false).await;
+    close(h, w).await;
+    write_with_changed_mtime(&f.path("b"), b"abXXefgh");
+    let (h, w) = f.open().await;
+    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
+    // 补选 A 只会从整片文件重新投影交界。旧 B 的中间片仍须在分享前检查。
+    apply(
+        &h,
+        Command::SelectBt {
+            expected: None,
+            task: id,
+            outputs: vec![Some(f.path("a")), Some(f.path("b")), None],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 10);
+    assert_eq!(fs::read(f.path("a")).unwrap(), b"XY");
+    reject_stale_upload(&h, id, 6..8).await;
+    assert_eq!(
+        h.units(id).await.unwrap(),
+        vec![v1(0, b"XYab"), v1(8, b"ghUV")]
+    );
+    close(h, w).await;
+}
+
+#[tokio::test]
+async fn replaced_parts_with_matching_contents_are_recovered_and_kept_on_remove() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = download(&f, &h, true).await;
@@ -503,18 +776,19 @@ async fn replaced_parts_are_never_adopted_or_deleted_even_with_matching_contents
     fs::rename(&original, f.path("old")).unwrap();
     fs::write(&original, received()).unwrap();
     let (h, w) = f.open().await;
-    assert_eq!(
-        h.units(id).await.unwrap(),
-        vec![v1(4, b"cdef"), v1(12, b"WXYZ")]
-    );
-    apply(&h, Command::Remove(id)).await.unwrap();
+    prepare(&h, id, 16).await.unwrap();
+    let task = h.snapshot(id).await.unwrap().task;
+    assert_eq!((task.recoverable, task.shareable), (16, 16));
+    assert_eq!(h.units(id).await.unwrap().len(), 4);
     assert_eq!(path(&f), original);
-    assert_eq!(fs::read(original).unwrap(), received());
+    apply(&h, Command::Remove(id)).await.unwrap();
+    assert_eq!(fs::read(&original).unwrap(), received());
+    assert_eq!(fs::read(f.path("old")).unwrap(), received());
     close(h, w).await;
 }
 
 #[tokio::test]
-async fn unselected_crossing_creates_no_record_and_is_removed_on_deselection() {
+async fn parts_created_lazily_and_purged_with_retained_outputs_after_restart() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = create(
@@ -530,6 +804,7 @@ async fn unselected_crossing_creates_no_record_and_is_removed_on_deselection() {
     )
     .await;
     let choose = |a| Command::SelectBt {
+        expected: None,
         task: id,
         outputs: vec![a, None, Some(f.path("c"))],
     };
@@ -540,10 +815,70 @@ async fn unselected_crossing_creates_no_record_and_is_removed_on_deselection() {
     };
     assert!(!has_parts());
     apply(&h, choose(Some(f.path("a")))).await.unwrap();
-    assert!(has_parts());
+    let parts = path(&f);
+    let d = h.download_ready(id).await.unwrap();
+    write(&h, &d, 0, b"XYab").await.unwrap();
+    h.verify_unit(&d, v1(0, b"XYab")).await.unwrap();
+    drop(d);
     apply(&h, choose(None)).await.unwrap();
+    assert_eq!(fs::read(&parts).unwrap(), record(0, b"XYab"));
+    assert_eq!(fs::read(f.path("a")).unwrap(), b"XY");
+    close(h, w).await;
+    let (h, w) = f.open().await;
+    assert!(h.units(id).await.unwrap().is_empty());
+    let d = h.download_ready(id).await.unwrap();
+    assert_eq!(write(&h, &d, 0, b"FFFF").await, Err(Error::InvalidInput));
+    drop(d);
+    assert_eq!(fs::read(&parts).unwrap(), record(0, b"XYab"));
+    fs::write(f.path("b"), b"user").unwrap();
+    apply(&h, Command::Purge(id)).await.unwrap();
     assert!(!has_parts());
-    assert!(f.path("a").exists());
+    assert!(!f.path("a").exists() && !f.path("c").exists());
+    assert_eq!(fs::read(f.path("b")).unwrap(), b"user");
+    close(h, w).await;
+}
+
+#[tokio::test]
+async fn purge_forgets_offline_retained_outputs_and_removes_accessible_parts() {
+    let f = Store::new();
+    fs::create_dir(f.path("volume")).unwrap();
+    let (h, w) = f.open().await;
+    let id = create(
+        &h,
+        add(
+            Bt,
+            "volume",
+            Layout::Torrent {
+                piece_length: 4,
+                entries: vec![f.selected("a", 2, true), f.selected("volume/b", 2, true)],
+            },
+        ),
+    )
+    .await;
+    let d = h.download_ready(id).await.unwrap();
+    write(&h, &d, 0, b"XYab").await.unwrap();
+    h.verify_unit(&d, v1(0, b"XYab")).await.unwrap();
+    drop(d);
+    apply(
+        &h,
+        Command::SelectBt {
+            expected: None,
+            task: id,
+            outputs: vec![Some(f.path("a")), None],
+        },
+    )
+    .await
+    .unwrap();
+    let parts = path(&f);
+    fs::rename(f.path("volume"), f.path("offline")).unwrap();
+    apply(&h, Command::Purge(id)).await.unwrap();
+    assert!(!f.path("a").exists() && !parts.exists());
+    assert!(h.task_ids().await.unwrap().is_empty());
+    close(h, w).await;
+    fs::rename(f.path("offline"), f.path("volume")).unwrap();
+    let (h, w) = f.open().await;
+    assert!(h.task_ids().await.unwrap().is_empty());
+    assert_eq!(fs::read(f.path("volume/b")).unwrap(), b"ab");
     close(h, w).await;
 }
 
@@ -644,74 +979,75 @@ async fn uncommitted_record_is_not_a_checkpoint_and_retry_reuses_its_space() {
 }
 
 #[tokio::test]
-async fn raw_slots_upgrade_only_after_atomic_claim_switch_and_reopen() {
+async fn older_database_is_rejected_before_opening_any_output_or_parts() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    download(&f, &h, true).await;
+    close(h, w).await;
+    let parts = path(&f);
+    fs::write(&parts, b"XYabghUV").unwrap();
+    fs::remove_file(f.path("a")).unwrap();
+    let db = f.path("tasks.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .pragma_update(None, "user_version", 4)
+        .unwrap();
+    let before = fs::read(&db).unwrap();
+    assert_eq!(f.try_open().await.err(), Some(Error::InvalidStore));
+    assert_eq!(fs::read(&db).unwrap(), before);
+    assert_eq!(path(&f), parts);
+    assert_eq!(fs::read(&parts).unwrap(), b"XYabghUV");
+    assert!(!f.path("a").exists());
+    assert_eq!(fs::read(f.path("b")).unwrap(), b"abcdefgh");
+}
+
+#[tokio::test]
+async fn unframed_bytes_never_grant_crossing_pieces_even_if_the_outputs_match() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = download(&f, &h, true).await;
     close(h, w).await;
-    let old = path(&f);
-    fs::write(&old, b"XYabghUV").unwrap();
-    {
-        let db = rusqlite::Connection::open(f.path("tasks.db")).unwrap();
-        let raw: Vec<u8> = db
-            .query_row("SELECT state FROM tasks", [], |r| r.get(0))
-            .unwrap();
-        let mut state: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(
-            state["manifest"]
-                .as_object_mut()
-                .unwrap()
-                .remove("indexed_parts"),
-            Some(true.into())
-        );
-        db.execute(
-            "UPDATE tasks SET state=?1",
-            [serde_json::to_vec(&state).unwrap()],
-        )
-        .unwrap();
-        db.execute_batch(
-            "PRAGMA user_version=4; CREATE TRIGGER fail_migration BEFORE UPDATE ON layout_claims
-            BEGIN SELECT RAISE(ABORT, 'cannot switch file'); END;",
-        )
-        .unwrap();
+    let parts = path(&f);
+    fs::write(&parts, b"XYabghUV").unwrap();
+    let (h, w) = f.open().await;
+    prepare(&h, id, 16).await.unwrap();
+    assert_eq!(
+        h.units(id).await.unwrap(),
+        vec![v1(4, b"cdef"), v1(12, b"WXYZ")]
+    );
+    let state = h.snapshot(id).await.unwrap().task;
+    assert_eq!((state.recoverable, state.shareable), (8, 8));
+    assert_eq!(fs::read(&parts).unwrap(), b"XYabghUV");
+    assert_eq!(path(&f), parts);
+    let d = h.download_ready(id).await.unwrap();
+    for (start, bytes) in [(8, b"ghUV"), (0, b"XYab")] {
+        write(&h, &d, start, bytes).await.unwrap();
+        h.verify_unit(&d, v1(start, bytes)).await.unwrap();
     }
-    assert_eq!(f.try_open().await.err(), Some(Error::Storage));
-    assert_eq!(path(&f), old);
-    assert_eq!(fs::read(&old).unwrap(), b"XYabghUV");
-    rusqlite::Connection::open(f.path("tasks.db"))
-        .unwrap()
-        .execute_batch("DROP TRIGGER fail_migration")
-        .unwrap();
-    for _ in 0..2 {
-        let (h, w) = f.open().await;
-        assert!(!old.exists());
-        assert_eq!(
-            fs::read(path(&f)).unwrap(),
-            [record(0, b"XYab"), record(2, b"ghUV")].concat()
-        );
-        assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 16);
-        close(h, w).await;
-        let db = rusqlite::Connection::open(f.path("tasks.db")).unwrap();
-        let version: i32 = db
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, 5);
-    }
+    h.complete(&d).await.unwrap();
+    drop(d);
+    assert_eq!(fs::read(&parts).unwrap(), received());
+    close(h, w).await;
 }
 
 #[tokio::test]
-async fn bad_first_payload_does_not_hide_the_following_valid_piece() {
+async fn bad_first_payload_is_detected_only_on_upload_and_does_not_hide_the_next_record() {
     let f = Store::new();
     let (h, w) = f.open().await;
-    let id = download(&f, &h, false).await;
+    let id = download(&f, &h, true).await;
     close(h, w).await;
     let mut bytes = received();
     bytes[8] ^= 1;
     fs::write(path(&f), bytes).unwrap();
     let (h, w) = f.open().await;
+    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 16);
+    assert_eq!(h.units(id).await.unwrap().len(), 4);
+    drop(buffer(&h, id, 0..4).await);
+    assert_eq!(h.units(id).await.unwrap().len(), 4);
+    reject_stale_upload(&h, id, 10..12).await;
     assert_eq!(
         h.units(id).await.unwrap(),
-        vec![v1(0, b"XYab"), v1(4, b"cdef")]
+        vec![v1(0, b"XYab"), v1(4, b"cdef"), v1(12, b"WXYZ")]
     );
     let d = h.download_ready(id).await.unwrap();
     write(&h, &d, 8, b"ghUV").await.unwrap();

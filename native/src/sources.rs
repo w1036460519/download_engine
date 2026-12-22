@@ -212,7 +212,8 @@ fn ed_config(s: &Settings, port: NonZeroU16) -> Result<Ed2kConfig, i32> {
     })
 }
 
-pub async fn torrent(path: PathBuf) -> Result<Torrent, Error> {
+/// 用户只在预览阶段授权读取原件。确认和恢复按摘要查找预览或任务库。
+pub async fn preview_torrent(path: PathBuf) -> Result<Torrent, Error> {
     const MAX: u64 = 16 * 1024 * 1024;
     tokio::task::spawn_blocking(move || {
         if !path.is_absolute()
@@ -230,7 +231,7 @@ pub async fn torrent(path: PathBuf) -> Result<Torrent, Error> {
             .take(MAX + 1)
             .read_to_end(&mut data)
             .storage("read_torrent", &path)?;
-        Torrent::parse(&data).map_err(|_| Error::InvalidInput)
+        Torrent::preview(&data).map_err(|_| Error::InvalidInput)
     })
     .await
     .map_err(|_| Error::Closed)?

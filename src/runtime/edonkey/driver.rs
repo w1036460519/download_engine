@@ -77,7 +77,7 @@ impl Driver {
     }
 
     fn publish(&self, state: State, files: &Files) {
-        self.status.send_if_modified(|s| {
+        if self.status.send_if_modified(|s| {
             let changed = s.state != state;
             s.state = state;
             s.client = files
@@ -96,10 +96,17 @@ impl Driver {
                 .map(|v| Arc::downgrade(&v.tracking))
                 .unwrap_or_default();
             changed
-        });
+        }) {
+            self.h.events.publish();
+        }
     }
     fn error(&self, e: Ed2kError) {
-        self.status.send_modify(|s| s.last_error = Some(e));
+        if self
+            .status
+            .send_if_modified(|s| s.last_error.replace(e) != Some(e))
+        {
+            self.h.events.publish();
+        }
     }
 
     async fn state(&self, idle: bool) -> Result<State> {
@@ -113,19 +120,24 @@ impl Driver {
         if !session.online {
             return Ok(State::Offline);
         }
-        if idle
-            && t.download != Download::Completed
-            && t.selected_size == Some(t.verified)
-            && self.task.finish_if_ready().await?
-        {
-            return Ok(State::Queued);
-        }
         let done = t.download == Download::Completed;
         if t.sharing_finished() {
             return Ok(State::Completed);
         }
         if peer_blocked(&self.h, id, &t, session.slots, self.limits) {
             return Ok(State::Blocked);
+        }
+        if v.needs_prepare {
+            // 缺失文件会撤销已完成状态。同一轮不能用准备前的位图决定完成或发布。
+            self.h.management().prepare_task(id).await?;
+            return Ok(State::Queued);
+        }
+        if idle
+            && !done
+            && t.selected_size == Some(t.verified)
+            && self.task.finish_if_ready().await?
+        {
+            return Ok(State::Queued);
         }
         Ok(if done {
             State::Sharing
@@ -153,6 +165,8 @@ impl Driver {
                     )
                     | Ed2kError::Cancelled,
                 ) => {
+                    // 快速暂停再继续可能让旧会话仍持有上一轮的写入窗口。
+                    peers = Peers::default();
                     tokio::select! {
                         r = changed.changed() => r?,
                         _ = tokio::time::sleep(Duration::from_millis(200)) => {}

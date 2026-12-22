@@ -1,5 +1,5 @@
 //! 跨文件片以原始片号标识，按首次写入顺序分配记录。正文偏移只在内存中缓存。
-use super::{Layout, Manifest, RecoveryError, StorageResult, Unit, layout::OwnedFile};
+use super::{Layout, Manifest, RecoveryError, StorageResult, layout::OwnedFile};
 use crate::{Error, TaskId};
 use std::{
     io::{self, Read, Seek, SeekFrom, Write},
@@ -9,34 +9,24 @@ use std::{
 
 const HEADER: u64 = 8;
 
-pub(super) fn parts_stem(id: crate::TaskId) -> String {
-    format!(".{}-{}", id.0, id.1)
-}
-
 impl Manifest {
-    pub(super) fn cross_index(&self) -> Vec<u32> {
-        let Layout::Torrent { piece_length, .. } = self.layout else {
-            return Vec::new();
+    /// 按相邻非空真实文件枚举交界的片号，以及交界任意一侧是否被选中。
+    /// 同一片可有多个交界。物理记录的边界只取决于原始布局，改选只影响授权。
+    pub(super) fn crossings(&self) -> impl Iterator<Item = (u32, bool)> {
+        let size = match self.layout {
+            Layout::Torrent { piece_length, .. } => Some(u64::from(piece_length)),
+            _ => None,
         };
-        let size = u64::from(piece_length);
-        let mut ids = Vec::new();
         let mut last = None;
-        // 仅考察相邻非空真实文件。若同片有多个文件，至少有一对包含选中项。
-        for part in &self.parts {
+        self.parts.iter().filter_map(move |part| {
+            let size = size?;
             if part.span.is_empty() || !(part.selected || part.skipped) {
-                continue;
+                return None;
             }
             let first = part.span.start / size;
-            if let Some((end, selected)) = last
-                && first == end
-                && (part.selected || selected)
-                && ids.last() != Some(&(first as u32))
-            {
-                ids.push(first as u32);
-            }
-            last = Some(((part.span.end - 1) / size, part.selected));
-        }
-        ids
+            let (end, selected) = last.replace(((part.span.end - 1) / size, part.selected))?;
+            (first == end).then_some((first as u32, part.selected || selected))
+        })
     }
 
     pub(super) fn create_parts(
@@ -50,15 +40,26 @@ impl Manifest {
             .find_map(|p| p.file.as_ref())
             .and_then(|f| f.path.parent())
             .ok_or(Error::InvalidInput)?;
-        let path = parent.join(format!("{}.parts", parts_stem(id)));
-        OwnedFile::numbered(path, check)
+        // 内部整片文件按任务编号命名，独立于用户文件的重名规则。
+        let stem = format!(".{}-{}", id.0, id.1);
+        OwnedFile::numbered(
+            |index| {
+                let name = if index == 0 {
+                    format!("{stem}.parts")
+                } else {
+                    format!("{stem} ({index}).parts")
+                };
+                Ok(parent.join(name))
+            },
+            check,
+        )
     }
 }
 
 /// 原始片号按升序排列，仅用于检查布局和定位内存索引，不决定物理顺序。
 #[derive(Default)]
 pub(super) struct Parts {
-    pub ids: Vec<u32>,
+    crossings: Vec<(u32, bool)>,
     size: u64,
     length: u64,
 }
@@ -85,15 +86,28 @@ impl Parts {
         let Layout::Torrent { piece_length, .. } = manifest.layout else {
             return Self::default();
         };
+        let mut crossings = Vec::new();
+        for (index, selected) in manifest.crossings() {
+            if let Some((last, active)) = crossings.last_mut()
+                && *last == index
+            {
+                *active |= selected;
+            } else {
+                crossings.push((index, selected));
+            }
+        }
         Self {
-            ids: manifest.cross_index(),
+            crossings,
             size: u64::from(piece_length),
             length: manifest.length,
         }
     }
 
     fn by_index(&self, index: u32) -> Option<Record> {
-        let entry = self.ids.binary_search(&index).ok()?;
+        let entry = self
+            .crossings
+            .binary_search_by_key(&index, |&(id, _)| id)
+            .ok()?;
         let start = u64::from(index) * self.size;
         let len = (self.length - start).min(self.size) as u32;
         Some(Record {
@@ -105,7 +119,7 @@ impl Parts {
     }
 
     pub fn record(&self, range: &Range<u64>) -> Result<Option<Record>, Error> {
-        if self.ids.is_empty() {
+        if self.crossings.is_empty() {
             return Ok(None);
         }
         if range.is_empty()
@@ -115,10 +129,13 @@ impl Parts {
             return Err(Error::InvalidInput);
         }
         let index = u32::try_from(range.start / self.size).map_err(|_| Error::InvalidInput)?;
-        Ok(self.by_index(index).map(|r| Record {
-            begin: range.start % self.size,
-            ..r
-        }))
+        Ok(self
+            .by_index(index)
+            .filter(|r| self.crossings[r.entry].1)
+            .map(|r| Record {
+                begin: range.start % self.size,
+                ..r
+            }))
     }
 
     pub fn check_unit(&self, range: &Range<u64>) -> Result<(), Error> {
@@ -134,7 +151,7 @@ impl Parts {
     // 只扫描头部，实际可用性由 units 中的证据和正文复验决定。
     pub fn load(&self, file: &OwnedFile, length: u64) -> Result<Records, Error> {
         let mut records = Records {
-            offsets: vec![0; self.ids.len()],
+            offsets: vec![0; self.crossings.len()],
             end: 0,
         };
         if length == 0 {
@@ -142,7 +159,7 @@ impl Parts {
         }
         let mut reader = file.open_at(0, false)?;
         let mut header = [0; 8];
-        for _ in 0..self.ids.len() {
+        for _ in 0..self.crossings.len() {
             let pos = records.end;
             if length - pos < HEADER {
                 break;
@@ -181,56 +198,6 @@ impl Parts {
             );
         }
         Ok(records)
-    }
-
-    /// 缩减选择和旧布局升级共用同一条有界复制路径。新文件同步后才能切换归属。
-    pub fn copy_committed(
-        &self,
-        source: &OwnedFile,
-        dest: &OwnedFile,
-        units: &[Unit],
-        offsets: Option<&Records>,
-    ) -> Result<(), Error> {
-        let mut reader = source.open_at(0, false)?;
-        let source_len = reader.metadata().storage("metadata", &source.path)?.len();
-        let mut writer = dest.open_at(0, true)?;
-        let mut pos = 0;
-        for unit in units {
-            let Some(record) = self.record(&unit.range)? else {
-                continue;
-            };
-            self.check_unit(&unit.range)?;
-            let from = match offsets {
-                Some(records) => records.offset(record)?,
-                // 仅在清单明确为旧格式时读取旧槽，绝不根据正文内容猜测格式。
-                None => record.entry as u64 * self.size,
-            };
-            let len = u64::from(record.len);
-            if offsets.is_none() && source_len.saturating_sub(from) < len {
-                continue;
-            }
-            reader
-                .seek(SeekFrom::Start(from))
-                .storage_at("seek_parts", &source.path, from, 0)?;
-            writer.write_all(&record.header()).storage_at(
-                "write_parts_header",
-                &dest.path,
-                pos,
-                HEADER,
-            )?;
-            pos += HEADER;
-            if io::copy(&mut Read::by_ref(&mut reader).take(len), &mut writer).storage_at(
-                "copy_parts",
-                &dest.path,
-                pos,
-                len,
-            )? != len
-            {
-                return Err(Error::FileChanged);
-            }
-            pos += len;
-        }
-        writer.sync_all().storage("sync_parts", &dest.path)
     }
 }
 

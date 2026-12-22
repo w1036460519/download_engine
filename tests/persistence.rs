@@ -192,7 +192,7 @@ async fn unexpected_exit_recovers_only_synced_verified_ranges() {
 }
 
 #[tokio::test]
-async fn changed_blocks_and_replaced_files_lose_only_their_own_evidence() {
+async fn existing_checkpoint_file_keeps_the_saved_ranges_without_reading_contents() {
     let f = Fixture::new();
     let (h, w) = f.open().await;
     let id = f.create(&h, Protocol::Bt).await;
@@ -202,21 +202,76 @@ async fn changed_blocks_and_replaced_files_lose_only_their_own_evidence() {
     h.complete(&d).await.unwrap();
     drop(d);
     shutdown(h, w).await;
-    fs::write(&f.file, b"ABCDefgh").unwrap();
+    // 同路径内容变化、截短或变长均不作为恢复阶段撤销进度的依据。
+    for changed in [b"ABCDefgh".as_slice(), b"ab", b"abcdefgh_extra"] {
+        fs::write(&f.file, changed).unwrap();
+        let (h, w) = f.open().await;
+        let view = h.snapshot(id).await.unwrap().task;
+        assert_eq!((view.download, view.recoverable), (Download::Completed, 8));
+        h.management().prepare_task(id).await.unwrap();
+        let prepared = h.snapshot(id).await.unwrap().task;
+        assert_eq!(
+            (prepared.download, prepared.recoverable),
+            (Download::Completed, 8)
+        );
+        assert_eq!(
+            h.checkpoints(id).await.unwrap(),
+            vec![f.block(0..4), f.block(4..8)]
+        );
+        assert_eq!(fs::read(&f.file).unwrap(), changed);
+        shutdown(h, w).await;
+    }
+}
+
+#[tokio::test]
+async fn missing_checkpoint_file_is_forgotten_only_if_still_missing_at_dispatch() {
+    let f = Fixture::new();
     let (h, w) = f.open().await;
-    let view = h.snapshot(id).await.unwrap().task;
-    assert_eq!((view.download, view.recoverable), (Download::Queued, 4));
-    assert_eq!(h.checkpoints(id).await.unwrap(), vec![f.block(4..8)]);
+    let id = f.create(&h, Protocol::Bt).await;
+    let d = h.download_ready(id).await.unwrap();
+    h.checkpoint(&d, f.block(0..8)).await.unwrap();
+    h.complete(&d).await.unwrap();
+    drop(d);
     shutdown(h, w).await;
     fs::rename(&f.file, &f.dest).unwrap();
-    fs::write(&f.file, b"abcdefgh").unwrap();
+
+    // 启动与读取任务列表不得清除断点，也不应创建占位文件。
     let (h, w) = f.open().await;
-    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 0);
-    assert!(h.checkpoints(id).await.unwrap().is_empty());
+    assert_eq!(h.management().list().await.unwrap().len(), 1);
+    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
+    assert!(!f.file.exists());
+    shutdown(h, w).await;
+
+    // 文件在调度前重新出现时应按调度时的状态处理。
+    let (h, w) = f.open().await;
+    fs::rename(&f.dest, &f.file).unwrap();
+    h.management().prepare_task(id).await.unwrap();
+    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
+    assert_eq!(h.checkpoints(id).await.unwrap(), vec![f.block(0..8)]);
+    shutdown(h, w).await;
+
+    // 在启动后才移走文件，请求上传时也必须经过调度准备并撤销所有关联区间。
+    let (h, w) = f.open().await;
+    fs::rename(&f.file, &f.dest).unwrap();
+    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
     assert_eq!(
-        h.upload_ready(id, 4..8).await.err(),
+        h.upload_ready(id, 0..4).await.err(),
         Some(Error::NotVerified)
     );
+    assert!(h.checkpoints(id).await.unwrap().is_empty());
+    let view = h.snapshot(id).await.unwrap().task;
+    assert_eq!(
+        (view.download, view.recoverable, view.shareable),
+        (Download::Queued, 0, 0)
+    );
+    shutdown(h, w).await;
+
+    // 已撤销的位图不能因文件重新出现而自动恢复。
+    fs::rename(&f.dest, &f.file).unwrap();
+    let (h, w) = f.open().await;
+    h.management().prepare_task(id).await.unwrap();
+    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 0);
+    assert!(h.checkpoints(id).await.unwrap().is_empty());
     shutdown(h, w).await;
 }
 
@@ -255,6 +310,33 @@ async fn accepted_delete_is_replayed_before_admission_and_never_removes_user_fil
             0
         );
     }
+}
+
+#[tokio::test]
+async fn interrupted_purge_waits_for_scheduling_and_finishes_without_an_operation_lookup() {
+    let f = Fixture::new();
+    let (h, w) = f.open().await;
+    let id = f.create(&h, Protocol::Bt).await;
+    let lease = h.download_ready(id).await.unwrap();
+    h.checkpoint(&lease, f.block(0..8)).await.unwrap();
+    let purge = h.submit(Command::Purge(id)).await.unwrap();
+    lease.cancelled().await;
+    // 等待清理意图的事务提交。持有 lease 阻止清理真正开始。
+    assert!(h.snapshot(id).await.unwrap().task.deleting);
+    crash(w).await;
+    drop(lease);
+    let (h, w) = f.open().await;
+    assert!(h.snapshot(id).await.unwrap().task.deleting);
+    assert_eq!(h.task_ids().await.unwrap(), vec![id]);
+    shutdown(h, w).await;
+    assert_eq!(fs::read(&f.file).unwrap(), b"abcdefgh");
+    let (h, w) = f.open().await;
+    assert_eq!(fs::read(&f.file).unwrap(), b"abcdefgh");
+    h.management().resume_pending().await.unwrap();
+    assert!(!f.file.exists());
+    h.operation(purge.id()).await.unwrap().wait().await.unwrap();
+    assert!(h.task_ids().await.unwrap().is_empty());
+    shutdown(h, w).await;
 }
 
 #[tokio::test]
@@ -654,15 +736,14 @@ async fn abrupt_process_exit_restores_committed_ranges_only() {
 }
 
 #[tokio::test]
-async fn manifest_rejects_database_alias_and_rechecks_completed_length() {
+async fn manifest_rejects_the_database_path_and_overlapping_checkpoints() {
     let f = Fixture::new();
     let (h, w) = f.open().await;
     let id = f.create(&h, Protocol::Bt).await;
     let d = h.download_ready(id).await.unwrap();
-    let mut alias = f.block(0..8);
-    alias.path = f.db.with_extension("alias");
-    fs::hard_link(&f.db, &alias.path).unwrap();
-    assert_eq!(h.checkpoint(&d, alias).await, Err(Error::Conflict));
+    let mut database = f.block(0..8);
+    database.path = f.db.clone();
+    assert_eq!(h.checkpoint(&d, database).await, Err(Error::Conflict));
     for range in [6..8, 0..2, 4..6, 2..4] {
         h.checkpoint(&d, f.block(range)).await.unwrap();
     }
@@ -670,13 +751,13 @@ async fn manifest_rejects_database_alias_and_rechecks_completed_length() {
     h.complete(&d).await.unwrap();
     drop(d);
     shutdown(h, w).await;
-    fs::write(&f.file, b"abcdefgh_extra").unwrap();
     let (h, w) = f.open().await;
+    h.management().prepare_task(id).await.unwrap();
     let task = h.snapshot(id).await.unwrap().task;
-    assert_eq!((task.download, task.recoverable), (Download::Queued, 0));
+    assert_eq!((task.download, task.recoverable), (Download::Completed, 8));
     assert_eq!(
-        h.upload_ready(id, 0..8).await.err(),
-        Some(Error::NotVerified)
+        h.checkpoints(id).await.unwrap(),
+        vec![f.block(0..2), f.block(2..4), f.block(4..6), f.block(6..8)]
     );
     shutdown(h, w).await;
 }

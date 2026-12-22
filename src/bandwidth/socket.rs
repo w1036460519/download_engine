@@ -1,5 +1,5 @@
 //! 套接字边界计量独立于限速和分享记账。每个引擎仅保留固定的分类计数，不保存地址。
-use super::{Bandwidth, Direction, Protocol, Scope};
+use super::{Activity, Bandwidth, Direction, Protocol, Scope};
 use std::{
     io::{self, IoSlice},
     pin::Pin,
@@ -32,6 +32,7 @@ pub struct BtTraffic {
 
 #[derive(Default)]
 struct Counts {
+    activity: Arc<Activity>,
     received: AtomicU64,
     sent: AtomicU64,
 }
@@ -39,8 +40,8 @@ struct Counts {
 #[derive(Clone, Default)]
 pub(crate) struct Meter(Arc<Counts>);
 
-#[derive(Default)]
 pub(crate) struct Meters {
+    pub activity: Arc<Activity>,
     pub tracker_http: Meter,
     pub tracker_udp: Meter,
     pub peer_tcp: Meter,
@@ -48,13 +49,39 @@ pub(crate) struct Meters {
     pub dht: Meter,
 }
 
+impl Default for Meters {
+    fn default() -> Self {
+        let activity = Arc::<Activity>::default();
+        let meter = || {
+            Meter(Arc::new(Counts {
+                activity: activity.clone(),
+                ..Counts::default()
+            }))
+        };
+        Self {
+            tracker_http: meter(),
+            tracker_udp: meter(),
+            peer_tcp: meter(),
+            peer_utp: meter(),
+            dht: meter(),
+            activity,
+        }
+    }
+}
+
 impl Meter {
     pub fn received(&self, n: usize) {
-        self.0.received.fetch_add(n as u64, Relaxed);
+        if n != 0 {
+            self.0.received.fetch_add(n as u64, Relaxed);
+            self.0.activity.socket();
+        }
     }
 
     pub fn sent(&self, n: usize) {
-        self.0.sent.fetch_add(n as u64, Relaxed);
+        if n != 0 {
+            self.0.sent.fetch_add(n as u64, Relaxed);
+            self.0.activity.socket();
+        }
     }
 
     pub(crate) fn snapshot(&self) -> SocketBytes {
@@ -180,6 +207,34 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn shared_socket_totals_signal_once_per_read_without_dirtying_tasks() {
+        let bw = Bandwidth::new();
+        let meters = &bw.sockets;
+        let mut wake = meters.activity.subscribe();
+        meters.peer_tcp.received(0);
+        assert!(!wake.has_changed().unwrap());
+        meters.tracker_http.sent(23);
+        assert!(wake.has_changed().unwrap());
+        wake.borrow_and_update();
+        meters.tracker_udp.sent(17);
+        meters.peer_tcp.received(1);
+        meters.peer_utp.received(2);
+        meters.dht.received(3);
+        assert!(!wake.has_changed().unwrap());
+        assert_eq!(meters.activity.take(), Some(Default::default()));
+        assert_eq!(
+            bw.bt_traffic().total,
+            SocketBytes {
+                sent: 40,
+                received: 6
+            }
+        );
+        assert!(!wake.has_changed().unwrap());
+        meters.dht.sent(1);
+        assert!(wake.has_changed().unwrap());
+    }
 
     #[tokio::test]
     async fn cancelled_and_failed_io_preserve_only_the_transferred_prefix() {

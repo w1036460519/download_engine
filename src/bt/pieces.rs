@@ -72,31 +72,49 @@ pub struct Task {
 }
 
 pub(super) enum Install {
-    Add(bool),
+    Add(bool, Option<crate::controller::TaskInput>),
     Restore(TaskId),
     Magnet(TaskId, TaskKey),
 }
 
 impl Install {
-    async fn apply(self, h: &EngineHandle, key: TaskKey, layout: Layout) -> Result<TaskId> {
-        let command = match self {
+    async fn apply(
+        self,
+        h: &EngineHandle,
+        key: TaskKey,
+        layout: Layout,
+        import: Option<Box<super::catalog::Import>>,
+    ) -> Result<TaskId> {
+        let (command, input) = match self {
             Self::Restore(id) => {
                 h.check_p2p_source(id, key, Some(layout)).await?;
                 return Ok(id);
             }
-            Self::Magnet(task, source) => Command::BindMagnet {
-                task,
-                key: source,
-                fingerprint: key.fingerprint,
-                layout,
-            },
-            Self::Add(paused) => Command::AddLayout {
-                key,
-                layout,
-                paused,
-            },
+            Self::Magnet(task, source) => (
+                Command::BindMagnet {
+                    task,
+                    key: source,
+                    fingerprint: key.fingerprint,
+                    layout,
+                },
+                None,
+            ),
+            Self::Add(paused, input) => (
+                Command::AddLayout {
+                    key,
+                    layout,
+                    paused,
+                },
+                input,
+            ),
         };
-        let Outcome::Added(id) = h.submit(command).await?.wait().await? else {
+        let Outcome::Added(id) = h
+            .management()
+            .submit_with_input(command, import, input)
+            .await?
+            .wait()
+            .await?
+        else {
             return Err(Error::InvalidStore.into());
         };
         Ok(id)
@@ -108,7 +126,17 @@ impl Torrent {
     /// 纯 v2 和混合种子仅映射真实文件，空隙由内核自动补入。混合种子的 v1 哈希包含声明的填充。
     /// 未选文件用 Skip 保留逻辑位置，跨文件整片由存储层统一管理。长度、填充类型或重复添加时的授权不一致都会拒绝。
     pub async fn add(self, h: &EngineHandle, entries: Vec<Entry>, paused: bool) -> Result<Task> {
-        self.install(h, entries, Install::Add(paused)).await
+        self.add_with_input(h, entries, paused, None).await
+    }
+
+    pub(crate) async fn add_with_input(
+        self,
+        h: &EngineHandle,
+        entries: Vec<Entry>,
+        paused: bool,
+        input: Option<crate::controller::TaskInput>,
+    ) -> Result<Task> {
+        self.install(h, entries, Install::Add(paused, input)).await
     }
 
     pub(crate) async fn restore(
@@ -129,12 +157,12 @@ impl Torrent {
         format!("{version}:{}", hex::encode(self.swarm))
     }
 
-    pub(super) async fn install(
-        self,
-        h: &EngineHandle,
-        entries: Vec<Entry>,
-        target: Install,
-    ) -> Result<Task> {
+    pub(crate) fn creation_layout(&self, entries: Vec<Entry>) -> Result<(TaskKey, Layout)> {
+        self.prepare_layout(entries)
+            .map(|(key, layout, _)| (key, layout))
+    }
+
+    fn prepare_layout(&self, entries: Vec<Entry>) -> Result<(TaskKey, Layout, Vec<Slot>)> {
         if entries.len() != self.files.len() {
             return Err(BtError::Layout);
         }
@@ -170,16 +198,24 @@ impl Torrent {
             fingerprint: self.fingerprint(),
             destination: destination.ok_or(BtError::Layout)?,
         };
-        let id = target
-            .apply(
-                h,
-                key,
-                Layout::Torrent {
-                    piece_length: self.size,
-                    entries: layout,
-                },
-            )
-            .await?;
+        Ok((
+            key,
+            Layout::Torrent {
+                piece_length: self.size,
+                entries: layout,
+            },
+            slots,
+        ))
+    }
+
+    pub(super) async fn install(
+        mut self,
+        h: &EngineHandle,
+        entries: Vec<Entry>,
+        target: Install,
+    ) -> Result<Task> {
+        let (key, layout, slots) = self.prepare_layout(entries)?;
+        let id = target.apply(h, key, layout, self.import.take()).await?;
         if self.is_private() {
             h.network().protect_private(id)?;
         }
@@ -338,6 +374,7 @@ impl Task {
     pub(super) fn interested(&self, remote: &Bits) -> bool {
         self.shared.book.lock().unwrap().next(remote).is_some()
     }
+    /// 只按缺片状态与对端位图领取。失败后的冷却归 Peer 调度器，选片表不记录上次领取者。
     pub(super) fn claim(&self, remote: &Bits) -> Option<Piece> {
         let mut b = self.shared.book.lock().unwrap();
         let index = b.next(remote)?;
@@ -496,10 +533,71 @@ impl Drop for Piece {
             return;
         }
         let slot = &mut b.slots[self.index as usize];
+        // 超时、断连或校验失败都在此归还。成功提交的片已转为 Verified，保持不可领取。
         if slot.state == State::Busy {
             slot.state = State::Missing;
         }
         drop(b);
         self.shared.changes.send_replace(());
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn only_uncommitted_piece_returns_to_the_pool() {
+    use crate::{
+        controller::{Config, Slots},
+        transfer::WindowConfig,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        slots: Slots {
+            downloads: 1,
+            uploads: 1,
+        },
+        windows: WindowConfig {
+            requests: 2,
+            task_requests: 1,
+            bytes: 256,
+            disk_jobs: 1,
+            disk_high: 128,
+            disk_low: 32,
+        },
+        queue_capacity: 1.try_into().unwrap(),
+        completed_history: 8.try_into().unwrap(),
+    };
+    let (h, worker) = EngineHandle::open(config, dir.path().join("kernel.db"))
+        .await
+        .unwrap();
+    let torrent = Torrent::parse(
+        b"d4:infod6:lengthi8e4:name1:x12:piece lengthi4e6:pieces40:1234567890123456789012345678901234567890ee",
+    )
+    .unwrap();
+    let output = Entry::Selected {
+        path: dir.path().join("x"),
+        length: 8,
+        share: true,
+    };
+    let task = torrent.add(&h, vec![output], false).await.unwrap();
+    let mut both = Bits::new(2);
+    both.set(0);
+    both.set(1);
+    let first = task.claim(&both).unwrap();
+    let second = task.claim(&both).unwrap();
+    assert_eq!((first.index, second.index), (0, 1));
+    assert!(task.claim(&both).is_none());
+    assert!(!second.verified());
+    assert!(task.claim(&both).is_none());
+
+    let changes = task.changes();
+    drop(first);
+    assert!(changes.has_changed().unwrap());
+    assert_eq!((task.left(), task.publication_count()), (4, 1));
+    let retry = task.claim(&both).unwrap();
+    assert_eq!(retry.index, 0);
+    assert!(retry.verified());
+    assert_eq!((task.left(), task.publication_count()), (0, 2));
+    assert!(task.claim(&both).is_none());
+    h.shutdown().await.unwrap();
+    worker.await.unwrap();
 }

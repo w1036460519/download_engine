@@ -9,7 +9,7 @@ mod session;
 mod udp;
 mod wire;
 pub use health::UpdateResult;
-pub(crate) use health::{Plan, Registry};
+pub(crate) use health::{Plan, Registry, saved_announce, task_statuses};
 pub use health::{Reachability, TrackerStatus, statuses};
 pub use session::Session;
 pub(super) use wire::{parse_url, tiers, valid};
@@ -180,6 +180,10 @@ impl Client {
     /// 提供与 Tracker 通告一致的本机 Peer ID。
     pub(crate) fn peer_id(&self) -> [u8; 20] {
         self.settings.peer_id
+    }
+
+    pub(crate) fn peer_policy(&self) -> super::PeerPolicy {
+        self.settings.peer.clone()
     }
 
     /// 使用 WebPKI 根证书创建客户端。禁止 HTTPS 降级和自动重定向。

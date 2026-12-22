@@ -104,6 +104,7 @@ async fn pause_and_server_reassignment_release_pending_callbacks() {
     let u = f.h.network().usage();
     assert_eq!((u.inbound, u.streams, u.dialing, u.connected), (0, 0, 0, 1));
     command(&f, Command::Resume(Target::Task(task.id()))).await;
+    f.h.management().prepare_task(task.id()).await.unwrap();
     query(&mut s, digest(b"pause"), 5).await;
     s.write_all(&found(digest(b"pause"), &[(LOW.to_le_bytes(), 4662)]))
         .await

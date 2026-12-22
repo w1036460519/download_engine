@@ -218,9 +218,11 @@ impl Scheduler {
         }
     }
 
-    pub fn reap(&mut self) {
+    pub fn reap(&mut self) -> bool {
+        let before = self.probes.len() + self.active.len();
         self.probes.retain(|a| a.lease.strong_count() != 0);
         self.active.retain(|a| a.lease.strong_count() != 0);
+        before != self.probes.len() + self.active.len()
     }
 
     pub fn close(&mut self) {
@@ -234,7 +236,7 @@ impl Scheduler {
         self.last_upload.remove(&id);
     }
 
-    fn prune(&mut self, e: &Engine) {
+    pub(super) fn prune(&mut self, e: &Engine) {
         for _ in 0..self.waiting.len() {
             let Some(c) = self.waiting.pop_front() else {
                 break;
@@ -298,9 +300,14 @@ impl Scheduler {
         best.map(|(i, _)| i)
     }
 
-    pub fn dispatch(&mut self, e: &mut Engine) {
+    /// 只有真正轮到、且有空闲名额的任务才进入文件准备。完成后重新检查队列中的授权。
+    pub fn dispatch(&mut self, e: &mut Engine) -> Option<TaskId> {
         self.prune(e);
         while let Some(i) = self.pick() {
+            let task = self.waiting[i].request.task;
+            if e.needs_prepare(task) {
+                return Some(task);
+            }
             let Some(c) = self.waiting.remove(i) else {
                 break;
             };
@@ -366,11 +373,26 @@ impl Scheduler {
                 .is_ok()
                 && new_slot
             {
+                e.events.publish();
                 let turns = &mut self.turns[direction as usize];
                 *turns += 1;
                 if direction == Direction::Upload {
                     self.last_upload.insert(task, *turns);
                 }
+            }
+        }
+        None
+    }
+
+    pub fn fail_waiters(&mut self, id: TaskId, error: Error) {
+        for _ in 0..self.waiting.len() {
+            let Some(candidate) = self.waiting.pop_front() else {
+                break;
+            };
+            if candidate.request.task == id {
+                let _ = candidate.request.reply.send(Err(error));
+            } else {
+                self.waiting.push_back(candidate);
             }
         }
     }

@@ -1,15 +1,18 @@
-"""Tests for the platform selection used by workflow_dispatch."""
-import itertools
+"""验证全平台构建矩阵和各平台编译环境。"""
+import json
+import subprocess
+import sys
+import tempfile
 import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 import build_native
-from platforms import PLATFORMS, select
+from platforms import PLATFORMS
 
 
-class SelectionTest(unittest.TestCase):
+class PlatformTest(unittest.TestCase):
     def test_android_tools_match_host_and_leave_host_compiler_alone(self):
         for host in ("darwin", "linux"):
             with self.subTest(host=host), patch.object(build_native.sys, "platform", host), \
@@ -32,7 +35,7 @@ class SelectionTest(unittest.TestCase):
         tools = Path("Visual Studio/VC/Tools/MSVC/14.52")
         env = {"GITHUB_ACTIONS": "true", "VCToolsInstallDir": str(tools)}
         with patch.dict(os.environ, env), patch.object(build_native, "build") as compile_target:
-            for p in select({"windows-x64": True, "windows-arm64": True}):
+            for p in (target for target in PLATFORMS if target.msvc):
                 with self.subTest(platform=p.name), patch("shutil.which", return_value="Git/usr/bin/link.exe"):
                     with self.assertRaisesRegex(RuntimeError, "Expected MSVC link.exe"):
                         build_native.package(p)
@@ -47,7 +50,7 @@ class SelectionTest(unittest.TestCase):
                     build_native.check_msvc_linker()
 
     def test_complete_matrix(self):
-        entries = select({"all": True})
+        entries = PLATFORMS
         self.assertEqual(len(entries), 9)
         self.assertEqual(len({p.name for p in entries}), 9)
         self.assertEqual(len({t for p in entries for t in p.targets.split()}), 11)
@@ -58,19 +61,16 @@ class SelectionTest(unittest.TestCase):
         self.assertTrue(names.isdisjoint(f"download-{p.name}.{p.extension}" for p in PLATFORMS))
         self.assertIn("download-kernel-macos-universal.dylib", names)
 
-    def test_all_nonempty_subsets_preserve_exact_platforms(self):
-        for flags in itertools.product([False, True], repeat=len(PLATFORMS)):
-            if not any(flags):
-                continue
-            requested = dict(zip((p.name for p in PLATFORMS), flags))
-            selected = select({"all": False, **requested})
-            self.assertEqual([p.name for p in selected], [k for k, v in requested.items() if v])
-
-    def test_invalid_input_fails_closed(self):
-        for inputs in ({}, {"all": False}, {"all": True, "linux-x64": True},
-                       {"other": True}, {"all": "false"}, {"linux-x64": 1}, None):
-            with self.subTest(inputs=inputs), self.assertRaises(ValueError):
-                select(inputs)
+    def test_workflow_generates_all_targets_without_inputs(self):
+        script = Path(__file__).with_name("platforms.py")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "outputs"
+            subprocess.run([sys.executable, "-B", str(script)], check=True,
+                           env={**os.environ, "GITHUB_OUTPUT": str(output), "PYTHONUTF8": "1"})
+            values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+        self.assertRegex(values["tag"], r"^kernel-v[0-9]+\.[0-9]+\.[0-9]+$")
+        matrix = json.loads(values["matrix"])["include"]
+        self.assertEqual([item["library"] for item in matrix], [p.library for p in PLATFORMS])
 
 
 if __name__ == "__main__":

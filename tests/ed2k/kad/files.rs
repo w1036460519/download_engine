@@ -224,6 +224,7 @@ async fn paused_waiter_wakes_for_resume_and_delete_drains_the_query() {
     );
     assert_eq!(f.h.network().usage().kad_queries, 0);
     command(&f, Command::Resume(Target::Task(task.id()))).await;
+    f.h.management().prepare_task(task.id()).await.unwrap();
     assert_eq!(recv(&udp, &node).await, [0xe4, 1]);
     command(&f, Command::Sharing(task.id(), false)).await;
     assert_eq!(f.h.network().usage().kad_queries, 1);

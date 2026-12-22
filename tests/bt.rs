@@ -116,6 +116,57 @@ impl Fixture {
             .await
             .unwrap()
     }
+    /// 通过实际磁盘窗口提交部分进度，用于离线检查重开后的授权。
+    async fn commit_piece(
+        &self,
+        id: download_kernel::TaskId,
+        start: u64,
+        data: &[u8],
+        evidence: download_kernel::storage::Evidence,
+    ) {
+        let lease = self.h.download_ready(id).await.unwrap();
+        let range = start..start + data.len() as u64;
+        let mut request = lease
+            .try_reserve(
+                download_kernel::transfer::DiskId(1),
+                range.clone(),
+                Instant::now() + TIME,
+            )
+            .unwrap();
+        while !request.remaining().is_empty() {
+            request.transfer(data.len(), Ok).await.unwrap();
+        }
+        self.h.write(request, data.to_vec()).await.unwrap();
+        self.h
+            .verify_unit(
+                &lease,
+                download_kernel::storage::Unit {
+                    range,
+                    sha256: encoding::digest(data),
+                    evidence,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    /// 只请求一个字节，也必须核对恢复记录对应的整片，失败不能交付任何正文。
+    async fn reject_stale_upload(&self, id: download_kernel::TaskId, start: u64) {
+        let range = start..start + 1;
+        let upload = self.h.upload_ready(id, range.clone()).await.unwrap();
+        let request = upload
+            .try_reserve(
+                download_kernel::transfer::DiskId(1),
+                range,
+                Instant::now() + TIME,
+            )
+            .unwrap();
+        assert_eq!(
+            self.h.read_upload(request).await.err(),
+            Some(download_kernel::Error::FileChanged)
+        );
+        drop(upload);
+        assert_eq!(self.h.snapshot(id).await.unwrap().task.uploaded, 0);
+    }
     async fn close(self) -> TempDir {
         assert_eq!(self.h.window_usage().bytes, 0);
         let active = self.h.active().await.unwrap();

@@ -252,6 +252,7 @@ async fn pause_during_lookup_drops_transaction_and_does_not_restart_manual_pause
             .is_err()
     );
     command(&f, Command::Resume(Target::Task(task.id()))).await;
+    f.h.management().prepare_task(task.id()).await.unwrap();
     timeout(TIME, remote.recv_from(&mut raw))
         .await
         .unwrap()

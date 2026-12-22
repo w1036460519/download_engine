@@ -21,21 +21,24 @@ fn rate(n: u64) -> Limit {
 }
 
 #[tokio::test]
-async fn trial_never_imports_legacy_preferences_or_reuses_legacy_database() {
+async fn app_database_reopens_without_loading_old_preferences_or_trial_data() {
     let f = Fixture::new();
     let root = f.db.parent().unwrap();
-    let old = root.join("application/db");
-    fs::create_dir_all(&old).unwrap();
-    let old_db = old.join("tasks.sqlite3");
+    fs::create_dir(root.join("application")).unwrap();
+    let old_db = root.join("kernel-trial-v3/tasks.sqlite3");
+    fs::create_dir(old_db.parent().unwrap()).unwrap();
     let prefs = root.join("application/settings.json");
     let old_settings = br#"{"seed_ratio_limit":3,"seeding_enabled":true}"#;
     fs::write(&prefs, old_settings).unwrap();
     fs::write(&old_db, b"legacy").unwrap();
+    let previous = root.join("kernel-trial/tasks.sqlite3");
+    fs::create_dir(previous.parent().unwrap()).unwrap();
+    fs::write(&previous, b"previous trial").unwrap();
     let (h, worker) = EngineHandle::open_trial(config(), root).await.unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let mode = fs::metadata(root.join("kernel-trial")).unwrap().mode();
+        let mode = fs::metadata(root.join("application/db")).unwrap().mode();
         assert_eq!(mode & 0o077, 0);
     }
     assert!(matches!(
@@ -74,7 +77,7 @@ async fn trial_never_imports_legacy_preferences_or_reuses_legacy_database() {
     let revision = apply(&h, set(scope, None, rate(11))).await;
     shutdown(h, worker).await;
     assert_eq!(m.list().await, Err(Error::Closed));
-    assert!(root.join("kernel-trial/tasks.sqlite3").is_file());
+    assert!(root.join("application/db/tasks.sqlite3").is_file());
     let (h, worker) = EngineHandle::open_trial(config(), root).await.unwrap();
     let m = h.management();
     let session = m.session().await.unwrap();
@@ -109,7 +112,158 @@ async fn trial_never_imports_legacy_preferences_or_reuses_legacy_database() {
     );
     shutdown(h, worker).await;
     assert_eq!(fs::read(old_db).unwrap(), b"legacy");
+    assert_eq!(fs::read(previous).unwrap(), b"previous trial");
     assert_eq!(fs::read(prefs).unwrap(), old_settings);
+}
+
+// 旧引擎的三张表，无 application_id。v4 新建和旧库升级的列顺序不同。
+fn legacy_database(root: &Path, version: i32, upgraded: bool) -> PathBuf {
+    let folder = root.join("application/db");
+    fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("tasks.sqlite3");
+    let conn = Connection::open(&path).unwrap();
+    let save = if version == 1 {
+        "sandbox_save_path"
+    } else {
+        "save_path"
+    };
+    let tail = match (version, upgraded) {
+        (4, false) => "failure_kind TEXT,http_status INTEGER,delete_files INTEGER",
+        (4, true) => "delete_files INTEGER,failure_kind TEXT,http_status INTEGER",
+        _ => "delete_files INTEGER",
+    };
+    conn.execute_batch(&format!(
+        "CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY,app_id TEXT,protocol INTEGER,task_id TEXT,magnet_url TEXT,
+            torrent_path TEXT,name TEXT,{save} TEXT,wrapper_path TEXT,status TEXT,total_size INTEGER,
+            total_done INTEGER,supports_range INTEGER,download_rate_history TEXT,
+            upload_rate_history TEXT,max_download_rate REAL,max_upload_rate REAL,created_at INTEGER,
+            updated_at INTEGER,completed_at INTEGER,last_error TEXT,{tail},
+            UNIQUE(app_id,protocol,task_id));
+        CREATE TABLE task_files (
+            task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,file_index INTEGER,
+            relative_path TEXT,size INTEGER,selected INTEGER,segments TEXT,
+            PRIMARY KEY(task_id,file_index));
+        CREATE TABLE task_extents (
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+            format_version INTEGER,http_etag BLOB,http_content_length INTEGER,
+            bt_resume_blob BLOB,updated_at INTEGER);
+        INSERT INTO tasks(id,name) VALUES(1,'legacy');
+        PRAGMA user_version={version};"
+    )).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn only_the_app_entry_can_replace_the_old_engine_database() {
+    for (version, upgraded) in [(1, false), (2, false), (3, false), (4, false), (4, true)] {
+        let f = Fixture::new();
+        let root = f.db.parent().unwrap();
+        let path = legacy_database(root, version, upgraded);
+        let old = fs::read(&path).unwrap();
+        assert_eq!(
+            EngineHandle::open(config(), &path).await.err(),
+            Some(Error::InvalidStore)
+        );
+        assert_eq!(fs::read(&path).unwrap(), old);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert_eq!(
+            EngineHandle::open_trial(config(), root).await.err(),
+            Some(Error::Busy)
+        );
+        conn.execute_batch("ROLLBACK").unwrap();
+        drop(conn);
+        assert_eq!(fs::read(&path).unwrap(), old);
+        let (h, worker) = EngineHandle::open_trial(config(), root).await.unwrap();
+        assert!(h.task_ids().await.unwrap().is_empty());
+        shutdown(h, worker).await;
+        let conn = Connection::open(&path).unwrap();
+        assert!(!conn.table_exists(None, "task_extents").unwrap());
+        assert!(!conn.table_exists(None, "task_files").unwrap());
+        assert!(conn.table_exists(None, "kernel").unwrap());
+        assert_eq!(fs::read(&f.file).unwrap(), b"abcdefgh");
+    }
+}
+
+#[tokio::test]
+async fn application_directory_leaves_foreign_database_or_damaged_file_untouched() {
+    for sql in [
+        "CREATE TABLE additional_user_data(id INTEGER)",
+        "ALTER TABLE task_extents RENAME COLUMN bt_resume_blob TO other",
+        "PRAGMA application_id=1234",
+        "PRAGMA user_version=99",
+        "",
+    ] {
+        let f = Fixture::new();
+        let root = f.db.parent().unwrap();
+        let path = legacy_database(root, 4, false);
+        if sql.is_empty() {
+            fs::write(&path, b"unrecognized user file").unwrap();
+        } else {
+            Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        }
+        let old = fs::read(&path).unwrap();
+        assert_eq!(
+            EngineHandle::open_trial(config(), root).await.err(),
+            Some(Error::InvalidStore)
+        );
+        assert_eq!(fs::read(&path).unwrap(), old);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn disabling_sharing_commits_uploads_and_service_before_ack() {
+    let f = Fixture::new();
+    let (h, worker) = f.open().await;
+    let bt = f.create(&h, Protocol::Bt).await;
+    let down = h.download_ready(bt).await.unwrap();
+    h.checkpoint(&down, f.block(0..8)).await.unwrap();
+    h.complete(&down).await.unwrap();
+    drop(down);
+    let up = h.upload_ready(bt, 0..4).await.unwrap();
+    let mut req = up
+        .try_reserve(DiskId(1), 0..4, Instant::now() + Duration::from_secs(10))
+        .unwrap();
+    req.transfer(4, Ok).await.unwrap();
+    drop((up, req));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    apply(&h, Command::GlobalSharing(false)).await;
+    let before = h.snapshot(bt).await.unwrap().task;
+    assert!(before.served >= Duration::from_secs(2));
+    crash(worker).await;
+    drop(h);
+    let (h, worker) = f.open().await;
+    let after = h.snapshot(bt).await.unwrap().task;
+    assert_eq!(
+        (after.share, after.served, after.uploaded),
+        (Share::Stopped, before.served, 4)
+    );
+    shutdown(h, worker).await;
+}
+
+#[tokio::test]
+async fn global_and_individual_sharing_survive_restart_independently() {
+    let f = Fixture::new();
+    let root = f.db.parent().unwrap();
+    let (h, worker) = EngineHandle::open_trial(config(), root).await.unwrap();
+    let bt = f.create(&h, Protocol::Bt).await;
+    apply(&h, Command::Sharing(bt, false)).await;
+    apply(&h, Command::GlobalSharing(false)).await;
+    let ed = f.create(&h, Protocol::Ed2k).await;
+    apply(&h, Command::Pause(Target::All)).await;
+    apply(&h, Command::Resume(Target::All)).await;
+    shutdown(h, worker).await;
+    let (h, worker) = EngineHandle::open_trial(config(), root).await.unwrap();
+    assert!(!h.management().session().await.unwrap().sharing_enabled);
+    assert!(h.snapshot(bt).await.unwrap().task.manual_stop);
+    let inherited = h.snapshot(ed).await.unwrap().task;
+    assert!(!inherited.manual_stop);
+    assert_eq!(inherited.share, Share::Stopped);
+    apply(&h, Command::GlobalSharing(true)).await;
+    assert_eq!(h.snapshot(bt).await.unwrap().task.share, Share::Stopped);
+    assert_ne!(h.snapshot(ed).await.unwrap().task.share, Share::Stopped);
+    shutdown(h, worker).await;
 }
 
 #[cfg(unix)]
@@ -118,9 +272,18 @@ async fn trial_rejects_directory_and_database_aliases_before_open() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new();
     let root = f.db.parent().unwrap();
-    let trial = root.join("kernel-trial");
-    let old = root.join("application");
+    let old = root.join("other");
     fs::create_dir(&old).unwrap();
+    let app = root.join("application");
+    symlink(&old, &app).unwrap();
+    assert!(matches!(
+        EngineHandle::open_trial(config(), root).await,
+        Err(Error::InvalidStore)
+    ));
+    assert!(!old.join("db").exists());
+    fs::remove_file(&app).unwrap();
+    fs::create_dir(&app).unwrap();
+    let trial = app.join("db");
     symlink(&old, &trial).unwrap();
     assert!(matches!(
         EngineHandle::open_trial(config(), root).await,
@@ -368,16 +531,12 @@ async fn failed_commit_does_not_publish_and_restart_replays_once() {
 }
 
 #[tokio::test]
-async fn upgrade_from_v3_starts_with_empty_limits_and_rejects_wrong_task_owner() {
+async fn fresh_limits_are_empty_and_wrong_task_owner_is_rejected() {
     let f = Fixture::new();
     let (h, worker) = f.open().await;
     let bt = f.create(&h, Protocol::Bt).await;
     let ed = f.create(&h, Protocol::Ed2k).await;
     shutdown(h, worker).await;
-    Connection::open(&f.db)
-        .unwrap()
-        .execute_batch("DROP TABLE body_limits; PRAGMA user_version=3;")
-        .unwrap();
     let (h, worker) = f.open().await;
     let view = h.management().limit(Scope::Task(bt, Down)).await.unwrap();
     assert_eq!(

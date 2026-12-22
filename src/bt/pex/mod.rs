@@ -154,7 +154,7 @@ impl Session {
                         invitation,
                         source: Source::Pex,
                         remote: None,
-                        until,
+                        until: Some(until),
                         session: self.core.stop.clone(),
                         referral: Some(token),
                         allow: settings.peer.clone(),

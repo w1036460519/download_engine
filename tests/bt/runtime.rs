@@ -77,6 +77,73 @@ pub(crate) fn files(dir: &TempDir, length: u64) -> Vec<Entry> {
         share: true,
     }]
 }
+
+#[tokio::test]
+async fn offline_dispatch_rechecks_direction_when_a_seed_file_disappears() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = runtime_config(common::limits()).controller;
+    let (h, worker) = EngineHandle::open_trial(config, dir.path()).await.unwrap();
+    let f = Fixture { dir, h, worker };
+    let id = f.task(b"data", 4).await.id();
+    f.commit_piece(
+        id,
+        0,
+        b"data",
+        download_kernel::storage::Evidence::BtV1 {
+            piece: Sha1::digest(b"data").into(),
+        },
+    )
+    .await;
+    f.h.complete(&f.h.download_ready(id).await.unwrap())
+        .await
+        .unwrap();
+    let pause = f.h.submit(Command::Pause(Target::Task(id))).await.unwrap();
+    pause.wait().await.unwrap();
+    let dir = f.close().await;
+    let out = dir.path().join("out");
+    fs::remove_file(&out).unwrap();
+
+    let app = open(&dir).await;
+    let source = BtSource::Torrent {
+        torrent: Torrent::parse(&single(b"data", 4)).unwrap(),
+        entries: files(&dir, 4),
+    };
+    let mut task = app
+        .restore_bt(id, source, Arc::new(settings()))
+        .await
+        .unwrap();
+    wait(&mut task, BtState::Paused).await;
+    let m = app.management();
+    assert_eq!(m.snapshot(id).await.unwrap().task.recoverable, 4);
+    assert!(!out.exists());
+    app.set_online(false).await.unwrap();
+    command(&app, Command::Sharing(id, false)).await;
+    command(&app, Command::Resume(Target::Task(id))).await;
+    wait(&mut task, BtState::Offline).await;
+    assert_eq!(m.snapshot(id).await.unwrap().task.recoverable, 4);
+    app.set_online(true).await.unwrap();
+    wait(&mut task, BtState::Completed).await;
+    assert_eq!(m.snapshot(id).await.unwrap().task.recoverable, 4);
+    assert!(!out.exists());
+
+    // 仅允许做种。准备后发现文件已丢失，必须重新判定下载额度，不能启动通告。
+    command(
+        &app,
+        Command::SetLimit {
+            scope: Scope::Task(id, Down),
+            expected: None,
+            limit: Limit::Blocked,
+        },
+    )
+    .await;
+    command(&app, Command::Sharing(id, true)).await;
+    wait(&mut task, BtState::Blocked).await;
+    let snapshot = m.snapshot(id).await.unwrap().task;
+    assert_eq!((snapshot.recoverable, snapshot.shareable), (0, 0));
+    assert!(m.connections(id).await.unwrap().is_empty());
+    app.shutdown().await.unwrap();
+}
+
 fn source(dir: &TempDir, site: &TcpListener, private: bool) -> BtSource {
     BtSource::Torrent {
         torrent: tracker::torrent(&[endpoint(site)], private),
@@ -445,7 +512,7 @@ async fn committed_magnet_leaves_awaiting_layout_when_driver_cannot_load_units()
     let dir = tempfile::tempdir().unwrap();
     open(&dir).await.shutdown().await.unwrap();
     // 仅在临时库发布文件归属时注入不可解码的分片凭证，使错误发生于布局提交之后。
-    rusqlite::Connection::open(dir.path().join("kernel-trial/tasks.sqlite3"))
+    rusqlite::Connection::open(dir.path().join("application/db/tasks.sqlite3"))
         .unwrap()
         .execute_batch(
             "CREATE TRIGGER bad_unit AFTER DELETE ON staged_layouts

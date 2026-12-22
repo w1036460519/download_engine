@@ -116,7 +116,16 @@ pub struct Client {
     parallelism: NonZeroUsize,
 }
 
-fn normalize(mut url: Url) -> Result<Url> {
+/// 校验管理入口和实际下载使用的同一个地址。片段先参与任务判重，发送前才移除。
+pub(crate) fn parse_url(raw: &str) -> Result<Url> {
+    let raw = raw.trim();
+    if raw.chars().any(char::is_control) {
+        return Err(HttpError::Address);
+    }
+    validate(Url::parse(raw).map_err(|_| HttpError::Address)?)
+}
+
+fn validate(url: Url) -> Result<Url> {
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || !url.username().is_empty()
@@ -126,10 +135,35 @@ fn normalize(mut url: Url) -> Result<Url> {
     {
         return Err(HttpError::Address);
     }
-    url.set_fragment(None);
     Ok(url)
 }
-fn fingerprint(url: &Url) -> String {
+
+fn without_fragment(mut url: Url) -> Url {
+    url.set_fragment(None);
+    url
+}
+
+pub(crate) fn creation_key(raw: &str, output: &std::path::Path) -> Result<(Url, TaskKey)> {
+    let (url, fingerprint) = request_source(raw)?;
+    let key = TaskKey {
+        protocol: Protocol::Http,
+        fingerprint,
+        destination: output.to_str().ok_or(Error::InvalidInput)?.to_owned(),
+    };
+    Ok((url, key))
+}
+
+// 身份统一解码，实际发送保留 URL 的分隔符和签名参数。
+fn request_source(raw: &str) -> Result<(Url, String)> {
+    let url = parse_url(raw)?;
+    // 锚点仍区分用户输入的两个地址，只在生成网络请求时去除。
+    let identity = crate::link::http_identity(&url);
+    let fingerprint = format!("http2:{}", hex::encode(Sha256::digest(identity.as_bytes())));
+    Ok((without_fragment(url), fingerprint))
+}
+
+// 规范化后的最终 URL 只用于重定向检测和续传表示校验，无权代替原始请求绑定任务。
+fn representation_digest(url: &Url) -> String {
     format!(
         "http1:{}",
         hex::encode(Sha256::digest(url.as_str().as_bytes()))
@@ -268,20 +302,31 @@ impl Client {
         output: PathBuf,
         paused: bool,
     ) -> Result<TaskId> {
+        self.add_with_input(h, url, output, paused, None).await
+    }
+
+    pub(crate) async fn add_with_input(
+        &self,
+        h: &EngineHandle,
+        url: &str,
+        output: PathBuf,
+        paused: bool,
+        input: Option<crate::controller::TaskInput>,
+    ) -> Result<TaskId> {
         self.validate_window(h)?;
-        let url = normalize(Url::parse(url).map_err(|_| HttpError::Address)?)?;
+        let (url, key) = creation_key(url, &output)?;
         self.check_target(&url)?;
-        let key = TaskKey {
-            protocol: Protocol::Http,
-            fingerprint: fingerprint(&url),
-            destination: output.to_str().ok_or(Error::InvalidInput)?.to_owned(),
-        };
         let op = h
-            .submit(Command::AddLayout {
-                key,
-                layout: Layout::Stream(output),
-                paused,
-            })
+            .management()
+            .submit_with_input(
+                Command::AddLayout {
+                    key,
+                    layout: Layout::Stream(output),
+                    paused,
+                },
+                None,
+                input,
+            )
             .await?;
         match op.wait().await? {
             Outcome::Added(id) => Ok(id),
@@ -291,9 +336,9 @@ impl Client {
 
     pub(crate) async fn check_source(&self, h: &EngineHandle, id: TaskId, raw: &str) -> Result<()> {
         self.validate_window(h)?;
-        let url = normalize(Url::parse(raw).map_err(|_| HttpError::Address)?)?;
+        let (url, fingerprint) = request_source(raw)?;
         self.check_target(&url)?;
-        Ok(h.check_http(id, fingerprint(&url)).await?)
+        Ok(h.check_http(id, fingerprint).await?)
     }
 
     /// 执行一次受控下载。继续或重启时传入同一任务、原始 URL、磁盘号和新的单调截止时间。
@@ -307,11 +352,12 @@ impl Client {
         deadline: Instant,
     ) -> Result<()> {
         self.validate_window(h)?;
-        let url = normalize(Url::parse(url).map_err(|_| HttpError::Address)?)?;
+        let raw = url;
+        let (url, fingerprint) = request_source(raw)?;
         if Instant::now() >= deadline {
             return Err(HttpError::Timeout);
         }
-        let probe = h.http_probe(id, fingerprint(&url)).await?;
+        let probe = h.http_probe(id, fingerprint).await?;
         let job = Transfer {
             h,
             probe: &probe,
@@ -341,7 +387,7 @@ impl Client {
         loop {
             exchange::wait_enabled(&job.h.bandwidth(), job.probe.run()).await?;
             self.check_target(&url)?;
-            let representation = fingerprint(&url);
+            let representation = representation_digest(&url);
             if !seen.insert(representation.clone()) {
                 return Err(HttpError::Redirect);
             }
@@ -379,7 +425,7 @@ impl Client {
                     let target = url
                         .join(response.location.as_deref().ok_or(HttpError::Redirect)?)
                         .map_err(|_| HttpError::Redirect)?;
-                    let next = normalize(target)?;
+                    let next = without_fragment(validate(target)?);
                     if url.scheme() == "https" && next.scheme() != "https" {
                         return Err(HttpError::Policy);
                     }

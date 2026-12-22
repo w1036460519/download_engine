@@ -14,12 +14,12 @@ use std::{
     sync::Arc,
 };
 
-pub(super) async fn open(dir: &TempDir) -> Runtime {
+fn runtime_config() -> download_kernel::runtime::Config {
     let mut network = common::limits();
     network.inbound = 5;
     network.callback_reserve = 1;
     network.task_streams = 8;
-    let config = app::settings(
+    app::settings(
         network,
         WindowConfig {
             requests: 16,
@@ -30,8 +30,13 @@ pub(super) async fn open(dir: &TempDir) -> Runtime {
             disk_low: 512 * 1024,
         },
         TIME,
-    );
-    Runtime::open_trial(config, dir.path()).await.unwrap()
+    )
+}
+
+pub(super) async fn open(dir: &TempDir) -> Runtime {
+    Runtime::open_trial(runtime_config(), dir.path())
+        .await
+        .unwrap()
 }
 
 pub(super) fn settings() -> Ed2kConfig {
@@ -51,6 +56,56 @@ pub(super) fn settings() -> Ed2kConfig {
 pub(super) fn link(data: &[u8]) -> Link {
     Link::parse(&url(data.len() as u64, digest(data))).unwrap()
 }
+
+#[tokio::test]
+async fn offline_dispatch_checks_missing_ed2k_output_only_after_upload_is_unblocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, worker) = EngineHandle::open_trial(runtime_config().controller, dir.path())
+        .await
+        .unwrap();
+    let f = Fixture { dir, h, worker };
+    let id = integrity::commit_file(&f, b"data").await;
+    let dir = f.close().await;
+    let out = dir.path().join("out");
+    fs::remove_file(&out).unwrap();
+
+    let app = open(&dir).await;
+    let scope = Scope::Task(id, Upload);
+    command(
+        &app,
+        Command::SetLimit {
+            scope,
+            expected: None,
+            limit: Limit::Blocked,
+        },
+    )
+    .await;
+    // 无地址、Server 或 Kad。仅让真实驱动调度，运行中不需要任何测试对端。
+    let mut task = app
+        .restore_ed2k(id, link(b"data"), out.clone(), Arc::new(settings()))
+        .await
+        .unwrap();
+    wait(&mut task, State::Blocked).await;
+    let m = app.management();
+    assert_eq!(m.snapshot(id).await.unwrap().task.recoverable, 4);
+    assert!(!out.exists());
+    let revision = m.limit(scope).await.unwrap().saved.unwrap().revision;
+    command(
+        &app,
+        Command::SetLimit {
+            scope,
+            expected: Some(revision),
+            limit: Limit::Unlimited,
+        },
+    )
+    .await;
+    wait(&mut task, State::Downloading).await;
+    let snapshot = m.snapshot(id).await.unwrap().task;
+    assert_eq!((snapshot.recoverable, snapshot.shareable), (0, 0));
+    assert!(m.connections(id).await.unwrap().is_empty());
+    app.shutdown().await.unwrap();
+}
+
 pub(super) async fn wait(task: &mut Ed2kTask, state: State) {
     let r = timeout(
         common::TIME,
@@ -96,6 +151,133 @@ pub(super) async fn serve(site: &TcpListener, data: &[u8]) {
     assert_eq!(read(&mut s).await.1, 1);
     s.write_all(&hello(true)).await.unwrap();
     send(&mut s, data).await;
+}
+
+#[tokio::test]
+async fn ed2k_identity_matches_full_link_and_retains_numbered_output_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let output = root.join("out.tar.gz");
+    fs::write(&output, b"user").unwrap();
+    let raw = url(4, digest(b"data"));
+    let other = format!("{raw}|sources,127.0.0.1:1|/");
+    let cfg = Arc::new(settings());
+    let app = open(&dir).await;
+    let add = |source: &str| {
+        app.add_ed2k(
+            Link::parse(source).unwrap(),
+            output.clone(),
+            cfg.clone(),
+            true,
+        )
+    };
+    let first = add(&raw).await.unwrap().id();
+    let second = add(&other).await.unwrap().id();
+    assert_ne!(first, second);
+    assert_eq!(second, add(&other).await.unwrap().id());
+    let actual = root.join("out.tar（2）.gz");
+    let m = app.management();
+    assert_eq!(
+        m.ed2k_output(first).await.unwrap(),
+        root.join("out.tar（1）.gz")
+    );
+    assert_eq!(m.ed2k_output(second).await.unwrap(), actual);
+    assert_eq!(
+        m.find_ed2k(&Link::parse(&other).unwrap(), output.clone())
+            .await
+            .unwrap(),
+        Some(second)
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"user");
+    app.shutdown().await.unwrap();
+    fs::rename(&output, root.join("moved")).unwrap();
+    let app = open(&dir).await;
+    for (source, wrong) in [(&raw, actual.clone()), (&other, root.join("foreign"))] {
+        assert!(matches!(
+            app.restore_ed2k(second, Link::parse(source).unwrap(), wrong, cfg.clone())
+                .await,
+            Err(Ed2kError::Kernel(Error::Conflict))
+        ));
+    }
+    for path in [actual.clone(), output.clone()] {
+        let t = app
+            .restore_ed2k(second, Link::parse(&other).unwrap(), path, cfg.clone())
+            .await
+            .unwrap();
+        assert_eq!(t.id(), second);
+    }
+    assert_eq!(app.management().ed2k_output(second).await.unwrap(), actual);
+    assert!(!output.exists());
+    assert_eq!(app.management().task_ids().await.unwrap().len(), 2);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ed2k_identity_content_hash_alone_cannot_authorize_explicit_restore() {
+    use download_kernel::{
+        TaskKey,
+        controller::Outcome,
+        storage::{Entry, Layout},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().canonicalize().unwrap().join("out");
+    let app = open(&dir).await;
+    let old = Command::AddLayout {
+        key: TaskKey {
+            protocol: Protocol::Ed2k,
+            fingerprint: format!("ed2k:4:{}", hex::encode(digest(b"data"))),
+            destination: output.to_str().unwrap().into(),
+        },
+        layout: Layout::Files(vec![Entry::Selected {
+            path: output.clone(),
+            length: 4,
+            share: true,
+        }]),
+        paused: true,
+    };
+    let Outcome::Added(id) = app
+        .management()
+        .submit(old)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    app.shutdown().await.unwrap();
+
+    let app = open(&dir).await;
+    let cfg = Arc::new(settings());
+    assert_eq!(
+        app.management()
+            .find_ed2k(&link(b"data"), output.clone())
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        app.restore_ed2k(id, link(b"oops"), output.clone(), cfg.clone())
+            .await,
+        Err(Ed2kError::Kernel(Error::Conflict))
+    ));
+    assert!(matches!(
+        app.restore_ed2k(id, link(b"data"), output.clone(), cfg.clone())
+            .await,
+        Err(Ed2kError::Kernel(Error::Conflict))
+    ));
+    let new = app
+        .add_ed2k(link(b"data"), output.clone(), cfg, true)
+        .await
+        .unwrap();
+    assert_ne!(new.id(), id);
+    assert_eq!(app.management().ed2k_output(id).await.unwrap(), output);
+    assert_eq!(
+        app.management().ed2k_output(new.id()).await.unwrap(),
+        output.with_file_name("out（1）")
+    );
+    app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -175,7 +357,19 @@ async fn paused_duplicate_restarts_without_authority_and_only_restores_original_
         },
     )
     .await;
+    let mut events = app.task_events();
     serve(&peer, b"data").await;
+    // 写入完成后还需进入分享状态，订阅者不能只收到下载字节变化。
+    timeout(TIME, async {
+        loop {
+            events.changed().await.unwrap();
+            if app.ed2k_state(id).await.unwrap() == State::Sharing {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
     wait(&mut t, State::Sharing).await;
     assert_eq!(fs::read(&out).unwrap(), b"data");
     command(&app, Command::Remove(id)).await;

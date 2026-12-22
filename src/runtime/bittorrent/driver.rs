@@ -1,13 +1,13 @@
 //! 一个实例只有一个调度循环。暂停保留通告时钟，换网重建授权，元数据绑定保留原会话。
 use super::{
-    Approval, Bound, BtConfig, BtState, Status,
+    Approval, Attachment, Bound, BtConfig, BtState, Status,
     peers::{PeerPool, Peers, Transport},
 };
 use crate::{
     Download, EngineHandle, Error, TaskId,
     bt::{
         BtError, Metadata, Swarm, bt_log, dht,
-        discovery::{Failure, Session, Source},
+        discovery::{ExplicitPeers, Failure, Session, Source},
         tracker,
     },
     network::{Limits, NetworkError},
@@ -27,6 +27,7 @@ struct Context {
     id: TaskId,
     limits: Limits,
     config: Arc<BtConfig>,
+    explicit: Option<ExplicitPeers>,
     status: watch::Sender<Status>,
 }
 
@@ -37,12 +38,16 @@ impl Context {
             s.state = state;
             changed
         }) {
+            self.h.events.publish();
             bt_log!("task.state task={} state={state:?}", self.id.1);
         }
     }
 
     fn error(&self, error: Failure) {
-        if self.status.borrow().last_error != Some(error) {
+        if self
+            .status
+            .send_if_modified(|s| s.last_error.replace(error) != Some(error))
+        {
             if let Peer(BtError::Network(NetworkError::RetryAt(at))) = error {
                 bt_log!(
                     "peer.backoff task={} retry_ms={}",
@@ -52,8 +57,8 @@ impl Context {
             } else {
                 bt_log!("task.error task={} error={error:?}", self.id.1);
             }
+            self.h.events.publish();
         }
-        self.status.send_modify(|s| s.last_error = Some(error));
     }
 
     // 删除意图也会使任务显示为暂停。此时控制器已禁止更新断点，不能把正常
@@ -80,14 +85,16 @@ impl Context {
         }
     }
 
-    async fn state(&self) -> Result<BtState> {
+    async fn state(&self) -> Result<(BtState, bool)> {
         let v = match self.h.snapshot(self.id).await {
-            Err(Error::Missing) => return Ok(BtState::Removed),
+            Err(Error::Missing) => return Ok((BtState::Removed, false)),
             r => r.map_err(|e| Peer(e.into()))?,
         };
         let t = v.task;
+        let pending = v.needs_prepare && t.selected_size.is_some();
+        let decision = |state| Ok((state, pending));
         if v.paused_or_deleting() {
-            return Ok(BtState::Paused);
+            return decision(BtState::Paused);
         }
         let session = self
             .h
@@ -96,25 +103,42 @@ impl Context {
             .await
             .map_err(|e| Peer(e.into()))?;
         if !session.online {
-            return Ok(BtState::Offline);
+            return decision(BtState::Offline);
         }
         if self.status.borrow().metadata.is_some() {
-            return Ok(BtState::AwaitingLayout);
+            return decision(BtState::AwaitingLayout);
         }
         let done = t.download == Download::Completed;
         if t.sharing_finished() {
-            return Ok(BtState::Completed);
+            return decision(BtState::Completed);
         }
         if peer_blocked(&self.h, self.id, &t, session.slots, self.limits) {
-            return Ok(BtState::Blocked);
+            return decision(BtState::Blocked);
         }
-        Ok(if done {
+        if pending {
+            return decision(BtState::Queued);
+        }
+        decision(if done {
             BtState::Seeding
         } else if t.selected_size.is_some() {
             BtState::Downloading
         } else {
             BtState::Resolving
         })
+    }
+
+    // 首次启动和保留连接的暂停恢复共用准入检查。只有控制器标记的待调度任务
+    // 才检查输出。缺失文件可能把做种改为下载，须用新快照重新判断方向和额度。
+    async fn schedule(&self) -> Result<(BtState, bool)> {
+        let (state, pending) = self.state().await?;
+        if state != BtState::Queued {
+            return Ok((state, pending));
+        }
+        match self.h.management().prepare_task(self.id).await {
+            Ok(()) | Err(Error::Paused | Error::Deleting) => self.state().await,
+            Err(Error::Busy | Error::Draining) => Ok((BtState::Queued, true)),
+            Err(e) => Err(Peer(e.into())),
+        }
     }
 
     async fn activate(&self, bound: &Bound, session: &mut Session) -> Result<()> {
@@ -127,6 +151,7 @@ impl Context {
             ),
         };
         let enabled = session.enabled();
+        let explicit = !private && self.explicit.as_ref().is_some_and(ExplicitPeers::allowed);
         let swarms = [v1.map(|_| Swarm::V1), v2.map(|_| Swarm::V2)];
         for swarm in swarms.into_iter().flatten() {
             if let Some(client) = &self.config.tracker
@@ -134,7 +159,7 @@ impl Context {
             {
                 match session.enable_tracker(client, swarm) {
                     Err(e @ Failure::Tracker(tracker::Failure::Untrusted))
-                        if self.config.dht.is_some() =>
+                        if self.config.dht.is_some() || explicit =>
                     {
                         self.error(e)
                     }
@@ -153,7 +178,7 @@ impl Context {
                     Err(error) => Err(Failure::Dht(error)),
                 };
                 if let Err(error) = result {
-                    if !session.enabled().contains(&Source::Tracker(swarm)) {
+                    if !explicit && !session.enabled().contains(&Source::Tracker(swarm)) {
                         return Err(error);
                     }
                     // DHT 端口暂不可用时仍可走已授权的站点，下次激活时再尝试绑定。
@@ -186,6 +211,7 @@ use super::super::jobs::{Changes, peer_blocked};
 pub(super) struct Driver {
     context: Context,
     bound: Bound,
+    cached: Option<Metadata>,
     session: Session,
     incoming: mpsc::Receiver<Approval>,
     stop: CancellationToken,
@@ -205,16 +231,22 @@ impl Driver {
     pub(super) fn new(
         h: EngineHandle,
         limits: Limits,
-        bound: Bound,
+        attachment: Attachment,
         config: Arc<BtConfig>,
         status: watch::Sender<Status>,
         incoming: mpsc::Receiver<Approval>,
         stop: CancellationToken,
     ) -> Self {
+        let Attachment {
+            bound,
+            explicit,
+            cached,
+        } = attachment;
         let session = bound.session(&config);
         let context = Context {
             h,
             id: bound.id(),
+            explicit,
             limits,
             config,
             status,
@@ -222,6 +254,7 @@ impl Driver {
         Self {
             context,
             bound,
+            cached,
             session,
             incoming,
             stop,
@@ -274,10 +307,10 @@ impl Driver {
         let ctx = &self.context;
         let mut changed = Changes::new(&ctx.h);
         let mut epoch = ctx.h.network().epoch();
-        let mut metadata = None;
+        let mut metadata = self.cached.take();
         let mut pool = PeerPool::default();
         loop {
-            let state = ctx.state().await?;
+            let (state, _) = ctx.schedule().await?;
             if state == BtState::Removed {
                 return Ok(());
             }
@@ -292,6 +325,14 @@ impl Driver {
                 epoch = ctx.h.network().epoch();
             }
             ctx.publish(state);
+            if state == BtState::Queued {
+                // 上一轮的写入或完成事务仍在释放。退回调度循环，避免持有旧连接等待自己。
+                tokio::select! {
+                    r = changed.changed() => r.map_err(|e| Peer(e.into()))?,
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+                continue;
+            }
             if state == BtState::Paused {
                 ctx.flush_paused().await;
             }
@@ -319,6 +360,7 @@ impl Driver {
                             s.metadata = None;
                             s.state = BtState::Queued;
                         });
+                        ctx.h.events.publish();
                         // 首个成功回执生效。并发提交的第二份授权也必须收到确定的结果。
                         self.incoming.close();
                         let _ = approval.reply.send(Ok(()));
@@ -385,11 +427,16 @@ impl Driver {
                         files.iter().filter(|f| f.padding).count(),
                         m.torrent().piece_length()
                     );
+                    // 只有已验证的最小种子可以跨任务复用。缓存写入失败仍可完成本次显式绑定。
+                    if let Err(e) = ctx.h.remember_metadata(ctx.id, bytes.clone()).await {
+                        bt_log!("metadata.cache.write task={} error={e:?}", ctx.id.1);
+                    }
                     metadata = Some(m);
                     ctx.status.send_modify(|s| {
                         s.metadata = Some(bytes);
                         s.state = BtState::AwaitingLayout;
                     });
+                    ctx.h.events.publish();
                 }
                 Ok(None) => {}
                 Err(e) if epoch != ctx.h.network().epoch() || temporary(e) => {
@@ -420,7 +467,7 @@ impl Driver {
             Some(port) => Transport::Utp(port.endpoint(&ctx.h).await.map_err(Peer)?),
             None => Transport::Tcp,
         };
-        let mut live = session.live().map_err(Peer)?;
+        let mut live = session.live(ctx.explicit.as_ref()).map_err(Peer)?;
         let mut peers = Peers::new(
             ctx.id,
             ctx.limits,
@@ -431,8 +478,8 @@ impl Driver {
         );
         peers.refresh(&live);
         loop {
-            let state = ctx.state().await?;
-            if ctx.h.network().epoch() != epoch {
+            let (state, pending) = ctx.schedule().await?;
+            if ctx.h.network().epoch() != epoch || live.explicit_revoked() {
                 return Ok(None);
             }
             // 丢弃发现等待会取消在途通告和查询，但保留站点时钟及候选授权。
@@ -448,12 +495,14 @@ impl Driver {
                     if !peers.busy() || ctx.h.network().epoch() != epoch {
                         return Ok(None);
                     }
-                    let state = ctx.state().await?;
+                    let (state, pending) = ctx.schedule().await?;
                     if state != BtState::Paused {
-                        if !matches!(
-                            state,
-                            BtState::Downloading | BtState::Seeding | BtState::Blocked
-                        ) {
+                        if pending
+                            || !matches!(
+                                state,
+                                BtState::Downloading | BtState::Seeding | BtState::Blocked
+                            )
+                        {
                             return Ok(None);
                         }
                         break;
@@ -465,9 +514,14 @@ impl Driver {
                         }
                     }
                 }
-                live = session.live().map_err(Peer)?;
+                live = session.live(ctx.explicit.as_ref()).map_err(Peer)?;
                 peers.refresh(&live);
                 continue;
+            }
+            // 暂停与继续可能发生在两次轮询之间。仍未获准恢复时应退出旧会话，
+            // 不能沿用先前的位图发起通告或继续轮询 Peer。
+            if pending {
+                return Ok(None);
             }
             // stopped 的回包可能晚于重新允许分享的命令。只替换已结束的会话，
             // 其它寻址版本仍保留各自的重询期限。

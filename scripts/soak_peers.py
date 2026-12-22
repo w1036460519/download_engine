@@ -46,8 +46,7 @@ def torrent(folder, name, tracker=b"", payload=BT_DATA):
     path = folder / (name + ".torrent")
     announce = b"8:announce" + string(tracker) if tracker else b""
     path.write_bytes(b"d" + announce + b"4:info" + info + b"e")
-    source = dict(kind="torrent", torrent_path=str(path), outputs=[str(folder / name)])
-    return source, hashlib.sha1(info).digest()
+    return path, hashlib.sha1(info).digest()
 
 
 def http_reply(sock, data=PAYLOAD):

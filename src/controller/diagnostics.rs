@@ -53,6 +53,8 @@ impl TrafficView {
 pub struct SessionView {
     pub online: bool,
     pub global_paused: bool,
+    /// 即使此项为 true，单任务手动停止、暂停和分享目标仍可阻止上传。
+    pub sharing_enabled: bool,
     pub paused_protocols: HashSet<Protocol>,
     pub slots: Slots,
     pub active: Slots,

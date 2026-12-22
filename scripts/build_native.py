@@ -118,7 +118,7 @@ def package(platform):
     else:
         subprocess.run([sys.executable, ROOT / "scripts/smoke_native.py", output], check=True)
     archive = OUT / (output.name + ".tar.gz")
-    with tarfile.open(archive, "w:gz") as tar:
+    with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
         tar.add(output, arcname=output.name)
     print(archive)
 

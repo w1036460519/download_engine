@@ -106,6 +106,7 @@ async fn large_query_accepts_multiple_batches_and_rejects_invalid_direct_candida
     let before = f.h.network().usage().recent_dials;
     command(&f, Command::Pause(Target::Task(task.id()))).await;
     command(&f, Command::Resume(Target::Task(task.id()))).await;
+    f.h.management().prepare_task(task.id()).await.unwrap();
     assert_eq!(
         track.connect(&r.peers[0], client(), deadline()).await,
         Err(Ed2kError::Network(NetworkError::Policy))

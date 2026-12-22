@@ -21,17 +21,25 @@
 
 ## 应保留的边界
 
-- [根工作区](../Cargo.toml)统一构建内核、原生宿主和回环服务。Flutter 通过[原生入口与管理接口](../native/README.md)操作任务，试用数据目录保持独立。
+- [根工作区](../Cargo.toml)统一构建内核、原生宿主和回环服务。Flutter 通过[原生入口与管理接口](../native/README.md)操作任务，Rust 在 `application/db/tasks.sqlite3` 管理任务输入和恢复数据，Flutter 在 `application/logs/` 写日志。
 - 三个协议各自处理线格式与对端状态。HTTP 不分享。BT、ED2K 需要通过[上传授权](../src/controller/mod.rs#L371)和已验证区间检查。收发正文共同经过[动态限速](../src/bandwidth.rs#L245)，同时检查总量、方向、已配置的协议或任务上限和适用的 Peer 限制。空闲协议不会持有预分份额。找源、重询使用[控制报文预算](../src/bandwidth/control.rs#L95)，不消耗正文窗口。
 - [直连驱动](../src/network/direct.rs#L132)和[网络管理](../src/network/mod.rs)管理套接字与额度。协议保留来源证据和可撤销的权限。同服、直接 UDP 和 Buddy 回调已接入。未来双方授权的协助路径也应遵守这个分工。一次直连失败只能影响该路径，不应删除其他可用路径或隐式开启中继。
 
+### API 5 管理边界
+
+[原生管理层](../native/src/api/tasks/input.rs)将链接和导入输入解析为同一套任务上下文，按来源与保存位置查重。命中后只合并显式配置，沿用已提交的实例和清单。即使没有运行中的 BT 驱动，也可按本任务的磁链或种子导入记录增量保存 Tracker。
+
+[事件流](../loopback/src/events.rs)复用回环鉴权，仅推送 `ready` 和 `changed`。管理侧和驱动侧的实际变化在 [100 毫秒窗口](../native/src/api/changes.rs)内合并。游标查询只记录差异，避免读请求再次触发推送。界面空闲时不扫描任务。每个观察者独立持有游标，重连或失效时重建快照。
+
+[命令处理](../native/src/api/commands.rs)在单次请求内等待最终结果，界面从事件流取得后续变更。删除先排空资源，再由[后台清理作业](../src/storage/directories.rs)交叉核对独占根和当前清单。同目录的文件合并同步，仅移除已登记且为空的目录。文件清理失败只记日志，数据库错误通过命令报告。
+
 ## 第一批治理结果
 
-### P1 · 管理入口和试用库隔离
+### P1 · 管理入口与任务库边界
 
 [实例组装](../src/controller/handle.rs#L61)统一创建一个 Engine、连接管理器、限速器、窗口和协议登记表。应用管理端从同一引擎取得 [Management](../src/controller/management.rs)，只通过命令、回执和只读查询操作。驱动保留 EngineHandle 和许可接口。直接使用 [Engine](../src/task.rs#L191) 的低层接口仍可用，另建实例会产生独立状态。
 
-[重启测试](../tests/persistence.rs#L744)验证多个管理句柄看到同一任务表和操作号，默认持续分享，显式 3 倍与手动停传可分别恢复。旧 App 的 `download_app/lib/engine/engine_config.dart` 第 139、232、277 行仍会初始化、限制并下发 3 倍分享。[试用入口](../src/controller/handle.rs)只接收应用私有目录和新内核资源配置，不读取此值。[隔离回归](../tests/persistence/management.rs)在临时目录放置旧任务库占位文件和旧偏好样本，验证原文件未改动且新任务默认无限分享。真实 Flutter 配置联测留给 A1.3。
+[重启测试](../tests/persistence.rs)验证多个管理句柄看到同一任务表和操作号，默认持续分享，显式 3 倍与手动停传可分别恢复。[应用入口](../src/controller/handle.rs)使用 `application/db/tasks.sqlite3`。[目录回归](../tests/persistence/management.rs)在临时目录验证只有匹配旧引擎的冲突库才会清空。未知库和独立试用目录保持原状，旧偏好不会改变新任务的默认分享策略。
 
 ### P1 · 已解除稳定查询对存储写入的等待
 
@@ -121,23 +129,23 @@
 ## A1.1 管理快照、限速和分享计时
 
 - [只读接口](../src/controller/management.rs)沿用独立的有界查询队列。列表只收集任务状态，连接和限速按需查询。单连接检查当前任务是否仍持有通道，避免跨任务显示其他连接。窗口、控制流量与连接独立采样。每份正文报告在一把锁内读取所有适用层，不创建限速桶。
-- [设置命令](../src/controller/worker/limits.rs)按作用域检查最后一次成功操作的编号。限速和并发配置等最终事务落库后才发布。[v4 表](../src/storage/v4.sql)只保存作用域、归属、版本与正文上限。删除任务级上限随任务一起提交，Peer 编号不进入操作日志。仅运行时覆盖不修改已保存版本。
+- [设置命令](../src/controller/worker/limits.rs)按作用域检查最后一次成功操作的编号。限速和并发配置等最终事务落库后才发布。[限速表](../src/storage/schema.sql)只保存作用域、归属、版本与正文上限。删除任务级上限随任务一起提交，Peer 编号不进入操作日志。仅运行时覆盖不修改已保存版本。
 - [服务计时](../src/task/service.rs)与通道撤销分开。禁止整个任务上传时停止累计时间，保留在途工作。上传名额降为零时已有上传仍可结束。修复及上游依据见[回归记录](upstream-regressions.md#a11-配置与限速诊断)。
 - 全量快照仍需按任务数排序，限速等待数需要遍历队列。试用阶段只在进入详情时查相应的连接和限速层。高频、海量任务的采样开销待测。
 
 ## A1.2.1 HTTP 运行时复核
 
-- [运行时](../src/runtime/mod.rs)独占试用库和一套引擎资源，应用只拿到管理句柄、任务观察者和按实例查询的接口。来源只在本次运行保留。无来源的未完成 HTTP 任务显示 AwaitingSource。补回时[核对实例与原地址摘要](../src/task/content.rs#L95)，不会重建已删除的记录。
+- [运行时](../src/runtime/mod.rs)独占应用任务库和一套引擎资源，应用只拿到管理句柄、任务观察者和按实例查询的接口。驱动未绑定时内部状态为 `AwaitingSource`。Rust 管理层读取该实例的输入后[核对实例与原地址摘要](../src/task/content.rs#L95)，不会重建已删除的记录。
 - [调度器](../src/runtime/dispatch.rs)使用有界命令队列、可合并的变更通知、有限数量的活动作业和一个最早唤醒时间。每次决策重新读取控制器。任务执行期间仍通过控制器申请探测与正文授权。HTTP 暂停、断网和关闭可中止等待中的探测，已有存储事务按原路径收尾。
 - 应用状态只表达驱动是否在运行、等待或失败。控制器继续持有暂停意图、任务结果和进度。现阶段调度事件会重新读取任务列表，HTTP 状态查询本身不会触发全量重排。任务数量很大时仍需测量批量注册、列表排序和到期集中唤醒的成本。
-- [上游问题及本机回归](upstream-regressions.md#a121-http-自动调度与恢复)覆盖延迟过长误报成功、父目录别名导致重复任务、撤销后重连，以及旧任务号误绑定。重启后的原地址由应用补回，本批未增加来源配置表，原地址不会写入任务库。
+- [上游问题及本机回归](upstream-regressions.md#a121-http-自动调度与恢复)覆盖延迟过长误报成功、父目录别名导致重复任务、撤销后重连，以及旧任务号误绑定。A1.2.1 的底层驱动测试由调用端提供原地址。API 5 使用 [task_inputs](../src/storage/schema.sql) 保存原始请求信息，重启由 Rust 读取。
 
 ## A1.2.2 BT 运行时复核
 
-- [运行时注册表](../src/runtime/bittorrent/mod.rs)按实例持有驱动，加入、查询和收尾复用应用入口的有界队列。控制器仍独占管理意图、文件绑定和分享统计。驱动失败后释放来源和端口引用，保留裁剪后的错误供查询。应用持有的原始来源和配置需独立保管。
-- [发现等待](../src/bt/discovery/session/live.rs)在现有联合发现中按来源各保留一个在途操作。一次 Peer 退出不会中断其他站点的请求。磁力身份验证后暂停查找，等待应用提交授权布局，绑定沿用同一实例和通告会话。私有任务拒绝 DHT 与 PEX。公开任务的 DHT 启动失败不阻断已授权 Tracker。
+- [运行时注册表](../src/runtime/bittorrent/mod.rs)按实例持有驱动，加入、查询和收尾复用应用入口的有界队列。控制器仍独占管理意图、文件绑定和分享统计。驱动失败后释放来源和端口引用，保留裁剪后的错误供查询。API 5 的原始输入由 Rust 按任务保存，网络策略由本次宿主配置决定。
+- [发现等待](../src/bt/discovery/session/live.rs)在现有联合发现中按来源各保留一个在途操作。一次 Peer 退出不会中断其他站点的请求。磁力身份验证后暂停查找，等待 Rust 管理层按已授权目录提交布局，绑定沿用同一实例和通告会话。私有任务拒绝 DHT 与 PEX。公开任务的 DHT 启动失败不阻断已授权 Tracker。
 - [Peer 调度](../src/runtime/bittorrent/peers.rs)只对候选和在途工作计数。网络准入、正文额度、上传倍率和片表继续由原组件管理。站点与 Peer 共用控制预算。下载结束后仍保留有上传授权的连接。达到倍率时[实际写入的结算](../src/task/run.rs)通知正在等待的发现会话，见[问题与回归](upstream-regressions.md#a122-bt-通告与分享调度)。
-- [调度循环](../src/runtime/bittorrent/driver.rs)每个绑定任务一个，共用管理和网络变化通知。大量任务同时唤醒的查询量、候选合并开销和端口长期占用需要压测。当前自动调度覆盖出站及其双向传输，入站多任务分派和 Flutter 来源保管尚待接入。
+- [调度循环](../src/runtime/bittorrent/driver.rs)每个绑定任务一个，共用管理和网络变化通知。大量任务同时唤醒的查询量、候选合并开销和端口长期占用需要压测。原生服务按协议配置启用入站分派，两个协议默认关闭入站。
 
 ## A1.2.3 ED2K 运行时复核
 
@@ -154,10 +162,10 @@
 
 ## 建议实施顺序
 
-已完成[上游验收与资源复核](upstream-regressions.md#资源和连接验收)。[多任务 TCP 与 µTP 入站分派](../src/runtime/inbound.rs)和 Flutter 重启补回来源已完成本机联调。外网可达性和跨设备互通仍需单独验收。
+已完成[上游验收与资源复核](upstream-regressions.md#资源和连接验收)。[多任务 TCP 与 µTP 入站分派](../src/runtime/inbound.rs)已完成本机联调。当前[添加与重启](task-loading.md#3-添加和重启)由 Rust 读取已保存的输入并重建驱动。外网可达性和跨设备互通仍需单独验收。
 
-1. A1.3 接入 Flutter 独立试用入口，验证新旧配置隔离。
-2. 补测真实磁盘慢写、写命令排队和管理端高频轮询。
+1. A1.3 验证 Flutter 通过 API 5 读取任务变更、重启恢复及应用目录边界。
+2. 补测真实磁盘慢写、写命令排队和高频事件合并后的管理端负载。
 3. T2 前验证真实客户端、跨平台、长时间混跑和大规模来源表。先用数据决定索引与锁策略，再决定是否拆 crate。
 
 本机执行 `cargo test --offline --locked -- --include-ignored` 与 `cargo test --offline --locked --release -- --include-ignored`，各 600 项通过，包含 6 项独立 libtorrent 互通测试。新增 91 项见[源码覆盖率与回归测试](coverage.md)。前一轮新增 8 项[资源与连接回归](upstream-regressions.md#资源和连接验收)。A1.2.4 新增 10 项[三协议应用联测](../tests/mixed/runtime.rs)和 1 项[停止通告与退出重叠的回归](../tests/bt/runtime.rs)。A1.2.3 新增 13 项运行时回归，覆盖 [ED2K 任务管理](../tests/ed2k/runtime.rs)、[共享登录与回调](../tests/ed2k/server/runtime.rs)、[断线重询](../tests/ed2k/queue.rs)、[SX2 来源](../tests/ed2k/sources.rs)、[Kad 查源](../tests/ed2k/kad/files.rs)和[同一用户的备用路径](../tests/ed2k/kad/files/callback/runtime.rs)。A1.2.2 覆盖 [BT 应用调度](../tests/bt/runtime.rs)和[磁盘恢复、来源及传输](../tests/bt/runtime/transfer.rs)。A1.2.1 覆盖 [HTTP 自动调度与重启](../tests/http/runtime.rs)、[HTTP/2 拒绝与复用](../tests/http/multiplex.rs)和[重试边界](../src/runtime/retry.rs)。A1.1 覆盖[三协议限速和分享计时](../tests/controller.rs)、[连接归属](../tests/network.rs)及[试用库与配置恢复](../tests/persistence/management.rs)。ED2K 覆盖[身份与信用隔离](../tests/ed2k/ident.rs)、[Server 混淆](../tests/ed2k/server/obfuscation.rs)、[扩展查源](../tests/ed2k/server/extended.rs)、[Peer TCP 混淆](../tests/ed2k/obfuscation.rs)、[同服回调](../tests/ed2k/server/callback.rs)、[撤权与取消](../tests/ed2k/server/callback/lifecycle.rs)、[直接 UDP 与路径切换](../tests/ed2k/kad/files/callback.rs)、[Buddy 控制连接](../tests/ed2k/kad/files/callback/buddy.rs)、手工拼包、内核间互传与本机回环测试。真实 eMule、aMule、跨平台和公网 NAT 尚未验证。

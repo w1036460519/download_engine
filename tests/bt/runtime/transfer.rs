@@ -343,6 +343,7 @@ async fn failed_p2p_bt_denied_tracker_preserves_diagnostics_until_reauthorized()
         tracker: Some(Client::new(denied).unwrap()),
         ..settings()
     });
+    let mut events = app.task_events();
     let mut t = app
         .add_bt(source(&dir, &site, true), config.clone(), false)
         .await
@@ -351,6 +352,17 @@ async fn failed_p2p_bt_denied_tracker_preserves_diagnostics_until_reauthorized()
     let expected = BtState::Failed(Failure::Tracker(
         download_kernel::bt::tracker::Failure::Untrusted,
     ));
+    // 驱动失败时已经退出，宿主不依赖下一次命令或轮询才能看到终态。
+    timeout(TIME, async {
+        loop {
+            events.changed().await.unwrap();
+            if app.bt_state(id).await.unwrap() == expected {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
     wait(&mut t, expected).await;
     quiet(&site).await;
     // 仅解除暂停不会重建已退出的驱动，错误的来源也不能清除失败信息。
@@ -865,9 +877,9 @@ async fn stalled_peer_cools_down_across_pause_and_releases_the_piece() {
     wait(&mut task, BtState::Paused).await;
     command(&app, Command::Resume(Target::Task(task.id()))).await;
     wait(&mut task, BtState::Downloading).await;
-    advance_peer_clock(15).await;
+    advance_peer_clock(8).await;
     quiet(&remote).await;
-    advance_peer_clock(19).await;
+    advance_peer_clock(3).await;
     let mut peer = socket(&remote, hash).await;
     download(&mut peer).await;
     finished(&site).await;

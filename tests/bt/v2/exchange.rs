@@ -21,6 +21,7 @@ async fn verifies_leaf_proofs_and_rechecks_padded_tail_after_restart() {
     let f = Fixture::open(f.close().await).await;
     let seed = sample.add(&f).await;
     assert_eq!(seed.id(), id);
+    f.h.management().prepare_task(id).await.unwrap();
     let (mut s, job) = outbound(&seed).await;
     assert_eq!(read(&mut s).await, [5, 0xe0]);
     // 未解除 choke 也可以请求叶层、片层和局部证明。
@@ -78,6 +79,7 @@ async fn pause_during_hash_request_drops_claim_and_reopens_the_same_task() {
         .wait()
         .await
         .unwrap();
+    f.h.management().prepare_task(next.id()).await.unwrap();
     let (mut s, job) = outbound(&next).await;
     start(&mut s, 0xe0, 0x80).await;
     sample.serve(&mut s, 1, false).await;
@@ -90,7 +92,43 @@ async fn pause_during_hash_request_drops_claim_and_reopens_the_same_task() {
 }
 
 #[tokio::test]
-async fn restart_with_damaged_piece_only_readvertises_healthy_pieces_and_repairs_the_gap() {
+async fn offline_first_upload_checks_the_full_v2_piece_against_the_piece_root() {
+    let f = Fixture::new().await;
+    let sample = Sample::new();
+    let id = sample.add(&f).await.id();
+    f.commit_piece(
+        id,
+        0,
+        &sample.data[..SIZE],
+        Evidence::BtV2Piece {
+            root: sample.pieces[0],
+            height: 1,
+        },
+    )
+    .await;
+    let mut unit = f.h.units(id).await.unwrap().remove(0);
+    let dir = f.close().await;
+    let mut changed = sample.data[..SIZE].to_vec();
+    changed[SIZE - 1] ^= 1;
+    fs::write(dir.path().join("out"), &changed).unwrap();
+    unit.sha256 = digest(&changed);
+    replace_unit(&dir, &unit);
+    let f = Fixture::open(dir).await;
+    let restored = sample.add(&f).await;
+    assert_eq!(restored.id(), id);
+    assert_eq!(
+        f.h.snapshot(id).await.unwrap().task.recoverable,
+        SIZE as u64
+    );
+    f.reject_stale_upload(id, 0).await;
+    assert!(f.h.units(id).await.unwrap().is_empty());
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 0);
+    assert_eq!(f.h.network().usage().recent_dials, 0);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn first_upload_revokes_only_the_damaged_piece_and_download_repairs_the_gap() {
     let sample = Sample::new();
     let f = Fixture::new().await;
     let t = sample.complete(&f).await;
@@ -105,6 +143,11 @@ async fn restart_with_damaged_piece_only_readvertises_healthy_pieces_and_repairs
     let f = Fixture::open(dir).await;
     let next = sample.add(&f).await;
     assert_eq!(next.id(), t.id());
+    assert_eq!(
+        f.h.snapshot(next.id()).await.unwrap().task.recoverable,
+        sample.data.len() as u64
+    );
+    f.reject_stale_upload(next.id(), SIZE as u64).await;
     assert_eq!(
         f.h.snapshot(next.id()).await.unwrap().task.recoverable,
         (SIZE + 3) as u64

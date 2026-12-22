@@ -102,6 +102,40 @@ async fn hybrid_excessive_padding_is_rejected_before_publishing_either_hash() {
 }
 
 #[tokio::test]
+async fn v2_and_hybrid_defer_recovered_piece_checks_until_the_first_upload() {
+    for prefix in ["bt2", "bt-hybrid"] {
+        let f = Store::new();
+        let (h, w) = f.open().await;
+        let key = format!("{prefix}:{}", "01".repeat(32));
+        let (id, d) = prepared(&f, &h, &key).await;
+        let mut unit = v1(0, b"abcdefgh");
+        unit.evidence = if prefix == "bt2" {
+            Evidence::BtV2Piece {
+                root: unit.sha256,
+                height: 0,
+            }
+        } else {
+            Evidence::BtHybridPiece {
+                piece: sha1::Sha1::digest(b"abcdefgh").into(),
+                root: unit.sha256,
+                height: 0,
+                padding: 0,
+            }
+        };
+        h.verify_unit(&d, unit).await.unwrap();
+        h.complete(&d).await.unwrap();
+        drop(d);
+        close(h, w).await;
+        write_with_changed_mtime(&f.path("out"), b"abcdefgX");
+        let (h, w) = f.open().await;
+        assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
+        reject_stale_upload(&h, id, 0..1).await;
+        assert!(h.units(id).await.unwrap().is_empty());
+        close(h, w).await;
+    }
+}
+
+#[tokio::test]
 async fn duplicate_piece_is_idempotent_but_overlap_and_switching_proof_family_are_not() {
     let f = Store::new();
     let (h, w) = f.open().await;

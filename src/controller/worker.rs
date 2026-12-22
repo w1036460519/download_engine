@@ -11,6 +11,7 @@ use tokio::sync::{Notify, mpsc};
 mod commands;
 mod limits;
 mod persistence;
+mod prepare;
 mod queries;
 use queries::Change;
 
@@ -20,10 +21,23 @@ struct Pending {
         Option<tokio::sync::oneshot::Receiver<Result<crate::storage::CheckedFile, Error>>>,
     id: OperationId,
     command: Command,
+    initial_policy: Option<crate::SharePolicy>,
+    recovered: bool,
     started: bool,
 }
 
 impl Command {
+    fn touches_outputs(&self) -> bool {
+        matches!(
+            self,
+            Self::AddLayout { .. }
+                | Self::BindMagnet { .. }
+                | Self::SelectBt { .. }
+                | Self::Finalize(..)
+                | Self::Purge(_)
+        )
+    }
+
     fn target(&self) -> Option<Target> {
         match self {
             Self::Add { .. }
@@ -34,6 +48,7 @@ impl Command {
                 crate::Scope::Task(id, _) => Some(Target::Task(*id)),
                 _ => None,
             },
+            Self::GlobalSharing(_) => Some(Target::All),
             Self::Pause(scope) | Self::Resume(scope) => Some(*scope),
             Self::BindMagnet { task, .. }
             | Self::SelectBt { task, .. }
@@ -61,6 +76,7 @@ pub(super) struct Worker {
     scheduler: Scheduler,
     journal: Journal,
     pending: VecDeque<Pending>,
+    deferred: VecDeque<Pending>, // 上次退出前未完成的文件操作，普通查询和关闭不触发
     queries: mpsc::Receiver<Query>, // 独立于命令队列的有界读请求
 
     bound: usize,
@@ -101,6 +117,7 @@ impl Worker {
             scheduler: Scheduler::new(config.slots, bound, changed.clone(), pool),
             journal: Journal::new(config.completed_history.get()),
             pending: VecDeque::new(),
+            deferred: VecDeque::new(),
             queries,
             bound,
             changed,
@@ -118,11 +135,18 @@ impl Worker {
     }
 
     fn refresh_clock(&mut self) {
+        let expired = self
+            .deadline
+            .is_some_and(|at| at <= tokio::time::Instant::now());
         self.deadline =
             self.engine
                 .service_deadline(self.online, self.scheduler.slots.uploads != 0, |p| {
                     self.scheduler.gates.blocked(p)
                 });
+        if expired {
+            // 分享时间到期时即使没有最后一个上传请求，也要通知宿主。
+            self.engine.events.publish();
+        }
     }
 
     fn reconcile_ed2k(&self, task: Option<TaskId>) {
@@ -141,6 +165,10 @@ impl Worker {
         self.network.reconcile(|id, direction| {
             if !self.online {
                 return Err(Error::Closed);
+            }
+            // 暂停保留的连接要等到调度准备完成才恢复，期间仍保持暂停。
+            if self.engine.needs_prepare(id) {
+                return Err(Error::Paused);
             }
             let protocol = self.engine.check_channel(id, direction)?;
             if self.scheduler.gates.blocked(protocol) {
@@ -194,11 +222,17 @@ impl Worker {
                     }
                 },
             }
-            self.scheduler.reap();
+            if self.scheduler.reap() {
+                self.engine.events.publish();
+            }
             if let Err(error) = self.advance_commands().await {
                 break Err(error);
             }
-            self.scheduler.dispatch(&mut self.engine);
+            while let Some(id) = self.scheduler.dispatch(&mut self.engine) {
+                if let Err(error) = self.prepare_task(id).await {
+                    self.scheduler.fail_waiters(id, error);
+                }
+            }
         };
         self.queries.close();
         while self.queries.try_recv().is_ok() {}
@@ -242,8 +276,19 @@ impl Worker {
                 .await;
                 let _ = reply.send(result);
             }
-            Message::HttpOutput(id, reply) => {
-                let _ = reply.send(self.engine.http_output(id));
+            Message::FindAdded(key, layout, reply) => {
+                // 走单写者队列，等已受理的创建事务退出后再读取，不分配新的操作号。
+                let result = match layout {
+                    Some(layout) => self.engine.duplicate(&key, Some(&layout)),
+                    None => self.engine.magnet_id(&key),
+                };
+                let _ = reply.send(result);
+            }
+            Message::OwnedPaths(paths, reply) => {
+                let _ = reply.send(Ok(crate::storage::owned_paths(&self.engine, &paths)));
+            }
+            Message::SingleOutput(id, protocol, reply) => {
+                let _ = reply.send(self.engine.single_output(id, protocol));
             }
             Message::CheckHttp(id, fingerprint, reply) => {
                 let _ = reply.send(self.engine.check_http(id, &fingerprint));
@@ -262,8 +307,8 @@ impl Worker {
                     let existing = if matches!(layout, Some(crate::storage::Layout::Torrent { .. }))
                     {
                         self.engine.match_torrent(id, &key, layout.as_ref())?
-                    } else if layout.is_some() {
-                        self.engine.duplicate(&key, layout.as_ref())?
+                    } else if let Some(layout) = layout {
+                        self.engine.match_ed2k(id, &key, layout)?
                     } else {
                         self.engine.magnet_id(&key)?
                     };
@@ -277,15 +322,26 @@ impl Worker {
                 });
                 let _ = reply.send(result);
             }
+            Message::PrepareTask(id, reply) => {
+                if !reply.is_closed() {
+                    let result = self.prepare_task(id).await;
+                    let _ = reply.send(result);
+                }
+            }
             Message::HttpProbe(id, fingerprint, reply) => {
-                let result = if self.scheduler.gates.blocked(crate::Protocol::Http) || !self.online
-                {
-                    Err(Error::Paused)
-                } else {
-                    self.engine
-                        .http_probe(id, &fingerprint)
-                        .and_then(|run| self.scheduler.probe(run))
-                };
+                let result = async {
+                    if self.scheduler.gates.blocked(crate::Protocol::Http) || !self.online {
+                        return Err(Error::Paused);
+                    }
+                    self.engine.check_http(id, &fingerprint)?;
+                    self.prepare_task(id).await?;
+                    let run = self.engine.http_probe(id, &fingerprint)?;
+                    self.scheduler.probe(run)
+                }
+                .await;
+                if result.is_ok() {
+                    self.engine.events.publish();
+                }
                 let _ = reply.send(result);
             }
             Message::HttpBody(lease, offset, length, reply) => {
@@ -298,6 +354,7 @@ impl Worker {
                         })
                         .await?;
                     }
+                    self.engine.events.publish();
                     Ok(())
                 }
                 .await;
@@ -333,6 +390,7 @@ impl Worker {
                 let _ = reply.send(Ok(self.network.dht_lease()));
             }
             Message::TrackerResume(id, data, reply) => {
+                let writing = data.is_some();
                 let result = async {
                     let task = self.engine.snapshot(id)?;
                     if task.protocol != crate::Protocol::Bt || task.deleting {
@@ -342,6 +400,9 @@ impl Worker {
                         .await
                 }
                 .await;
+                if writing && result.is_ok() {
+                    self.engine.events.publish();
+                }
                 let _ = reply.send(result);
             }
             Message::Discover(id, kind, phase, reply) => {
@@ -434,7 +495,20 @@ impl Worker {
                     if self.engine.recovery_blocked(id)? {
                         return Ok(Vec::new());
                     }
-                    self.database(Change::Stable, move |db| db.units(id)).await
+                    let snapshot = if self.engine.needs_prepare(id) {
+                        self.engine.current_disk(id).cloned()
+                    } else {
+                        None
+                    };
+                    self.database(Change::Stable, move |db| {
+                        if let Some(disk) = snapshot
+                            && let Some(units) = disk.snapshot_units()?
+                        {
+                            return Ok(units);
+                        }
+                        db.units(id)
+                    })
+                    .await
                 }
                 .await;
                 let _ = reply.send(result);
@@ -451,22 +525,27 @@ impl Worker {
                     {
                         return Err(Error::Stale);
                     }
-                    if old.manifest.cross_file.is_none() {
-                        return self.invalidate(id).await;
-                    }
                     // 同一旧磁盘上可能同时有多个延迟回执。只让第一个触发重建，保留独立片证据。
                     let saved = self.saved(id)?;
                     self.engine.invalidate_file(id)?;
                     self.network.stop(Target::Task(id), false);
                     let recovered = self
                         .database(Change::State(Target::Task(id)), move |db| {
-                            db.repair_layout(saved)
+                            crate::storage::with_task(id, || db.repair_layout(saved))
                         })
                         .await?;
+                    if recovered.state.key.protocol == crate::Protocol::Ed2k {
+                        self.engine
+                            .ed2k
+                            .recheck(id, recovered.state.size, &recovered.ranges);
+                    }
                     self.engine.end_selection(id, Some(recovered))
                 }
                 .await;
                 self.refresh_service();
+                if result.is_ok() {
+                    self.engine.events.publish();
+                }
                 let _ = reply.send(result);
             }
             Message::End(lease, end, reply) => {
@@ -477,7 +556,9 @@ impl Worker {
                     self.database(Change::State(Target::Task(state.id)), move |db| {
                         db.save(&[state])
                     })
-                    .await
+                    .await?;
+                    self.engine.events.publish();
+                    Ok(())
                 }
                 .await;
                 let _ = reply.send(result);
@@ -497,12 +578,80 @@ impl Worker {
                     // 断网同样撤销 DNS 和窗口等待中的 HTTP 探测。
                     self.engine.interrupt(Some(crate::Protocol::Http));
                 }
+                let changed = self.online != online;
                 self.online = online;
                 self.refresh_service();
                 self.updates.send_replace(());
+                if changed {
+                    self.engine.events.publish();
+                }
                 let _ = reply.send(Ok(()));
             }
-            Message::Submit(command, reply) => {
+            Message::CachedMetadata(hashes, reply) => {
+                let result = self
+                    .database(Change::Stable, move |db| db.cached_metadata(hashes))
+                    .await;
+                let _ = reply.send(result);
+            }
+            Message::RememberMetadata(id, bytes, reply) => {
+                let result = async {
+                    let task = self.engine.snapshot(id)?;
+                    if task.protocol != crate::Protocol::Bt || task.deleting {
+                        return Err(Error::Conflict);
+                    }
+                    self.database(Change::Stable, move |db| db.remember_metadata(bytes))
+                        .await
+                }
+                .await;
+                let _ = reply.send(result);
+            }
+            Message::BtOutputs(id, reply) => {
+                let _ = reply.send(super::BtOutputs::snapshot(&self.engine, id));
+            }
+            Message::RegisterDirectories(id, paths, reply) => {
+                let result = async {
+                    let disk = self
+                        .engine
+                        .current_disk(id)
+                        .cloned()
+                        .ok_or(Error::Missing)?;
+                    self.database(Change::Stable, move |db| {
+                        db.register_directories(id, &disk.manifest, paths)
+                    })
+                    .await
+                }
+                .await;
+                let _ = reply.send(result);
+            }
+            Message::FindImport(request, reply) => {
+                let result = self
+                    .database(Change::Stable, move |db| db.find_import(&request))
+                    .await;
+                let _ = reply.send(result);
+            }
+            Message::RestoreImport(id, request, reply) => {
+                let result = self
+                    .database(Change::Stable, move |db| db.restore_import(id, &request))
+                    .await;
+                let _ = reply.send(result);
+            }
+            Message::TaskInputs(id, reply) => {
+                let result = self
+                    .database(Change::Stable, move |db| db.task_inputs(id))
+                    .await;
+                let _ = reply.send(result);
+            }
+            Message::ResumePending(reply) => {
+                self.activate_deferred(|_| true);
+                let receipts = self
+                    .pending
+                    .iter()
+                    .filter(|op| op.recovered)
+                    .map(|op| self.journal.lookup(op.id, None))
+                    .collect();
+                let _ = reply.send(receipts);
+            }
+            Message::Submit(command, import, input, reply) => {
                 // Peer 编号只属于本次运行，不得写进可重放的操作日志。
                 if matches!(
                     command,
@@ -514,14 +663,28 @@ impl Worker {
                     let _ = reply.send(Err(Error::Unsupported));
                     return Ok(());
                 }
+                if command.touches_outputs() || matches!(command, Command::Remove(_)) {
+                    self.activate_deferred(|p| match command.target() {
+                        Some(target) => p.command.target() == Some(target),
+                        None => matches!((&p.command, &command),
+                            (Command::AddLayout { key: a, .. }, Command::AddLayout { key: b, .. }) if a == b),
+                    });
+                }
                 if self.pending.len() >= self.bound {
                     let _ = reply.send(Err(Error::Busy));
+                    return Ok(());
+                }
+                let initial_policy = input.as_ref().and_then(|data| data.policy);
+                if input.is_some() && self.store.is_none() {
+                    let _ = reply.send(Err(Error::Unsupported));
                     return Ok(());
                 }
                 let assigned = if self.store.is_some() {
                     let cmd = command.clone();
                     match self
-                        .database(Change::Stable, move |db| db.accept(&cmd))
+                        .database(Change::Stable, move |db| {
+                            db.accept(&cmd, import.map(|i| *i), input)
+                        })
                         .await
                     {
                         Ok(id) => Some(id),
@@ -538,6 +701,8 @@ impl Worker {
                     self.pending.push_back(Pending {
                         id: r.id(),
                         command,
+                        initial_policy,
+                        recovered: false,
                         started: false,
                         verification: None,
                         cleanup: None,
@@ -610,6 +775,7 @@ impl Worker {
                         self.database(Change::State(Target::Task(id)), move |db| db.save(&[task]))
                             .await?;
                     }
+                    self.engine.events.publish();
                     Ok(())
                 }
                 .await;

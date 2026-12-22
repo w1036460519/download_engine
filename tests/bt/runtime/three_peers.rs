@@ -69,7 +69,7 @@ async fn invite_during_backoff(a: &Runtime, c: &Runtime, uploader: &BtTask, reve
     })
     .await
     .expect("both peers attempted direct µTP");
-    // 模拟 B 暂不允许转发 A 的地址。C 先得到拒绝并进入 15 秒直连退避。
+    // 模拟 B 暂不允许转发 A 的地址。C 先得到拒绝并进入 10 秒直连退避。
     reveal_a.store(false, Ordering::SeqCst);
     advance_peer_clock(6).await;
     peer_failed(
@@ -79,7 +79,7 @@ async fn invite_during_backoff(a: &Runtime, c: &Runtime, uploader: &BtTask, reve
     .await;
     assert_eq!(c.management().session().await.unwrap().network.dialing, 0);
     assert_eq!(a.management().session().await.unwrap().network.dialing, 1);
-    // 允许 B 处理 A 的请求，C 的剩余退避仍超过本次邀请的 8 秒有效期。
+    // 允许 B 处理 A 的请求，C 的普通直连仍在冷却，本次邀请可单独取得一次机会。
     reveal_a.store(true, Ordering::SeqCst);
     advance_peer_clock(5).await;
     timeout(Duration::from_secs(4), connected(c, 3))

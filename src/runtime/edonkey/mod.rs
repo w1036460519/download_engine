@@ -6,7 +6,7 @@ pub use services::{Ed2kKad, Ed2kServer};
 
 use super::{Runtime, jobs};
 use crate::{
-    EngineHandle, Error, Protocol, TaskId,
+    EngineHandle, Error, TaskId,
     ed2k::{self, Ed2kError, Link, PeerState, QueuePosition, Task, kad, server},
     network::{Limits, NetworkError, Path, Source},
 };
@@ -226,12 +226,9 @@ pub(super) enum Request {
         config: Arc<Ed2kConfig>,
         existing: Option<TaskId>,
         paused: bool,
+        input: Option<crate::controller::TaskInput>,
         reply: oneshot::Sender<Result<Ed2kTask>>,
     },
-    State(
-        TaskId,
-        oneshot::Sender<std::result::Result<Ed2kState, Error>>,
-    ),
 }
 impl Runtime {
     pub async fn add_ed2k(
@@ -241,7 +238,21 @@ impl Runtime {
         config: Arc<Ed2kConfig>,
         paused: bool,
     ) -> Result<Ed2kTask> {
-        self.bind_ed2k(link, output, config, None, paused).await
+        self.bind_ed2k(link, output, config, None, paused, None)
+            .await
+    }
+
+    /// 在建档事务中提交原始 ED2K 来源及初始分享策略，再激活驱动。
+    pub async fn add_ed2k_with_input(
+        &self,
+        link: Link,
+        output: PathBuf,
+        config: Arc<Ed2kConfig>,
+        paused: bool,
+        input: crate::controller::TaskInput,
+    ) -> Result<Ed2kTask> {
+        self.bind_ed2k(link, output, config, None, paused, Some(input))
+            .await
     }
     /// 只接回原实例。地址、文件或布局不符时不创建、不续传。
     pub async fn restore_ed2k(
@@ -251,7 +262,8 @@ impl Runtime {
         output: PathBuf,
         config: Arc<Ed2kConfig>,
     ) -> Result<Ed2kTask> {
-        self.bind_ed2k(link, output, config, Some(id), false).await
+        self.bind_ed2k(link, output, config, Some(id), false, None)
+            .await
     }
     async fn bind_ed2k(
         &self,
@@ -260,6 +272,7 @@ impl Runtime {
         config: Arc<Ed2kConfig>,
         existing: Option<TaskId>,
         paused: bool,
+        input: Option<crate::controller::TaskInput>,
     ) -> Result<Ed2kTask> {
         config.validate()?;
         let (reply, rx) = oneshot::channel();
@@ -270,6 +283,7 @@ impl Runtime {
                 config,
                 existing,
                 paused,
+                input,
                 reply,
             }))
             .await
@@ -277,12 +291,10 @@ impl Runtime {
         rx.await.map_err(|_| Error::Closed)?
     }
     pub async fn ed2k_state(&self, id: TaskId) -> std::result::Result<Ed2kState, Error> {
-        let (tx, rx) = oneshot::channel();
-        self.requests
-            .send(super::Request::Ed2k(Request::State(id, tx)))
-            .await
-            .map_err(|_| Error::Closed)?;
-        rx.await.map_err(|_| Error::Closed)?
+        match self.task_status(id).await?.driver {
+            super::DriverState::Ed2k(state) => Ok(state),
+            _ => Err(Error::Unsupported),
+        }
     }
 }
 
@@ -303,28 +315,18 @@ impl Registry {
                     Ok(())
                 });
             }
-            Request::State(id, tx) => {
-                let result = h.snapshot(id).await.and_then(|v| {
-                    if v.task.protocol != Protocol::Ed2k {
-                        return Err(Error::Unsupported);
-                    }
-                    Ok(self
-                        .jobs
-                        .state(id, Ed2kState::AwaitingSource, Ed2kTask::state))
-                });
-                let _ = tx.send(result);
-            }
             Request::Attach {
                 link,
                 output,
                 config,
                 existing,
                 paused,
+                input,
                 reply,
             } => {
                 let result = async {
                     let services = self.pool.reserve(&config)?;
-                    let task = Arc::new(link.attach(h, output, paused, existing).await?);
+                    let task = Arc::new(link.attach(h, output, paused, existing, input).await?);
                     let id = task.id();
                     if h.snapshot(id).await?.task.deleting {
                         return Err(Error::Deleting.into());
@@ -365,7 +367,9 @@ impl Registry {
                         status: publish.clone(),
                         stop,
                     };
-                    Ok(self.jobs.start(id, config, observer, publish, driver.run()))
+                    let task = self.jobs.start(id, config, observer, publish, driver.run());
+                    h.events.publish();
+                    Ok(task)
                 }
                 .await;
                 let _ = reply.send(result);

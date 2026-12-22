@@ -1,15 +1,92 @@
 use super::*;
 
+pub(super) async fn commit_file(f: &Fixture, data: &[u8]) -> download_kernel::TaskId {
+    use download_kernel::{
+        storage::{Evidence, Unit},
+        transfer::DiskId,
+    };
+    use sha2::{Digest, Sha256};
+
+    // 直接经写入窗口提交一份真实磁盘断点，不依赖 Peer 或协议握手。
+    let id = f.small(data).await.id();
+    let lease = f.h.download_ready(id).await.unwrap();
+    let range = 0..data.len() as u64;
+    let mut request = lease
+        .try_reserve(DiskId(1), range.clone(), Instant::now() + common::TIME)
+        .unwrap();
+    while !request.remaining().is_empty() {
+        request.transfer(data.len(), Ok).await.unwrap();
+    }
+    f.h.write(request, data.to_vec()).await.unwrap();
+    f.h.verify_unit(
+        &lease,
+        Unit {
+            range,
+            sha256: Sha256::digest(data).into(),
+            evidence: Evidence::Ed2k { part: digest(data) },
+        },
+    )
+    .await
+    .unwrap();
+    f.h.complete(&lease).await.unwrap();
+    id
+}
+
 #[tokio::test]
-async fn upgrade_from_v2_preserves_existing_tasks_and_purge_removes_hashes() {
+async fn restored_part_is_checked_only_on_first_upload_and_wrong_md4_clears_the_bitmap() {
+    use download_kernel::transfer::DiskId;
+    use sha2::{Digest, Sha256};
+
     let f = Fixture::new().await;
-    let old = seed(&f, b"data").await.id();
+    let id = commit_file(&f, b"data").await;
+    let mut unit = f.h.units(id).await.unwrap().remove(0);
+    let dir = f.close().await;
+    // 首字节保持不变，本地摘要与替换后的文件一致，只有整片 MD4 可以发现损坏。
+    fs::write(dir.path().join("out"), b"dart").unwrap();
+    unit.sha256 = Sha256::digest(b"dart").into();
+    {
+        let db = rusqlite::Connection::open(dir.path().join("kernel.db")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE units SET proof=?1",
+                [serde_json::to_vec(&unit).unwrap()]
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let f = Fixture::open(dir).await;
+    let task = f.small(b"data").await;
+    assert_eq!(task.id(), id);
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 4);
+    let upload = f.h.upload_ready(id, 0..1).await.unwrap();
+    let request = upload
+        .try_reserve(DiskId(1), 0..1, Instant::now() + TIME)
+        .unwrap();
+    assert_eq!(
+        f.h.read_upload(request).await.err(),
+        Some(Error::FileChanged)
+    );
+    drop(upload);
+    let state = f.h.snapshot(id).await.unwrap().task;
+    assert_eq!(
+        (state.recoverable, state.shareable, state.uploaded),
+        (0, 0, 0)
+    );
+    assert!(!task.finish_if_ready().await.unwrap());
+    assert!(f.h.units(id).await.unwrap().is_empty());
+    assert_eq!(f.h.network().usage().recent_dials, 0);
+    let f = Fixture::open(f.close().await).await;
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 0);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn v7_restart_preserves_verified_data_and_purge_removes_hashes() {
+    let f = Fixture::new().await;
+    let old = commit_file(&f, b"data").await;
     let dir = f.close().await;
     let path = dir.path().join("kernel.db");
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch("DROP TABLE body_limits; DROP TABLE ed2k_sets; PRAGMA user_version=2;")
-        .unwrap();
     let f = Fixture::open(dir).await;
     let restored = f.small(b"data").await;
     assert_eq!(restored.id(), old);
@@ -29,7 +106,7 @@ async fn upgrade_from_v2_preserves_existing_tasks_and_purge_removes_hashes() {
     assert_eq!(
         sql.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        5
+        7
     );
     let raw: Vec<u8> = sql
         .query_row("SELECT hashes FROM ed2k_sets", [], |r| r.get(0))
@@ -123,19 +200,91 @@ fn bounded_link_parser_checks_escape_sequences_and_only_returns_source_hints() {
 }
 
 #[tokio::test]
-async fn duplicate_sources_merge_without_dialing_and_empty_file_needs_no_peer() {
+async fn ed2k_identity_isolates_source_hints_and_empty_files_need_no_peer() {
     let f = Fixture::new().await;
     let raw = url(0, digest(&[]));
-    let t = f.add(&format!("{raw}|sources,127.0.0.1:1|/")).await;
-    let t2 = f.add(&format!("{raw}|sources,127.0.0.1:2|/")).await;
-    assert_eq!(t2.id(), t.id());
-    assert_eq!(t.sources().len(), 2);
+    let a = format!("{raw}|sources,127.0.0.1:1|/");
+    let b = format!("{raw}|sources,127.0.0.1:2|/");
+    let t = f.add(&a).await;
+    let t2 = f.add(&b).await;
+    assert_ne!(t2.id(), t.id());
+    assert_eq!(t.id(), f.add(&a).await.id());
+    assert_eq!(
+        t.sources(),
+        vec!["127.0.0.1:1".parse::<std::net::SocketAddr>().unwrap()]
+    );
+    assert_eq!(
+        t2.sources(),
+        vec!["127.0.0.1:2".parse::<std::net::SocketAddr>().unwrap()]
+    );
+    assert_eq!(
+        f.h.management()
+            .ed2k_output(t2.id())
+            .await
+            .unwrap()
+            .file_name()
+            .unwrap(),
+        "out（1）"
+    );
+    assert!(t2.finish_if_ready().await.unwrap());
     assert!(t.finish_if_ready().await.unwrap());
     assert_eq!(f.h.network().usage().recent_dials, 0);
     assert_eq!(
         f.h.snapshot(t.id()).await.unwrap().task.download,
         Download::Completed
     );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn ed2k_identity_live_recheck_refreshes_only_the_affected_bitmap() {
+    use download_kernel::{
+        storage::{Evidence, Unit},
+        transfer::DiskId,
+    };
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new().await;
+    let raw = url(4, digest(b"data"));
+    let other = format!("{raw}|sources,127.0.0.1:1|/");
+    let first = f.add(&raw).await;
+    let second = f.add(&other).await;
+    for task in [&first, &second] {
+        let lease = f.h.download_ready(task.id()).await.unwrap();
+        let mut request = lease
+            .try_reserve(DiskId(1), 0..4, Instant::now() + TIME)
+            .unwrap();
+        request.transfer(4, Ok).await.unwrap();
+        f.h.write(request, b"data".to_vec()).await.unwrap();
+        f.h.verify_unit(
+            &lease,
+            Unit {
+                range: 0..4,
+                sha256: Sha256::digest(b"data").into(),
+                evidence: Evidence::Ed2k {
+                    part: digest(b"data"),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        f.h.complete(&lease).await.unwrap();
+    }
+    // 重新附加从控制器读取已提交的分片。原任务句柄仍共享同一份分片状态。
+    for source in [&raw, &other] {
+        assert!(f.add(source).await.finish_if_ready().await.unwrap());
+    }
+    let upload = f.h.upload_ready(first.id(), 0..4).await.unwrap();
+    let request = upload
+        .try_reserve(DiskId(1), 0..4, Instant::now() + TIME)
+        .unwrap();
+    fs::remove_file(f.dir.path().join("out")).unwrap();
+    assert!(f.h.read_upload(request).await.is_err());
+    drop(upload);
+    assert!(!first.finish_if_ready().await.unwrap());
+    assert!(second.finish_if_ready().await.unwrap());
+    assert!(f.h.units(first.id()).await.unwrap().is_empty());
+    assert_eq!(f.h.units(second.id()).await.unwrap().len(), 1);
+    assert_eq!(f.h.network().usage().recent_dials, 0);
     f.close().await;
 }
 
@@ -274,6 +423,7 @@ async fn full_part_hashset_and_bitmap_survive_pause_and_reopen_with_only_tail_mi
         .wait()
         .await
         .unwrap();
+    f.h.management().prepare_task(recovered.id()).await.unwrap();
     let (mut s, job) = dial_extended(&recovered, config(), 2).await;
     // 已经恢复首片，但停止分享后不可在扩展请求或反向查询中公开该片。
     let mut private = root.to_vec();

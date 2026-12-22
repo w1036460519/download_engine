@@ -1,9 +1,9 @@
-//! Tracker、DHT 和 PEX 共用候选的实例、网络版本、有效期和撤销检查。
+//! 磁链显式地址、Tracker、DHT 和 PEX 共用候选的实例、网络版本、有效期和撤销检查。
 mod session;
 use super::{BtError, Config, MagnetTask, Metadata, Swarm, Task, UtpEndpoint, connect::Route};
 use crate::{EngineHandle, TaskId, controller::SourcePhase};
 use futures_util::future::join_all;
-pub(crate) use session::Live;
+pub(crate) use session::{ExplicitPeers, Live};
 pub use session::{Failure, Report, Session};
 use std::{
     collections::HashSet,
@@ -19,6 +19,8 @@ pub type PeerPolicy = crate::network::utp::AddressPolicy;
 /// 来源的独立开关。混合种子分别管理两套寻址版本，PEX 的引荐跟随握手版本。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Source {
+    /// 公开磁链的 x.pe，静态地址没有轮询周期，须通过宿主的 Peer 地址策略。
+    Explicit(Swarm),
     Tracker(Swarm),
     Dht(Swarm),
     Pex,
@@ -29,7 +31,7 @@ pub(super) struct Grant {
     pub invitation: Option<super::pex::Invitation>, // BEP 55 一次性连接通知，不能作为普通直连授权
     pub source: Source,                             // 单个会话的授权，不在不同任务和版本之间合并
     pub remote: Option<[u8; 20]>,                   // Tracker 普通列表中的预期握手标识
-    pub until: Instant,                             // 只限制新拨号
+    pub until: Option<Instant>,                     // 只限制新拨号，显式地址随会话撤销
     pub session: CancellationToken,                 // 关闭发现会话同时撤销关联连接
     pub referral: Option<CancellationToken>,        // PEX 最后一个引荐方离开时撤销尚未完成的握手
     pub allow: PeerPolicy,                          // 实际拨号前复查对应来源的地址策略
@@ -37,7 +39,9 @@ pub(super) struct Grant {
 
 impl Grant {
     fn available(&self, now: Instant) -> bool {
-        self.until > now && self.live() && self.invitation.as_ref().is_none_or(|t| t.available(now))
+        self.until.is_none_or(|deadline| deadline > now)
+            && self.live()
+            && self.invitation.as_ref().is_none_or(|t| t.available(now))
     }
 
     fn live(&self) -> bool {
@@ -74,13 +78,13 @@ pub struct Peer {
     address: SocketAddr, // 仅合并完全相同的数字地址和端口
     epoch: u64,          // 旧网络上的候选禁止复用
     local: [u8; 20],     // 本机身份必须与发现时相同
-    grants: Vec<Grant>,  // 同一候选最多各有一条 Tracker、DHT 和 PEX 授权
+    grants: Vec<Grant>,  // 同一地址可同时具有多种相互独立的来源授权
     /// 仅运行时调度的连接回报握手及整片验证结果。
     pub(crate) activity: Option<Arc<Activity>>,
     active: Option<Active>, // 联合发现的所有快照共用，单来源 API 继续独立工作
 }
 
-/// 连接退出后用于重置相应阶段的连续失败次数。
+/// 连接退出时，握手结果决定能否提前接受协调邀请，整片验证结果决定是否重置失败次数。
 #[derive(Default)]
 pub(crate) struct Activity {
     /// 候选直连失败后可切换到协调路径。记录本地角色，交叉 SYN 不改变角色。
@@ -216,6 +220,12 @@ impl Peer {
         self.grants
             .iter()
             .any(|g| g.source == Source::Pex && g.available(now))
+    }
+
+    pub(crate) fn has_explicit(&self) -> bool {
+        self.grants
+            .iter()
+            .any(|g| matches!(g.source, Source::Explicit(_)) && g.available(Instant::now()))
     }
 
     pub(crate) fn invited(&self) -> bool {
@@ -510,13 +520,22 @@ impl Peer {
         };
         let observation = task.h.bt.quality.metadata();
         let result = async {
-        let (config, origin) = self.authorize(config)?;
-        tokio::select! {
-            biased;
-            _=origin.closed()=>Err(BtError::Cancelled),
-            result=task.fetch_at(self.address,self.swarm,config,deadline,self.epoch,utp)=>result,
+            let (config, origin) = self.authorize(config)?;
+            tokio::select! {
+                biased;
+                _=origin.closed()=>Err(BtError::Cancelled),
+                result=task.fetch_at(self.address,self.swarm,config,deadline,self.epoch,utp)=>result,
+            }
         }
-        }.await;
+        .await;
+        if result.is_ok() {
+            super::bt_log!(
+                "metadata.delivered task={} swarm={:?} explicit={}",
+                task.id().1,
+                self.swarm,
+                self.has_explicit()
+            );
+        }
         observation.finish(result)
     }
 }

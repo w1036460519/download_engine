@@ -21,7 +21,7 @@ pub(super) fn isolated(sources: usize, routes: usize, deadline: Duration) -> Net
         1,
     )
     .unwrap();
-    let net = Network::new(Arc::new(Notify::new()), pool);
+    let net = Network::new(Arc::new(Notify::new()), pool, Arc::default());
     net.configure(
         Limits {
             connections: 1,

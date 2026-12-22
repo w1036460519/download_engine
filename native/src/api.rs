@@ -1,18 +1,34 @@
 //! 管理接口只接收用户命令。添加、恢复及文件绑定都经过对应协议的授权入口。
+mod changes;
+mod commands;
+mod status;
 mod tasks;
 use crate::{config::Settings, sources::Sources};
 use download_kernel::{
     Direction, Error, Scope, TaskId,
-    controller::{Command, OperationId, Receipt},
+    controller::{Command, OperationId, Receipt, Target},
     runtime::{BtTask, Runtime},
     storage::StorageLog,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use tokio::sync::Mutex;
 
+type FileSpecs = Arc<[(usize, u64)]>;
+type LayoutJobs = HashMap<TaskId, tokio::task::JoinHandle<Result<(), Error>>>;
+
 pub struct Service {
+    pub events: tokio::sync::watch::Receiver<()>,
+    changes: Arc<Mutex<changes::Changes>>,
+    file_specs: Mutex<HashMap<TaskId, FileSpecs>>,
+    tracker_updates: Mutex<HashMap<TaskId, Value>>,
+    unavailable: Arc<Mutex<HashSet<TaskId>>>,
+    /// 同一服务上查询丢失的添加回执前，等待在途添加退出。
+    adding: Arc<Mutex<()>>,
     pub settings: Settings,
     pub kernel: Runtime,
     sources: Sources,
@@ -20,7 +36,11 @@ pub struct Service {
     inbound: Value,
     /// 系统网络事件可变化，只有显式设置才能解除用户禁网。
     network_policy: Mutex<NetworkPolicy>,
-    magnets: Mutex<HashMap<TaskId, BtTask>>,
+    magnets: Arc<Mutex<HashMap<TaskId, BtTask>>>,
+    // 每个待解析的实例最多有一个本地布局等待者。它不占用连接、下载或文件句柄。
+    layouts: Mutex<LayoutJobs>,
+    // 仅缓存本次导入预览，后一次选择覆盖前一次，避免按路径永久保留大对象。
+    preview: Mutex<Option<download_kernel::bt::Torrent>>,
 }
 
 #[derive(Default)]
@@ -43,13 +63,6 @@ struct Task {
     task_id: TaskId,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Action {
-    command: Command,
-    operation_id: Option<OperationId>,
-}
-
 fn receipt(r: Receipt) -> Result<Value, Error> {
     value(json!({"operation_id":r.id(),"phase":r.phase()}))
 }
@@ -64,15 +77,25 @@ impl Service {
             kernel.set_online(false).await.map_err(|_| -5)?;
         }
         let inbound = sources.listen(&settings, &mut kernel).await;
-        Ok(Self {
+        let changes = changes::Changes::new(kernel.task_events())?;
+        let service = Self {
+            events: changes.subscribe(kernel.io_events()),
+            changes: Arc::new(Mutex::new(changes)),
+            file_specs: Mutex::default(),
+            tracker_updates: Mutex::default(),
+            unavailable: Arc::default(),
+            adding: Arc::default(),
             inbound,
             network_policy: Mutex::default(),
             storage_log,
             settings,
             kernel,
             sources,
-            magnets: Mutex::default(),
-        })
+            magnets: Arc::default(),
+            layouts: Mutex::default(),
+            preview: Mutex::default(),
+        };
+        Ok(service)
     }
 
     pub async fn handle(&self, method: &str, path: &str, body: &[u8]) -> Vec<u8> {
@@ -81,7 +104,7 @@ impl Service {
             Err(error) => json!({"code":match error{Error::InvalidInput=>3,Error::Closed=>1,_=>5},
                 "msg":error.to_string(),"error":error,"data":null}),
         };
-        // 异步写盘故障也随下一次已鉴权的轮询送到宿主。诊断不影响业务结果。
+        // 异步写盘故障也随下一次已鉴权的请求送到宿主。诊断不影响业务结果。
         let events = self.storage_log.drain();
         if !events.is_empty() {
             response["storage_events"] = json!(events);
@@ -111,6 +134,16 @@ impl Service {
                 };
                 let online = view.online;
                 let mut session = value(view)?;
+                // 只发布 CI 提供的提交标识。本机构建缺少标识时明确返回 null。
+                let build = option_env!("GITHUB_SHA").filter(|sha| {
+                    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+                session["kernel"] = json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "api_version": crate::API_VERSION,
+                    "task_states": true,
+                    "build": build,
+                });
                 session["network_disabled"] = json!(policy.disabled);
                 session["offline_reason"] = json!(if online {
                     None
@@ -139,22 +172,54 @@ impl Service {
                 session["inbound"]["bt_utp"] = json!(utp);
                 Ok(session)
             }
-            ("GET", "/v1/tasks") => {
-                let list = m.list().await?;
-                let failed = self.kernel.failed_p2p_tasks().await?;
-                let mut items = Vec::with_capacity(list.len());
-                for (id, view) in list {
-                    let mut item = json!({"task_id":id,"view":value(view)?});
-                    if failed.contains(&id) {
-                        item["state"] = json!("Failed");
-                    }
-                    items.push(item);
+            ("GET", "/v1/tasks") => self
+                .kernel
+                .task_list()
+                .await?
+                .into_iter()
+                .map(status::summary)
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array),
+            ("POST", "/v1/tasks/owned") => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Request {
+                    paths: Vec<std::path::PathBuf>,
                 }
-                Ok(Value::Array(items))
+                let paths = decode::<Request>(body)?.paths;
+                if paths.is_empty() || paths.len() > 256 || paths.iter().any(|p| !p.is_absolute()) {
+                    return Err(Error::InvalidInput);
+                }
+                let _guard = self.adding.lock().await;
+                let paths = tokio::task::spawn_blocking(move || {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            // 与输出登记一致，禁止在未知归属或无法规范化时继续删除。
+                            path.canonicalize().map_err(|_| Error::FileChanged)
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .await
+                .map_err(|_| Error::Closed)??;
+                value(m.owned_paths(paths).await?)
             }
-            ("POST", "/v1/tasks/add") => self.add(body).await,
-            ("POST", "/v1/tasks/restore") => self.restore(body).await,
-            ("POST", "/v1/tasks/detail") => self.detail(decode::<Task>(body)?.task_id).await,
+            ("POST", "/v1/tasks/add") => {
+                let _guard = self.adding.lock().await;
+                self.add(body).await
+            }
+            ("POST", "/v1/tasks/lookup") => {
+                let _guard = self.adding.lock().await;
+                self.lookup(body).await
+            }
+            ("POST", "/v1/tasks/changes") => self.changes(body).await,
+            ("POST", "/v1/tasks/list") => self.list_display().await,
+            ("POST", "/v1/tasks/inspect") => {
+                self.inspect(decode::<Task>(body)?.task_id, true).await
+            }
+            ("POST", "/v1/tasks/detail") => {
+                self.inspect(decode::<Task>(body)?.task_id, false).await
+            }
             ("POST", "/v1/tasks/retry-http") => {
                 let task = decode::<Task>(body)?;
                 self.kernel
@@ -163,7 +228,13 @@ impl Service {
                     .map_err(tasks::http_error)?;
                 Ok(Value::Null)
             }
-            ("POST", "/v1/bt/files") => self.files(body).await,
+            ("POST", "/v1/bt/layout") => {
+                let _guard = self.adding.lock().await;
+                self.layout(body).await
+            }
+            ("POST", "/v1/bt/preview") => self.preview(body).await,
+            ("POST", "/v1/bt/selection") => self.selection(decode::<Task>(body)?.task_id).await,
+            ("POST", "/v1/bt/selection/update") => self.change_selection(body).await,
             ("POST", "/v1/bt/trackers/update") => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -174,40 +245,16 @@ impl Service {
                     announce_after_complete: Option<bool>,
                 }
                 let req: Update = decode(body)?;
-                value(
-                    self.kernel
-                        .update_bt_trackers(req.task_id, req.urls, req.announce_after_complete)
-                        .await?,
-                )
+                self.update_trackers(req.task_id, req.urls, req.announce_after_complete)
+                    .await
             }
             ("POST", "/v1/bt/trackers") => value(
                 self.kernel
                     .bt_trackers(decode::<Task>(body)?.task_id)
                     .await?,
             ),
-            ("POST", "/v1/bt/bind") => self.bind(body).await,
-            ("POST", "/v1/commands") => {
-                let a: Action = decode(body)?;
-                if !matches!(
-                    a.command,
-                    Command::Pause(_)
-                        | Command::SelectBt { .. }
-                        | Command::Resume(_)
-                        | Command::Remove(_)
-                        | Command::Purge(_)
-                        | Command::Sharing(..)
-                        | Command::Policy(..)
-                        | Command::Priority(..)
-                        | Command::SetLimit { .. }
-                        | Command::SetSlots(_)
-                ) {
-                    return Err(Error::Unsupported);
-                }
-                receipt(match a.operation_id {
-                    Some(id) => m.retry(id, a.command).await?,
-                    None => m.submit(a.command).await?,
-                })
-            }
+            ("POST", "/v1/bt/outputs") => value(m.bt_outputs(decode::<Task>(body)?.task_id).await?),
+            ("POST", "/v1/commands") => self.command(body).await,
             ("POST", "/v1/operations") => {
                 #[derive(Deserialize)]
                 struct Lookup {
@@ -245,9 +292,11 @@ impl Service {
                     policy.disabled = disabled;
                 }
                 policy.mobile_restricted = request.mobile_restricted;
-                self.kernel
-                    .set_online(request.online && !policy.disabled && !policy.mobile_restricted)
-                    .await?;
+                let online = request.online && !policy.disabled && !policy.mobile_restricted;
+                if online && !m.session().await?.online {
+                    self.schedule_sources().await?;
+                }
+                self.kernel.set_online(online).await?;
                 Ok(Value::Null)
             }
             ("POST", "/v1/network-changed") => {

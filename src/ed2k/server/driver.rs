@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     Bandwidth, Direction, Error,
+    backoff::ED2K_SERVER,
     ed2k::{Ed2kError, Result},
     network::{NetworkError, ServerAttempt, ServerLease, direct::CryptoWorkers},
 };
@@ -20,27 +21,19 @@ use tokio::{
 
 const STABLE: Duration = Duration::from_secs(60);
 const LOCAL_RETRY: Duration = Duration::from_secs(1);
-const MAX_RETRY: Duration = Duration::from_secs(300);
 
 struct Candidate {
     target: Target,                        // 仅来自调用方提供的列表
-    failures: u32,                         // 连续登录失败或短连接次数
+    failures: u8,                          // 连续登录失败或短连接次数
     backoff: Option<(Instant, Ed2kError)>, // 远端故障的最早重试时间和原因
 }
 
 impl Candidate {
-    fn failed(&mut self, reason: Ed2kError, base: Duration, stable: bool) {
+    fn failed(&mut self, reason: Ed2kError, stable: bool) {
         if stable {
             self.failures = 0;
         }
-        let delay = base
-            .max(LOCAL_RETRY)
-            .saturating_mul(1 << self.failures)
-            .min(MAX_RETRY);
-        self.failures = (self.failures + 1).min(9);
-        // 加至多 25% 的随机延迟，避免大量客户端同时重连。
-        let jitter = getrandom::u32().unwrap_or(0) % 251;
-        let delay = (delay + delay * jitter / 1000).min(MAX_RETRY);
+        let delay = ED2K_SERVER.failed(&mut self.failures);
         self.backoff = Some((Instant::now() + delay, reason));
     }
 }
@@ -152,7 +145,7 @@ pub(super) async fn run(
             && !link.cancel.is_cancelled()
         {
             let stable = matches!(*state.borrow(), State::Online(s) if s.since.elapsed() >= STABLE);
-            candidate.failed(reason, link.retry, stable);
+            candidate.failed(reason, stable);
         }
     }
 }
@@ -205,4 +198,47 @@ async fn sign_in(
     })
     .await
     .map_err(|_| Ed2kError::Timeout)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stable_session_restarts_only_its_own_server_delay() {
+        let candidate = |port| {
+            let server = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+            Candidate {
+                target: Target {
+                    server,
+                    remote: server,
+                    obfuscated: false,
+                },
+                failures: 0,
+                backoff: None,
+            }
+        };
+        let (mut a, mut b) = (candidate(4661), candidate(4662));
+        let now = Instant::now();
+        a.failed(Ed2kError::Timeout, false);
+        b.failed(Ed2kError::ServerRejected, false);
+        tokio::time::advance(Duration::from_secs(15)).await;
+        a.failed(Ed2kError::Timeout, false);
+        assert_eq!(a.backoff.unwrap().0, now + Duration::from_secs(45));
+        assert_eq!(
+            b.backoff,
+            Some((now + Duration::from_secs(15), Ed2kError::ServerRejected))
+        );
+        tokio::time::advance(Duration::from_secs(30) + STABLE).await;
+        a.failed(Ed2kError::Timeout, true);
+        b.failed(Ed2kError::Timeout, false);
+        assert_eq!(
+            a.backoff.unwrap().0,
+            Instant::now() + Duration::from_secs(15)
+        );
+        assert_eq!(
+            b.backoff.unwrap().0,
+            Instant::now() + Duration::from_secs(30)
+        );
+    }
 }

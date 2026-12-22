@@ -7,9 +7,10 @@ use crate::{
     network::NetworkError,
     storage::Entry,
 };
-pub(crate) use live::Live;
+pub(crate) use live::{ExplicitPeers, Live};
 use std::collections::{BTreeMap, HashMap};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 /// 保留具体机制的错误，以便分别处理退避、控制器撤销和站点拒绝。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,16 @@ pub struct Session {
     local: [u8; 20],                    // 各个活动来源和后续连接必须使用同一个本机标识
     channels: BTreeMap<Source, Driver>, // 最多两套 Tracker、两套 DHT 和一个 PEX
     active: Active,                     // 所有候选快照共用拨号占位
+    // 显式地址没有轮询驱动，由托管会话在拨号阶段签发授权。暂停期间保留已建立的连接。
+    explicit: Option<(u64, CancellationToken)>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some((_, grant)) = self.explicit.take() {
+            grant.cancel();
+        }
+    }
 }
 
 impl Session {
@@ -79,6 +90,7 @@ impl Session {
             local,
             channels: BTreeMap::new(),
             active: Default::default(),
+            explicit: None,
         }
     }
 

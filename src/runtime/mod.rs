@@ -1,5 +1,5 @@
 //! 应用运行时。持有一个控制器与一套资源管理器，负责调度已由应用批准的来源。
-//! HTTP 地址、BT 与 ED2K 来源和访问授权只在内存保留。重启后由应用按原任务实例重新提供。
+//! Manager 可在创建任务时一并保存私有恢复参数，重启后按原任务实例重新绑定驱动。
 mod edonkey;
 mod inbound;
 mod jobs;
@@ -7,7 +7,7 @@ pub use edonkey::{
     Ed2kCallback, Ed2kConfig, Ed2kIncoming, Ed2kKad, Ed2kServer, Ed2kState, Ed2kTask,
 };
 mod bittorrent;
-pub use bittorrent::{BtConfig, BtDht, BtSource, BtState, BtTask, BtUtp};
+pub use bittorrent::{BtConfig, BtDht, BtSource, BtState, BtTask, BtUtp, TrackerInput};
 mod dispatch;
 mod retry;
 
@@ -59,6 +59,22 @@ pub enum HttpState {
     Closed,
 }
 
+/// 单个协议驱动的当前状态。与控制器快照分开，避免将下载完成和分享驱动失败相互覆盖。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverState {
+    Http(HttpState),
+    Bt(BtState),
+    Ed2k(Ed2kState),
+}
+
+/// 轻量列表与单项查询共用的任务视图，不持有来源、连接或文件句柄。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskStatus {
+    pub id: TaskId,
+    pub view: controller::TaskView,
+    pub driver: DriverState,
+}
+
 /// 只观察调度变化。释放观察者不影响传输，也不持有 URL 或文件。
 #[derive(Clone)]
 pub struct HttpTask {
@@ -89,7 +105,11 @@ impl HttpTask {
 }
 
 enum Binding {
-    Add { output: PathBuf, paused: bool },
+    Add {
+        output: PathBuf,
+        paused: bool,
+        input: Option<controller::TaskInput>,
+    },
     Restore(TaskId),
 }
 
@@ -107,8 +127,11 @@ enum Request {
     ),
     Bt(bittorrent::Request),
     Ed2k(edonkey::Request),
-    FailedP2p(oneshot::Sender<std::collections::HashSet<TaskId>>),
-    State(TaskId, oneshot::Sender<Result<HttpState, Error>>),
+    State(TaskId, oneshot::Sender<Result<TaskStatus, Error>>),
+    List(
+        Vec<(TaskId, controller::TaskView)>,
+        oneshot::Sender<Vec<TaskStatus>>,
+    ),
     Bind(Binding, Source, Response),
     Retry(TaskId, Response),
 }
@@ -152,6 +175,35 @@ impl Runtime {
         self.handle.management()
     }
 
+    /// 订阅本实例后续的任务变化。先订阅，再取初始快照。通知可合并，唤醒后读取最新状态即可。
+    /// 读取任务、连接或流量快照不会发布通知，也不唤醒协议驱动。
+    pub fn task_events(&self) -> watch::Receiver<()> {
+        self.handle.events.subscribe()
+    }
+
+    /// 宿主维护一个实例级事件流。监听后先调用 take_io_changes 建立初始统计。
+    /// 通知涵盖连接、正文结算和共享 BT 套接字，不触发任务调度。
+    pub fn io_events(&self) -> watch::Receiver<()> {
+        self.handle.bandwidth().sockets.activity.subscribe()
+    }
+
+    /// 原生管理层串行消费一次后按各客户端游标转发。None 表示未读任务过多，须重建快照。
+    /// 纯共享套接字变化只返回会话统计及空集合，不要求刷新任意任务。
+    pub fn take_io_changes(&self) -> (Option<std::collections::HashSet<TaskId>>, crate::BtTraffic) {
+        let bw = self.handle.bandwidth();
+        let ids = bw.sockets.activity.take();
+        (ids, bw.bt_traffic())
+    }
+
+    /// 只读本次运行中指定任务按方向结算的正文流量。复用限速器统计，不包含控制报文。
+    /// 未发生传输或任务已移除时返回零，调用方仍需用快照确认实例有效。
+    pub fn task_transferred(&self, id: TaskId, direction: crate::Direction) -> u128 {
+        self.handle
+            .bandwidth()
+            .usage(crate::Scope::Task(id, direction))
+            .transferred
+    }
+
     pub async fn set_online(&self, online: bool) -> Result<(), Error> {
         // 串行化离线和重连，确保返回成功时监听端口已完成相应切换。
         let _guard = self.network_change.lock().await;
@@ -181,29 +233,57 @@ impl Runtime {
         self.handle.network().network_changed()
     }
 
-    /// 批量读取 BT 和 ED2K 已退出的失败驱动。下载完成和分享驱动失败可以同时成立。
-    /// 管理列表按不可复用的实例号取交集，无需逐个查询已完成任务的连接详情。
+    /// 按批量快照提取 P2P 终止失败，已完成但分享失败的任务也包含在内。
     pub async fn failed_p2p_tasks(&self) -> Result<std::collections::HashSet<TaskId>, Error> {
-        let (tx, rx) = oneshot::channel();
-        self.requests
-            .send(Request::FailedP2p(tx))
-            .await
-            .map_err(|_| Error::Closed)?;
-        rx.await.map_err(|_| Error::Closed)
+        Ok(self
+            .task_list()
+            .await?
+            .into_iter()
+            .filter_map(|task| {
+                matches!(
+                    task.driver,
+                    DriverState::Bt(BtState::Failed(_)) | DriverState::Ed2k(Ed2kState::Failed(_))
+                )
+                .then_some(task.id)
+            })
+            .collect())
     }
 
     pub async fn http_output(&self, task: TaskId) -> Result<PathBuf, Error> {
         self.handle.http_output(task).await
     }
 
-    /// 未绑定的已完成任务仍返回 Completed。查询不会重新添加或启动任务。
-    pub async fn http_state(&self, task: TaskId) -> Result<HttpState, Error> {
+    /// 一次读取控制器全部任务，再按不可复用的实例号批量补齐驱动状态。
+    /// 保持控制器的创建顺序。等待持久化事务时不占用驱动调度循环。
+    pub async fn task_list(&self) -> Result<Vec<TaskStatus>, Error> {
+        let rows = self.management().list().await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.requests
+            .send(Request::List(rows, tx))
+            .await
+            .map_err(|_| Error::Closed)?;
+        rx.await.map_err(|_| Error::Closed)
+    }
+
+    /// 查询单个实例的快照和驱动状态，不创建来源或扫描连接。
+    pub async fn task_status(&self, task: TaskId) -> Result<TaskStatus, Error> {
         let (tx, rx) = oneshot::channel();
         self.requests
             .send(Request::State(task, tx))
             .await
             .map_err(|_| Error::Closed)?;
         rx.await.map_err(|_| Error::Closed)?
+    }
+
+    /// 未绑定的已完成任务仍返回 Completed。查询不会重新添加或启动任务。
+    pub async fn http_state(&self, task: TaskId) -> Result<HttpState, Error> {
+        match self.task_status(task).await?.driver {
+            DriverState::Http(state) => Ok(state),
+            _ => Err(Error::Unsupported),
+        }
     }
 
     async fn request(
@@ -241,10 +321,40 @@ impl Runtime {
         disk: DiskId,
         paused: bool,
     ) -> Result<HttpTask, HttpError> {
-        self.bind(Binding::Add { output, paused }, url, disk).await
+        self.bind(
+            Binding::Add {
+                output,
+                paused,
+                input: None,
+            },
+            url,
+            disk,
+        )
+        .await
     }
 
-    /// 按原实例与规范化地址摘要重新绑定。不会补建已删除的任务或解除暂停。
+    /// 随 HTTP 任务提交 Manager 的恢复来源。来源不参与判重，重复添加保留首份记录。
+    pub async fn add_http_with_input(
+        &self,
+        url: &str,
+        output: PathBuf,
+        disk: DiskId,
+        paused: bool,
+        input: controller::TaskInput,
+    ) -> Result<HttpTask, HttpError> {
+        self.bind(
+            Binding::Add {
+                output,
+                paused,
+                input: Some(input),
+            },
+            url,
+            disk,
+        )
+        .await
+    }
+
+    /// 按原实例与原始地址摘要重新绑定。不会补建已删除的任务或解除暂停。
     pub async fn restore_http(
         &self,
         task: TaskId,

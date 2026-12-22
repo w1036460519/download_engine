@@ -25,6 +25,30 @@ fn spec(net: &Network, path: Path, scope: u64) -> SourceSpec {
 }
 
 #[tokio::test(start_paused = true)]
+async fn route_cooldown_is_fixed_and_builtin_bt_never_exceeds_the_first_retry_step() {
+    for kind in [Standard, BtV1, BtV2] {
+        for base in [TIME, Duration::from_secs(60)] {
+            let net = fixture::isolated(1, 3, TIME);
+            let mut spec = spec(&net, Path::Tcp, 0);
+            spec.expires = Instant::now() + Duration::from_secs(3600);
+            let route = spec.routes[0];
+            let key = net.register(A, Protocol::Bt, spec, false, kind).unwrap();
+            let mut state = net.inner.lock().unwrap();
+            let binding = state.sources.get_mut(&key).unwrap();
+            let expected = if kind == Standard {
+                base
+            } else {
+                base.min(Duration::from_secs(10))
+            };
+            for _ in 0..12 {
+                binding.fail(route, base);
+                assert_eq!(binding.cooldowns[&route], Instant::now() + expected);
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn shares_only_quota_not_route_authority_or_retry_deadlines() {
     let net = fixture::isolated(1, 3, TIME);
     let add = |spec, kind| net.register(A, Protocol::Bt, spec, false, kind);
@@ -54,11 +78,11 @@ async fn shares_only_quota_not_route_authority_or_retry_deadlines() {
     {
         let mut s = net.inner.lock().unwrap();
         let f = s.sources.get_mut(&b).unwrap();
-        f.fail(direct.routes[0], TIME, AttemptId(1));
-        assert_eq!(f.failures.len(), 1);
+        f.fail(direct.routes[0], TIME);
+        assert_eq!(f.cooldowns.len(), 1);
         for (source, expected) in [(a, tcp.routes[0]), (c, punch.routes[0])] {
             let grant = s.sources.get(&source).unwrap();
-            assert!(grant.failures.is_empty());
+            assert!(grant.cooldowns.is_empty());
             assert!(grant.spec.routes.as_slice() == [expected]);
         }
     }

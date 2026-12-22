@@ -266,6 +266,7 @@ async fn full_cross_file_piece_published_only_after_selection_and_served_across_
     let side = parts_path(&f);
     assert_eq!(fs::read(&side).unwrap(), b"\0\0\0\0\0\0\0\x04XYab");
     let change = Command::SelectBt {
+        expected: None,
         task: task.id(),
         outputs: vec![Some(f.dir.path().join("a")), Some(f.dir.path().join("b"))],
     };

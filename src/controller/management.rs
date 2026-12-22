@@ -68,12 +68,63 @@ impl Management {
         }
     }
 
-    /// 受理命令后返回可重复等待的回执。队列饱和返回 Busy，关闭时返回 Closed。
-    pub async fn submit(&self, command: Command) -> Result<Receipt, Error> {
-        self.call(|tx| Message::Submit(command, tx)).await
+    /// 仅在调度已决定启动该任务后调用。首次检查存在性，后续请求复用当前运行期账本。
+    pub async fn prepare_task(&self, id: TaskId) -> Result<(), Error> {
+        self.call(|tx| Message::PrepareTask(id, tx)).await
     }
 
-    /// 重查在途或已完成操作，记录已过期则返回 UnknownOperation。
+    /// 按规范化后的绝对路径检查输出及其父目录。走命令队列，避免越过在途建档。
+    pub async fn owned_paths(&self, paths: Vec<std::path::PathBuf>) -> Result<Vec<bool>, Error> {
+        if paths.is_empty() || paths.len() > 256 || paths.iter().any(|path| !path.is_absolute()) {
+            return Err(Error::InvalidInput);
+        }
+        self.call(|reply| Message::OwnedPaths(paths, reply)).await
+    }
+
+    /// 受理命令后返回可重复等待的回执。队列饱和返回 Busy，关闭时返回 Closed。
+    pub async fn submit(&self, command: Command) -> Result<Receipt, Error> {
+        self.submit_with_input(command, None, None).await
+    }
+
+    pub(crate) async fn submit_with_input(
+        &self,
+        command: Command,
+        import: Option<Box<crate::bt::catalog::Import>>,
+        input: Option<super::TaskInput>,
+    ) -> Result<Receipt, Error> {
+        self.call(|tx| Message::Submit(command, import, input, tx))
+            .await
+    }
+
+    /// 仅供可信 Manager 读取已提交的原始来源，禁止直接拼进管理接口的公开响应。
+    pub async fn task_inputs(&self) -> Result<Vec<(TaskId, Vec<u8>)>, Error> {
+        self.call(|tx| Message::TaskInputs(None, tx)).await
+    }
+
+    /// 读取单个实例的来源，避免详情或删除操作全量加载来源。
+    pub async fn task_input(&self, id: TaskId) -> Result<Option<Vec<u8>>, Error> {
+        let mut rows = self.call(|tx| Message::TaskInputs(Some(id), tx)).await?;
+        Ok(rows.pop().map(|(_, data)| data))
+    }
+
+    /// 调度阶段接续上次退出前已受理的文件命令。不能在控制器中阻塞等待，
+    /// 因为已有读写作业仍可能依赖控制器消息才能安全退出。
+    pub async fn resume_pending(&self) -> Result<(), Error> {
+        let receipts = self.call(Message::ResumePending).await?;
+        for receipt in receipts {
+            // 单项失败已持久化回执，不阻断其他任务。控制器故障必须报告给 Manager。
+            if let Err(error) = receipt.wait().await
+                && (error == Error::Closed
+                    || matches!(receipt.phase(), super::Phase::Unconfirmed(_)))
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// 重查在途或已完成操作。若上次会话中断了文件操作，按原编号接续该操作。
+    /// 记录已过期则返回 UnknownOperation。
     pub async fn operation(&self, id: OperationId) -> Result<Receipt, Error> {
         request(&self.queries, |tx| Query::Lookup(id, None, tx)).await
     }

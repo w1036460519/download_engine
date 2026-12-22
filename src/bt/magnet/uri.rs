@@ -4,7 +4,7 @@ use crate::bt::{
     BtError::{self, Magnet as Invalid},
     Result, Torrent, bt_log, tracker,
 };
-use percent_encoding::percent_decode_str;
+use percent_encoding::percent_encode_byte;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, net::SocketAddr, ops::RangeInclusive};
 use url::Url;
@@ -13,21 +13,29 @@ const MAX_URI: usize = 64 * 1024;
 const MAX_PEERS: usize = 64;
 const MAX_SELECTIONS: usize = 1024;
 
-fn decode(s: &str) -> Result<String> {
-    if s.split('%')
-        .skip(1)
-        .any(|part| part.len() < 2 || !part.as_bytes()[..2].iter().all(u8::is_ascii_hexdigit))
-    {
-        return Err(Invalid);
+// 磁链按查询参数解释加号，%2B 仍表示加号。严格拒绝无效 UTF-8，不用替换字符冒充同一地址。
+fn decode(raw: &str) -> Result<String> {
+    let spaces;
+    let component = if raw.contains('+') {
+        spaces = raw.replace('+', " ");
+        &spaces
+    } else {
+        raw
+    };
+    crate::link::text_component(component)
+        .map(|s| s.into_owned())
+        .ok_or(Invalid)
+}
+
+// 只转义会改变磁链结构的字符。值中的等号、连续空格和 Unicode 保留原样。
+fn append_field(target: &mut String, text: &str, key: bool) {
+    for ch in text.chars() {
+        if matches!(ch, '%' | '&' | '#' | '+') || (key && ch == '=') {
+            target.push_str(percent_encode_byte(ch as u8));
+        } else {
+            target.push(ch);
+        }
     }
-    let decoded = percent_decode_str(&s.replace('+', " "))
-        .decode_utf8()
-        .map_err(|_| Invalid)?
-        .into_owned();
-    if decoded.chars().any(char::is_control) {
-        return Err(Invalid);
-    }
-    Ok(decoded)
 }
 
 // 只还原从文本中粘贴的协议和主机转义。路径、查询令牌和百分号编码保持原有解码语义。
@@ -105,20 +113,32 @@ impl Magnet {
     /// 解析 BEP 9 链接。冲突的同版本标识、非完整 v2 摘要、无有效标识或越界的参数会返回 Magnet。
     /// 不自动拨号，原始链接只参与任务指纹计算。跟踪器地址可能包含私有参数，不应记录到日志。
     pub fn parse(uri: &str) -> Result<Self> {
+        Self::parse_normalized(uri).map(|(magnet, _)| magnet)
+    }
+
+    /// 先拆参数，再逐项解码。保留顺序及未知字段，重新转义会改变参数边界的字符。
+    pub(crate) fn parse_normalized(uri: &str) -> Result<(Self, String)> {
         Self::parse_inner(uri).inspect_err(|_| bt_log!("magnet.invalid bytes={}", uri.len()))
     }
 
-    fn parse_inner(uri: &str) -> Result<Self> {
-        let (scheme, query) = uri.split_once(":?").ok_or(Invalid)?;
-        if !scheme.eq_ignore_ascii_case("magnet")
-            || uri.len() > MAX_URI
-            || uri.contains('#')
-            || uri.chars().any(char::is_control)
+    fn parse_inner(uri: &str) -> Result<(Self, String)> {
+        let uri = uri.trim();
+        if uri.len() > MAX_URI || uri.chars().any(char::is_control) {
+            return Err(Invalid);
+        }
+        let url = Url::parse(uri).map_err(|_| Invalid)?;
+        if url.scheme() != "magnet"
+            || !url.cannot_be_a_base()
+            || !url.path().is_empty()
+            || url.fragment().is_some()
         {
             return Err(Invalid);
         }
+        // 使用 URL 库提取原始查询。query_pairs() 会丢失非法字节和字面反斜杠的区别，
+        // 这里先识别粘贴时产生的转义，再按字段严格解码。
+        let query = url.query().ok_or(Invalid)?;
         let mut magnet = Self {
-            source: Sha256::digest(uri.as_bytes()).into(),
+            source: [0; 32],
             v1: None,
             v2: None,
             name: None,
@@ -128,15 +148,22 @@ impl Magnet {
         };
         let mut seen = HashSet::new();
         let (mut hints, mut repaired, mut no_port, mut excess) = (0, 0, 0, 0);
+        let mut normalized = String::from("magnet:?");
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (k, value) = pair.split_once('=').ok_or(Invalid)?;
             let key = decode(k)?.to_ascii_lowercase();
             let value = if key == "tr" {
                 hints += 1;
-                tracker_value(value.trim_end(), &mut repaired)?
+                tracker_value(value, &mut repaired)?
             } else {
                 decode(value)?
             };
+            if normalized.len() > "magnet:?".len() {
+                normalized.push('&');
+            }
+            append_field(&mut normalized, &key, true);
+            normalized.push('=');
+            append_field(&mut normalized, &value, false);
             match key.as_str() {
                 "xt" => {
                     let lower = value.to_ascii_lowercase();
@@ -151,7 +178,9 @@ impl Magnet {
                 }
                 "dn" if magnet.name.is_none() && !value.is_empty() => magnet.name = Some(value),
                 "tr" => {
-                    let url = tracker::parse_url(&value).ok_or(Invalid)?;
+                    // 嵌套 URL 的查询参数可能以编码空格结尾，不允许 URL 解析器丢弃该字节。
+                    let url = tracker::parse_url(&crate::link::protect_trailing_space(value))
+                        .ok_or(Invalid)?;
                     if !matches!(url.scheme(), "http" | "https" | "udp") {
                         continue;
                     }
@@ -230,7 +259,12 @@ impl Magnet {
                 .filter(|u| matches!(u.host(), Some(url::Host::Ipv6(_))))
                 .count()
         );
-        Ok(magnet)
+        let normalized = crate::link::protect_trailing_space(normalized);
+        if normalized.len() > MAX_URI {
+            return Err(Invalid);
+        }
+        magnet.source = Sha256::digest(normalized.as_bytes()).into();
+        Ok((magnet, normalized))
     }
 
     /// 返回磁力声明的 SHA-1，缺失时不会从 v2 摘要派生。

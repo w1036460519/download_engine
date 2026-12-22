@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 from contextlib import ExitStack
+from urllib.parse import quote
 
 PAYLOAD = b"native download sample\n" * 1500
 
@@ -55,16 +56,20 @@ class LoopbackApi(unittest.TestCase):
         finally:
             conn.close()
 
-    def command(self, cmd):
-        r = self.call("commands", {"command": cmd})
-        end = time.monotonic() + 10
-        while time.monotonic() < end:
-            r = self.call("operations", {"operation_id": r["operation_id"]})
-            if "Finished" in r["phase"]:
-                self.assertEqual(r["phase"]["Finished"], {"Ok": "Applied"})
-                return r["operation_id"]
-            time.sleep(0.005)
-        self.fail("command did not drain")
+    def import_source(self, path, selected=None):
+        path = path.resolve(strict=True)
+        meta = self.call("bt/preview", {"torrent_path": str(path)})
+        self.assertTrue(meta["v1"] or meta["v2"])
+        root = str(path.parent)
+        identity = json.dumps([str(path), meta["fingerprint"], root], ensure_ascii=False, separators=(",", ":"))
+        return dict(kind="imported_torrent", request=hashlib.sha256(identity.encode()).hexdigest(),
+                    fingerprint=meta["fingerprint"], directory=root, name=path.stem,
+                    selected=[f["file_id"] for f in meta["files"]] if selected is None else selected)
+
+    def command(self, cmd, *, diagnostics=None):
+        r = self.call("commands", {"command": cmd}, diagnostics=diagnostics)
+        self.assertEqual(r["phase"], {"Finished": {"Ok": "Applied"}})
+        return r["operation_id"]
 
 
 class NativeTest(LoopbackApi):
@@ -79,7 +84,7 @@ class NativeTest(LoopbackApi):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.addCleanup(self.stop)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.config = dict(document_path=tmp.name, client_id="ci", loopback_only=True,
                            auth_token=secrets.token_hex(32), bt_port=54666, ed2k_port=54662)
         self.port = self.launch()
@@ -125,7 +130,7 @@ class NativeTest(LoopbackApi):
         self.port = self.launch()
         source = dict(kind="ed2k", link="ed2k://|file|a|1|BDE52CB31DE33E46245E05FBDBD6FB24|/",
                       output=str(self.root / "a"))
-        key = self.call("tasks/add", dict(source=source, paused=False))
+        key = dict(task_id=self.call("tasks/add", dict(source=source, paused=False))["task_id"])
         deadline = time.monotonic() + 5
         while self.call("tasks/detail", key)["state"] != "Downloading":
             self.assertLess(time.monotonic(), deadline, "ED2K task did not start")
@@ -208,6 +213,12 @@ class NativeTest(LoopbackApi):
             released.bind(addr)
 
     def test_auth_and_hot_restart(self):
+        self.assertEqual(self.start(b'{"probe":"kernel"}'), 65541)
+        kernel = self.call("session")["kernel"]
+        self.assertEqual(kernel["api_version"], 5)
+        self.assertTrue(kernel["task_states"])
+        self.assertRegex(kernel["version"], r"^\d+\.\d+\.\d+$")
+        self.assertIn("build", kernel)
         self.assertLess(self.start(None), 0)
         self.assertLess(self.start(b"{}"), 0)
         self.assertLess(self.start(json.dumps(dict(self.config, auth_token="bad")).encode()), 0)
@@ -230,10 +241,31 @@ class NativeTest(LoopbackApi):
         self.call("/heartbeat", code=5)
         self.call("/config", {"dl_rate_limit": 1}, code=5)
         self.call("/tasks/pause", {}, code=5)
+        self.call("bt/files", {}, code=5)
+        self.call("bt/bind", {}, code=5)
+        old = dict(kind="torrent", torrent_path=str(self.root / "old.torrent"), outputs=[])
+        self.call("tasks/add", dict(source=old), code=3)
         self.assertFalse(self.call("session")["global_paused"])
         self.assertEqual(self.call("tasks"), [])
 
-    def test_invalid_first_start_does_not_create_trial_storage(self):
+    def test_application_database_leaves_other_directories_alone(self):
+        self.stop()
+        self.assertEqual([path.name for path in self.root.iterdir()], ["application"])
+        app = self.root / "application"
+        self.assertTrue((app / "db" / "tasks.sqlite3").is_file())
+        for folder in ("kernel-trial", "kernel-trial-v3"):
+            previous = self.root / folder
+            previous.mkdir()
+            (previous / "tasks.sqlite3").write_bytes(b"old-task-store")
+        unrelated = app / "db" / "other.sqlite3"
+        unrelated.write_bytes(b"other")
+        self.port = self.launch()
+        self.assertEqual(self.call("tasks"), [])
+        self.assertEqual(unrelated.read_bytes(), b"other")
+        for folder in ("kernel-trial", "kernel-trial-v3"):
+            self.assertEqual((self.root / folder / "tasks.sqlite3").read_bytes(), b"old-task-store")
+
+    def test_invalid_first_start_does_not_create_application_storage(self):
         self.stop()
         empty = self.root / "unused"
         empty.mkdir()
@@ -246,6 +278,281 @@ class NativeTest(LoopbackApi):
         self.assertEqual(list(empty.iterdir()), [])
         self.port = self.launch()
         self.assertTrue(self.call("session")["online"])
+
+    def test_unified_link_add_normalizes_once_and_preserves_distinct_addresses(self):
+        self.stop()
+        self.config["start_offline"] = True
+        self.port = self.launch()
+        other = self.root / "other"
+        other.mkdir()
+
+        def add(link, directory=self.root):
+            return self.call("tasks/add", dict(link=link, directory=str(directory), paused=True))
+
+        http = "http://127.0.0.1:45550/中文 文件.iso?value=%26x"
+        magnet = "magnet:?xt=urn:btih:387ac91166be0de3f6ab61abc032c9f12e3531c1&dn=中文"
+        ed = "ed2k://|file|示例.bin|1|BDE52CB31DE33E46245E05FBDBD6FB24|/"
+        records = []
+        for raw, encoded in [
+            (http, http.replace("中文 文件", quote("中文 文件"))),
+            (magnet, magnet.replace("中文", quote("中文")).replace("urn:btih:", "urn%3Abtih%3A")),
+            (ed, ed.replace("示例", quote("示例"))),
+        ]:
+            first = add(raw)
+            self.assertEqual(add(encoded), first)
+            self.assertEqual(add(quote(raw, safe="")), first)
+            self.assertNotEqual(add(raw, other)["task_id"], first["task_id"])
+            records.append((raw, first))
+        self.assertEqual(Path(records[0][1]["output"]).name, "中文 文件.iso")
+        key = dict(task_id=records[0][1]["task_id"])
+        self.assertEqual(self.call("tasks/inspect", key)["display"]["link"], http)
+        self.assertEqual(Path(records[2][1]["output"]).name, "示例.bin")
+        for index, different, name in [
+            (0, http.replace("%26x", "&x"), "中文 文件（1）.iso"),
+            (2, ed + "|sources,127.0.0.1:65432|/", "示例（1）.bin"),
+        ]:
+            distinct = add(different)
+            self.assertNotEqual(records[index][1]["task_id"], distinct["task_id"])
+            self.assertEqual(Path(distinct["output"]).name, name)
+        self.stop()
+        self.port = self.launch()
+        self.assertEqual(len(self.call("tasks")), 8)
+        for raw, receipt in records:
+            self.assertEqual(add(quote(raw, safe="")), receipt)
+        self.assertEqual(len(self.call("tasks")), 8)
+        self.assertFalse(list(self.root.rglob("sources-*")))
+        self.assertFalse(list(self.root.rglob("*.json")))
+        self.assertFalse(list(self.root.rglob("*.removing")))
+
+    def events(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/v1/tasks/events",
+                     headers={"Authorization": "Bearer " + self.config["auth_token"]})
+        sock = conn.sock
+        stream = conn.getresponse()
+        self.addCleanup(stream.close)
+        self.assertEqual(stream.status, 200)
+        self.assertEqual(stream.getheader("Content-Type"), "text/event-stream")
+        self.assertEqual(stream.readline(), b"data: ready\n")
+        self.assertEqual(stream.readline(), b"\n")
+        return stream, sock
+
+    def wait_changed(self, stream):
+        self.assertEqual(stream.readline(), b"data: changed\n")
+        self.assertEqual(stream.readline(), b"\n")
+
+    def test_sse_only_wakes_for_writes_and_commands_return_final_results(self):
+        self.stop()
+        self.config["start_offline"] = True
+        self.port = self.launch()
+        stream, sock = self.events()
+        start = self.call("tasks/changes", {})
+        instance = self.call("tasks/add", dict(link="http://127.0.0.1:45550/live",
+                                               directory=str(self.root), paused=True))
+        key = dict(task_id=instance["task_id"])
+        cursor = start["cursor"]
+        for action, paused in [(None, True), ("Resume", False), ("Pause", True), ("Remove", None)]:
+            if action:
+                self.command({action: key["task_id"] if action == "Remove" else {"Task": key["task_id"]}})
+            self.wait_changed(stream)
+            changes = self.call("tasks/changes", dict(cursor=cursor))
+            self.assertFalse(changes["reset"])
+            self.assertEqual(changes["task_ids"], [key["task_id"]])
+            cursor = changes["cursor"]
+            row = self.call("tasks/inspect", key)
+            if paused is None:
+                self.assertIsNone(row)
+            else:
+                self.assertIs(row["view"]["task"]["paused"], paused)
+        self.call("commands", {"command": {"Remove": key["task_id"]}}, code=5)
+        self.assertEqual(self.call("tasks/list", {}), [])
+        # Reads cannot produce another notification and start a request loop.
+        sock.settimeout(0.45)
+        with self.assertRaises(TimeoutError):
+            stream.readline()
+
+    def test_sse_wakes_for_progress_and_completion_without_command_polling(self):
+        # Hold the final response until an entire 64 KiB native HTTP write has been reported.
+        block = b"x" * 65536
+        release = threading.Event()
+
+        class SplitBody(Origin):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(2 * len(block)))
+                self.end_headers()
+                self.wfile.write(block)
+                self.wfile.flush()
+                if release.wait(10):
+                    self.wfile.write(block)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SplitBody)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(release.set)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        stream, _ = self.events()
+        cursor = self.call("tasks/changes", {})["cursor"]
+        task = self.call("tasks/add", dict(link=f"http://127.0.0.1:{server.server_port}/progress",
+                                           directory=str(self.root)))
+        key = dict(task_id=task["task_id"])
+        for done in [False, True]:
+            # No timer or status request drives this test. Wait for Rust to signal the next read.
+            end = time.monotonic() + 8
+            while time.monotonic() < end:
+                self.wait_changed(stream)
+                changes = self.call("tasks/changes", dict(cursor=cursor))
+                cursor = changes["cursor"]
+                if task["task_id"] not in changes["task_ids"]:
+                    continue
+                row = self.call("tasks/inspect", key)
+                if (row["state"] == "Completed" if done else row["view"]["task"]["written"] == len(block)):
+                    break
+            else:
+                self.fail("Missing progress or completion notification")
+            release.set()
+        self.assertEqual(Path(task["output"]).read_bytes(), block * 2)
+
+    def test_duplicate_magnet_updates_existing_tracker_plan_offline(self):
+        self.stop()
+        self.config["start_offline"] = True
+        self.port = self.launch()
+        raw = "magnet:?xt=urn:btih:387ac91166be0de3f6ab61abc032c9f12e3531c1&dn=a  b"
+        t1 = "http://127.0.0.1:45550/a"
+        t2 = "http://127.0.0.1:45550/b"
+        fields = dict(link=raw, directory=str(self.root))
+        first = self.call("tasks/add", dict(fields, trackers=[t1], paused=True))
+        for restart in [False, True]:
+            if restart:
+                self.stop()
+                self.port = self.launch()
+            before = self.call("tasks/changes", {})
+            urls = [t1, t2] if restart else [t1]
+            result = self.call("tasks/add", dict(fields, trackers=urls, share_ratio=3,
+                                                  announce_after_complete=False))
+            self.assertEqual(result, first)
+            delta = self.call("tasks/changes", {"cursor": before["cursor"]})
+            self.assertEqual(delta["task_ids"], [first["task_id"]])
+            self.assertEqual(len(self.call("bt/trackers", first)), len(urls))
+            detail = self.call("tasks/inspect", first)
+            self.assertEqual(detail["view"]["task"]["policy"], {"Ratio": 3})
+            self.assertTrue(detail["view"]["task"]["paused"])
+            self.assertFalse(detail["announce_after_complete"])
+        self.stop()
+        self.port = self.launch()
+        self.assertEqual(len(self.call("bt/trackers", first)), 2)
+        self.assertFalse(self.call("tasks/inspect", first)["announce_after_complete"])
+        before = self.call("tasks/changes", {})["cursor"]
+        updated = self.call("bt/trackers/update", dict(first, urls=[t2], announce_after_complete=True))
+        self.assertEqual((updated["duplicated"], updated["total"]), (1, 2))
+        self.assertEqual(self.call("tasks/changes", dict(cursor=before))["task_ids"], [first["task_id"]])
+        self.assertTrue(self.call("tasks/inspect", first)["announce_after_complete"])
+        self.assertEqual(len(self.call("tasks/list", {})), 1)
+
+    def test_changes_are_per_client_and_only_missing_tasks_return_null(self):
+        self.stop()
+        self.config["start_offline"] = True
+        self.port = self.launch()
+        start = self.call("tasks/changes", {})
+        self.assertTrue(start["reset"])
+        self.assertEqual(self.call("tasks/list", {}), [])
+        entry = self.call("tasks/add", dict(link="http://127.0.0.1:45550/one?token=secret",
+                                            directory=str(self.root), paused=True))
+        task_id = entry["task_id"]
+        key = dict(task_id=task_id)
+        changed = self.call("tasks/changes", dict(cursor=start["cursor"]))
+        self.assertFalse(changed["reset"])
+        self.assertEqual(changed["task_ids"], [task_id])
+        self.assertNotIn("secret", json.dumps(changed))
+        self.assertNotIn("secret", json.dumps(self.call("tasks")))
+        first, = self.call("tasks/list", {})
+        self.assertEqual(first["display"]["name"], "one")
+        Path(entry["output"]).unlink()
+        self.assertEqual(self.call("tasks/inspect", key)["display"], first["display"])
+        self.command({"Priority": [task_id, 2]})
+        updated = self.call("tasks/changes", dict(cursor=changed["cursor"]))
+        self.assertEqual(updated["task_ids"], [task_id])
+        self.assertEqual(self.call("tasks/inspect", key)["view"]["priority"], 2)
+        self.command({"Remove": task_id})
+        for cursor in [updated["cursor"], start["cursor"]]:
+            removed = self.call("tasks/changes", dict(cursor=cursor))
+            self.assertEqual(removed["task_ids"], [task_id])
+            self.assertIsNone(self.call("tasks/inspect", key))
+        self.assertEqual(self.call("tasks/changes", dict(cursor=removed["cursor"]))["task_ids"], [])
+        self.stop()
+        self.port = self.launch()
+        self.assertTrue(self.call("tasks/changes", dict(cursor=removed["cursor"]))["reset"])
+        self.assertEqual(self.call("tasks/list", {}), [])
+
+    def test_lookup_uses_requested_name_and_keeps_numbered_output(self):
+        self.stop()
+        self.config["start_offline"] = True
+        self.port = self.launch()
+        output = self.root / "reserved.bin"
+        output.write_bytes(b"original")
+        source = dict(kind="http", url="http://127.0.0.1:45550/file", output=str(output))
+        self.assertIsNone(self.call("tasks/lookup", dict(source=source)))
+        self.assertEqual(self.call("tasks"), [])
+        task = self.call("tasks/add", dict(source=source, paused=True))
+        self.assertEqual(Path(task["output"]).name, "reserved（1）.bin")
+        self.stop()
+        self.port = self.launch()
+        for path in [output, output.resolve()]:
+            self.assertEqual(self.call("tasks/lookup", dict(source=dict(source, output=str(path)))), task)
+        other = dict(source, url=source["url"] + "?other")
+        self.assertIsNone(self.call("tasks/lookup", dict(source=other)))
+        self.assertTrue(self.call("tasks")[0]["view"]["task"]["paused"])
+        self.assertEqual(output.read_bytes(), b"original")
+        # 两个 URL 去掉 fragment 后请求相同，任务来源仍然不同。
+        alias = dict(source, url=source["url"] + "#second")
+        second = self.call("tasks/add", dict(source=alias, paused=True))
+        self.assertNotEqual(task["task_id"], second["task_id"])
+        self.assertNotEqual(task["output"], second["output"])
+        self.command({"Remove": second["task_id"]})
+        self.command({"Remove": task["task_id"]})
+        self.assertIsNone(self.call("tasks/lookup", dict(source=source)))
+
+    def test_purge_drains_active_http_and_releases_the_output(self):
+        started = threading.Event()
+        released = threading.Event()
+
+        class PartialOrigin(Origin):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(2 * len(PAYLOAD)))
+                self.end_headers()
+                self.wfile.write(PAYLOAD)
+                self.wfile.flush()
+                started.set()
+                self.connection.settimeout(8)
+                try:
+                    if self.connection.recv(1) == b"":
+                        released.set()
+                except ConnectionResetError:
+                    released.set()
+                except TimeoutError:
+                    pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PartialOrigin)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        request = dict(link=f"http://127.0.0.1:{server.server_port}/active", directory=str(self.root))
+        task = self.call("tasks/add", request)
+        self.assertTrue(started.wait(5))
+        path = Path(task["output"])
+        self.assertTrue(path.exists())
+        cursor = self.call("tasks/changes", {})["cursor"]
+        self.command({"Purge": task["task_id"]})
+        self.assertTrue(released.wait(3))
+        self.assertFalse(path.exists())
+        changed = self.call("tasks/changes", dict(cursor=cursor))
+        self.assertEqual(changed["task_ids"], [task["task_id"]])
+        self.assertIsNone(self.call("tasks/inspect", dict(task_id=task["task_id"])))
+        replacement = self.call("tasks/add", dict(request, paused=True))
+        self.assertNotEqual(replacement["task_id"], task["task_id"])
+        self.assertEqual(replacement["output"], task["output"])
 
     def test_http_and_recovery(self):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin)
@@ -270,7 +577,6 @@ class NativeTest(LoopbackApi):
         self.assertEqual(self.call("limits", {"scope": scope})["saved"]["revision"], rev)
         self.assertEqual(len(self.call("tasks")), 1)
         key = {"task_id": first["task_id"]}
-        self.call("tasks/restore", dict(key, source={"kind": "http", "url": url}))
         self.assertTrue(self.call("tasks/detail", key)["view"]["task"]["paused"])
         self.command({"Resume": {"Task": first["task_id"]}})
         end = time.monotonic() + 12
@@ -280,10 +586,13 @@ class NativeTest(LoopbackApi):
                 break
             time.sleep(0.05)
         self.assertEqual(info["state"], "Completed", info)
+        self.assertEqual(info["session_body"], {"download": len(PAYLOAD)})
+        traffic = self.call("traffic", dict(key, direction="Download"))
+        self.assertEqual(traffic["layers"][-1]["usage"]["transferred"], info["session_body"]["download"])
         self.assertEqual(path.read_bytes(), PAYLOAD)
         self.assertEqual(self.call("session")["bt_traffic"]["total"], dict(received=0, sent=0))
         if os.name == "posix" and os.geteuid() != 0:
-            # A temporarily unreadable completed stream must not prevent another task loading.
+            # A completed stream is never opened while loading the task list or restoring its URL.
             healthy = self.call("tasks/add", dict(source=dict(source, url=url + "2"), paused=True))
             self.stop()
             original = path.stat().st_mode
@@ -291,10 +600,10 @@ class NativeTest(LoopbackApi):
                 path.chmod(0)
                 self.port = self.launch()
                 views = {tuple(row["task_id"]): row["view"] for row in self.call("tasks")}
-                self.assertTrue(views[tuple(first["task_id"])]["recovery_blocked"])
+                self.assertFalse(views[tuple(first["task_id"])]["recovery_blocked"])
                 self.assertFalse(views[tuple(healthy["task_id"])]["recovery_blocked"])
-                self.assertTrue(self.call("tasks/detail", key)["view"]["recovery_blocked"])
-                self.call("tasks/restore", dict(key, source={"kind": "http", "url": url}), code=5)
+                self.assertEqual(self.call("tasks/detail", key)["view"]["task"]["verified"], len(PAYLOAD))
+                self.assertEqual(self.call("tasks/detail", key)["state"], "Completed")
                 self.command({"Purge": healthy["task_id"]})
                 self.stop()
             finally:
@@ -303,6 +612,7 @@ class NativeTest(LoopbackApi):
             restored = self.call("tasks/detail", key)
             self.assertFalse(restored["view"]["recovery_blocked"])
             self.assertEqual(restored["state"], "Completed")
+            self.assertEqual(restored["session_body"], {"download": 0})
             self.assertEqual(path.read_bytes(), PAYLOAD)
         self.command({"Purge": first["task_id"]})
         self.assertFalse(path.exists())
@@ -401,7 +711,9 @@ class NativeTest(LoopbackApi):
             send(b"\x14\1d8:msg_typei1e5:piecei0e10:total_sizei" + size + b"ee" + info)
             wait_for("AwaitingLayout")
         path = self.root / "x"
-        self.call("bt/bind", dict(key, outputs=[str(path)], torrent_path=str(self.root / "x.torrent")))
+        query = dict(key, uri=uri, directory=str(self.root))
+        layout = self.call("bt/layout", query)
+        self.assertTrue(path.samefile(layout["outputs"][0]))
         with listener.accept()[0] as conn:
             receive, send = handshake(conn, False)
             self.assertEqual(receive(), b"\x05\0")
@@ -452,13 +764,12 @@ class NativeTest(LoopbackApi):
         self.assertEqual(traffic["peer_tcp"], peer)
         self.assertEqual(traffic["body"], dict(received=len(payload), sent=len(payload)))
         self.assertEqual(traffic["total"], {k: tracker[k] + peer[k] for k in tracker})
-        # Committed paths require both the original source and the verified archive.
-        query = dict(key, uri=uri, directory=str(self.root), torrent_path=str(self.root / "x.torrent"))
-        self.assertEqual(self.call("bt/files", query)["outputs"], [str(path)])
-        self.call("bt/files", dict(query, uri=uri + "&dn=other"), code=5)
-        self.call("bt/files", dict(query, directory=str(self.root / "other")), code=5)
-        self.call("bt/files", dict(query, uri=None), code=3)
-        self.assertNotIn("outputs", self.call("bt/files", {"torrent_path": query["torrent_path"]}))
+        # 已提交的输出只能按原始磁链和保存目录查回，无需私有种子副本。
+        self.assertEqual(self.call("bt/layout", query), layout)
+        self.call("bt/layout", dict(query, uri=uri + "&dn=other"), code=5)
+        self.call("bt/layout", dict(query, directory=str(self.root / "other")), code=5)
+        self.call("bt/layout", dict(query, uri=None), code=3)
+        self.assertFalse(list(self.root.glob("*.torrent")))
 
     def test_tracker_health_uses_announces_and_never_exposes_addresses(self):
         requests = []
@@ -509,31 +820,251 @@ class NativeTest(LoopbackApi):
             self.assertNotIn(sensitive, json.dumps(states))
         self.command({"Remove": key["task_id"]})
 
+    def test_import_without_original_and_loss_of_acknowledgement(self):
+        # 超过普通 JSON 上限的原件仅在预览时由本机读取。无关外层字段不得进入交换内容。
+        self.stop()
+        self.config["start_offline"] = True
+        self.port = self.launch()
+        root = self.root.resolve()
+        path = root / "preview.torrent"
+        info = (b"d5:filesld6:lengthi2e4:pathl1:aeed6:lengthi2e4:pathl1:beee"
+                b"4:name1:x12:piece lengthi4e6:pieces20:" + hashlib.sha1(b"XYab").digest() + b"e")
+        data = b"d7:comment4194304:" + b"z" * 4194304 + b"4:info" + info + b"e"
+        path.write_bytes(data)
+        preview = self.call("bt/preview", dict(torrent_path=str(path)))
+        self.assertEqual(preview["fingerprint"], hashlib.sha256(data).hexdigest())
+        path.rename(root / "user-owned.torrent")
+        source = dict(kind="imported_torrent", request=hashlib.sha256(b"request").hexdigest(),
+                      fingerprint=preview["fingerprint"], directory=str(root), name="x", selected=[0, 1])
+        self.assertIsNone(self.call("tasks/lookup", dict(source=source)))
+        self.call("tasks/add", dict(source=dict(source, fingerprint="0"*64), paused=True), code=5)
+        self.assertFalse((root / "x").exists())
+        first = self.call("tasks/add", dict(source=source, paused=True))
+        self.stop()
+        self.port = self.launch()
+        self.assertEqual(self.call("tasks/lookup", dict(source=source)), first)
+        self.assertEqual(self.call("tasks/add", dict(source=dict(source, selected=[1]))), first)
+        task_id = first["task_id"]
+        self.assertEqual(self.call("bt/outputs", dict(task_id=task_id)), first)
+        self.assertTrue(self.call("tasks/detail", dict(task_id=task_id))["view"]["task"]["paused"])
+        display = self.call("tasks/inspect", dict(task_id=task_id))["display"]
+        self.assertEqual(display["verified_bytes"], [0, 0])
+        a, b = map(Path, first["outputs"])
+        self.assertTrue(a.samefile(root / "x" / "a") and b.samefile(root / "x" / "b"))
+        parts, = a.parent.glob(".*.parts")
+        revision = first["layout_revision"]
+        same = dict(task=task_id, outputs=first["outputs"], expected=revision)
+        self.command({"SelectBt": same})
+        self.assertEqual(self.call("bt/outputs", dict(task_id=task_id)), first)
+        self.command({"SelectBt": dict(task=task_id, outputs=[None, str(b)], expected=revision)})
+        current = self.call("bt/outputs", dict(task_id=task_id))
+        self.assertNotEqual(current["layout_revision"], revision)
+        display = self.call("tasks/inspect", dict(task_id=task_id))["display"]
+        self.assertEqual(display["verified_bytes"], [None, 0])
+        self.call("commands", {"command": {"SelectBt": same}}, code=5)
+        self.assertEqual(self.call("bt/outputs", dict(task_id=task_id)), current)
+        own = [a, b, parts, a.parent, root, root / "user-owned.torrent"]
+        self.assertEqual(self.call("tasks/owned", dict(paths=list(map(str, own)))), [True]*5+[False])
+        self.assertEqual(self.call("tasks/lookup", dict(source=source))["outputs"], [None, str(b)])
+        self.command({"Purge": task_id})
+        self.assertFalse(any(p.exists() for p in (a, b, parts, a.parent)))
+        self.assertTrue((root / "user-owned.torrent").exists())
+        self.assertIsNone(self.call("tasks/lookup", dict(source=source)))
+        self.assertEqual(self.call("tasks/owned", dict(paths=[str(root)])), [False])
+        # 本任务独占的根不能当成另一个任务的父目录，用户后来放入的内容也不能被递归清除。
+        self.call("bt/preview", dict(torrent_path=str(root / "user-owned.torrent")))
+        second = self.call("tasks/add", dict(source=source, paused=True))
+        other = Path(second["outputs"][0]).parent / "user.txt"
+        other.write_text("keep")
+        nested = dict(kind="http", url="http://127.0.0.1:45550/file", output=str(other.parent / "other"))
+        self.call("tasks/add", dict(source=nested, paused=True), code=5)
+        self.assertFalse((other.parent / "other").exists())
+        self.command({"Purge": second["task_id"]})
+        self.assertEqual(other.read_text(), "keep")
+        self.assertFalse(Path(second["outputs"][0]).exists())
+
+    def test_ed2k_distinct_sources_share_content_but_not_output(self):
+        link = "ed2k://|file|a.bin|1|BDE52CB31DE33E46245E05FBDBD6FB24|/"
+        first = dict(kind="ed2k", link=link, output=str(self.root / "a.bin"))
+        second = dict(first, link=link+"|sources,127.0.0.1:65432|/")
+        a, b = [self.call("tasks/add", dict(source=s, paused=True)) for s in [first, second]]
+        self.assertNotEqual(a["task_id"], b["task_id"])
+        self.assertEqual([Path(x["output"]).name for x in [a, b]], ["a.bin", "a（1）.bin"])
+        self.stop()
+        self.port = self.launch()
+        for receipt, source in [(a, first), (b, second)]:
+            self.assertEqual(self.call("tasks/lookup", dict(source=source)), receipt)
+            detail = self.call("tasks/detail", dict(task_id=receipt["task_id"]))
+            self.assertEqual(detail["output"], receipt["output"])
+            self.assertTrue(detail["view"]["task"]["paused"])
+
     def test_bt_selection_is_persistent_and_keeps_full_piece_file(self):
         info = (b"d5:filesld6:lengthi2e4:pathl1:aeed6:lengthi2e4:pathl1:beee"
                 b"4:name1:x12:piece lengthi4e6:pieces20:" + hashlib.sha1(b"XYab").digest() + b"e")
         torrent = self.root / "cross.torrent"
         torrent.write_bytes(b"d4:info" + info + b"e")
         uri = "magnet:?xt=urn:btih:" + hashlib.sha1(info).hexdigest() + "&so=1"
-        files = self.call("bt/files", dict(torrent_path=str(torrent), uri=uri))["files"]
-        self.assertEqual([(f["file_id"], f["selected"]) for f in files], [(0, False), (1, True)])
-        a, b = self.root / "a", self.root / "b"
-        source = dict(kind="torrent", torrent_path=str(torrent), outputs=[None, str(b)])
-        key = self.call("tasks/add", dict(source=source, paused=True))
+        source = self.import_source(torrent, selected=[1])
+        receipt = self.call("tasks/add", dict(source=source, paused=True))
+        key = dict(task_id=receipt["task_id"])
+        self.assertIsNone(receipt["outputs"][0])
+        b = Path(receipt["outputs"][1])
+        a = b.with_name("a")
         self.assertFalse(a.exists())
         self.assertTrue(b.exists())
-        parts, = self.root.glob(".*.parts")
-        source["outputs"][0] = str(a)
-        self.command({"SelectBt": dict(task=key["task_id"], outputs=source["outputs"])})
+        parts, = b.parent.glob(".*.parts")
+        self.command({"SelectBt": dict(task=key["task_id"], expected=receipt["layout_revision"],
+                                       outputs=[str(a), str(b)])})
         self.assertTrue(a.exists())
         self.assertTrue(parts.exists())
         self.stop()
+        torrent.unlink()
+        self.config["start_offline"] = True
         self.port = self.launch()
-        self.call("tasks/restore", dict(key, source=source))
         self.assertEqual(self.call("tasks/detail", key)["view"]["task"]["selected_size"], 4)
         self.command({"Remove": key["task_id"]})
-        self.assertFalse(parts.exists())
+        self.assertTrue(parts.is_file())
         self.assertTrue(a.exists() and b.exists())
+        # 仅保留交换元数据，按新磁链的 so 重新计算选择，原目录有文件时只给根目录编号。
+        self.stop()
+        self.port = self.launch()
+        magnet = dict(kind="public_magnet", uri=uri, directory=str(self.root))
+        second = self.call("tasks/add", dict(source=magnet, paused=True))
+        query = dict(second, uri=uri, directory=str(self.root))
+        layout = self.call("bt/layout", query)
+        self.assertEqual([(f["file_id"], f["selected"]) for f in layout["files"]], [(0, False), (1, True)])
+        self.assertIsNone(layout["outputs"][0])
+        self.assertEqual(Path(layout["outputs"][1]).parent.name, "x（1）")
+        self.assertEqual(self.call("bt/layout", query), layout)
+        self.assertFalse(list(self.root.rglob("*.torrent")))
+        self.command({"Purge": second["task_id"]})
+        self.assertTrue(all(p.is_file() for p in (a, b, parts)))
+
+    def test_selection_uses_real_ids_numbered_root_and_revision_without_torrent(self):
+        # 只选嵌套目录之外的文件。改选要创建新目录，不能覆盖现有内容或占用未编号的根。
+        (self.root / "x").mkdir()
+        info = (b"d5:filesld6:lengthi2e4:pathl1:aeed6:lengthi2e4:pathl3:sub1:beee"
+                b"4:name1:x12:piece lengthi4e6:pieces20:" + hashlib.sha1(b"XYab").digest() + b"e")
+        torrent = self.root / "selection.torrent"
+        torrent.write_bytes(b"d4:info" + info + b"e")
+        receipt = self.call("tasks/add", dict(source=self.import_source(torrent, selected=[0]), paused=True))
+        torrent.unlink()
+        key = dict(task_id=receipt["task_id"])
+        root = Path(receipt["outputs"][0]).parent
+        self.assertEqual(root.name, "x（1）")
+        self.assertFalse((root / "sub").exists())
+        self.command({"Priority": [key["task_id"], 2]})
+        initial = self.call("bt/selection", key)
+        self.assertEqual(initial["task_id"], key["task_id"])
+        self.assertEqual([(f["file_id"], f["selected"]) for f in initial["files"]], [(0, True), (1, False)])
+        self.assertEqual(initial["files"][1]["path"][-2:], ["sub", "b"])
+        update = dict(key, expected=initial["layout_revision"])
+        for invalid in ([], [1, 1], [2]):
+            self.call("bt/selection/update", dict(update, selected=invalid), code=3)
+        self.call("bt/selection/update", dict(update, selected=[0]))
+        self.assertEqual(self.call("bt/selection", key), initial)
+        (root / "sub").mkdir()
+        self.call("bt/selection/update", dict(update, selected=[1]), code=5)
+        self.assertEqual(self.call("bt/selection", key), initial)
+        (root / "sub").rmdir()
+        self.assertIsNone(self.call("bt/selection/update", dict(update, selected=[1])))
+        self.call("bt/selection/update", dict(update, selected=[0]), code=5)
+        self.stop()
+        self.config["start_offline"] = True
+        self.port = self.launch()
+        detail = self.call("tasks/inspect", key)
+        self.assertEqual(detail["view"]["priority"], 2)
+        self.assertEqual(detail["display"]["verified_bytes"], [None, 0])
+        self.assertTrue((root / "sub" / "b").samefile(Path(detail["display"]["outputs"][1])))
+        self.assertTrue((root / "a").exists())
+        self.assertNotEqual(self.call("bt/selection", key)["layout_revision"], update["expected"])
+        self.command({"Purge": key["task_id"]})
+        self.assertFalse(root.exists())
+        self.assertTrue((self.root / "x").is_dir())
+
+    def test_bt_many_outputs_and_parts_survive_restart(self):
+        # A single piece spans all files. Rapid creation can give distinct files
+        # identical creation timestamps on Windows, including the private .parts.
+        names = [f"f{i:02}" for i in range(32)]
+        entries = b"".join(b"d6:lengthi1e4:pathl3:" + name.encode() + b"ee" for name in names)
+        info = (b"d5:filesl" + entries + b"e4:name1:x12:piece lengthi32e6:pieces20:"
+                + hashlib.sha1(bytes(range(32))).digest() + b"e")
+        torrent = self.root / "many.torrent"
+        torrent.write_bytes(b"d4:info" + info + b"e")
+        source = self.import_source(torrent)
+        receipt = self.call("tasks/add", dict(source=source, paused=True))
+        key = dict(task_id=receipt["task_id"])
+        outputs = list(map(Path, receipt["outputs"]))
+        self.assertEqual([p.name for p in outputs], names)
+        parts, = outputs[0].parent.glob(".*.parts")
+        self.assertTrue(all(p.is_file() and p.stat().st_size == 0 for p in [*outputs, parts]))
+        self.stop()
+        self.port = self.launch()
+        self.assertEqual(self.call("tasks/detail", key)["view"]["task"]["selected_size"], len(outputs))
+        self.command({"Remove": key["task_id"]})
+        self.assertTrue(parts.is_file())
+        self.assertTrue(all(p.is_file() for p in outputs))
+
+    def test_offline_restart_and_resume_do_not_touch_missing_outputs(self):
+        # A missing output and an unavailable parent must both be invisible to DB-only startup.
+        directory = self.root / "held"
+        directory.mkdir()
+        key = self.call("tasks/add", dict(source=dict(
+            kind="ed2k", link="ed2k://|file|held|1|BDE52CB31DE33E46245E05FBDBD6FB24|/",
+            output=str(directory / "held")), paused=True))
+        task = dict(task_id=key["task_id"])
+        output = Path(self.call("tasks/detail", task)["output"])
+        self.stop()
+        output.unlink()
+        self.config.update(start_offline=True)
+        for missing_parent in (False, True):
+            if missing_parent:
+                directory.rmdir()
+            self.port = self.launch()
+            events = []
+            self.assertEqual(len(self.call("tasks", diagnostics=events)), 1)
+            self.command({"Resume": {"Task": task["task_id"]}})
+            view = self.call("tasks/detail", task, diagnostics=events)["view"]
+            self.assertFalse(view["recovery_blocked"])
+            self.assertFalse(view["task"]["paused"])
+            self.assertEqual(events, [])
+            self.stop()
+            self.assertFalse(output.exists())
+            self.assertEqual(directory.exists(), not missing_parent)
+
+    def test_purge_logs_unsafe_output_but_still_emits_removal_and_releases_other_paths(self):
+        info = (b"d5:filesld6:lengthi2e4:pathl1:aeed6:lengthi2e4:pathl1:beee"
+                b"4:name1:x12:piece lengthi4e6:pieces20:" + hashlib.sha1(b"XYab").digest() + b"e")
+        torrent = self.root / "purge.torrent"
+        torrent.write_bytes(b"d4:info" + info + b"e")
+        source = self.import_source(torrent)
+        receipt = self.call("tasks/add", dict(source=source, paused=True))
+        task_id = receipt["task_id"]
+        key = dict(task_id=task_id)
+        a, b = map(Path, receipt["outputs"])
+        parts, = a.parent.glob(".*.parts")
+        a.unlink()
+        a.mkdir()
+        personal = a / "private.txt"
+        personal.write_bytes(b"external")
+        cursor = self.call("tasks/changes", {})["cursor"]
+        events = []
+        self.command({"Purge": task_id}, diagnostics=events)
+        self.assertTrue(any(e["op"] == "remove_unsafe_path" for e in events), events)
+        self.assertNotIn(str(self.root), json.dumps(events))
+        self.assertNotIn("private.txt", json.dumps(events))
+        self.assertEqual(personal.read_bytes(), b"external")
+        self.assertFalse(b.exists() or parts.exists())
+        changed = self.call("tasks/changes", dict(cursor=cursor))
+        self.assertEqual(changed["task_ids"], [task_id])
+        self.assertIsNone(self.call("tasks/detail", key))
+        self.assertIsNone(self.call("tasks/lookup", dict(source=source)))
+        self.assertEqual(self.call("tasks"), [])
+        self.assertEqual(self.call("tasks/owned", dict(paths=[str(a)])), [False])
+        self.stop()
+        self.port = self.launch()
+        self.assertEqual(self.call("tasks"), [])
+        self.assertEqual(personal.read_bytes(), b"external")
 
     def test_storage_error_reaches_host_once_without_names_or_links(self):
         events = []
@@ -578,21 +1109,88 @@ class NativeTest(LoopbackApi):
         self.assertTrue(output.is_file())
         self.command({"Purge": key["task_id"]})
 
+    @unittest.skipIf(os.name == "posix" and os.geteuid() == 0, "root bypasses directory permissions")
+    def test_purge_with_inaccessible_file_logs_once_and_never_retries(self):
+        directory = self.root / "protected"
+        directory.mkdir()
+        request = dict(link="http://127.0.0.1:45550/private.bin", directory=str(directory), paused=True)
+        entry = self.call("tasks/add", request)
+        path = Path(entry["output"])
+        task_id = entry["task_id"]
+        cursor = self.call("tasks/changes", {})["cursor"]
+        events = []
+        with ExitStack() as stack:
+            if os.name == "nt":
+                # A normal Windows file handle permits reads and writes, but not deletion.
+                stack.enter_context(path.open("rb"))
+            else:
+                directory.chmod(0o500)
+                stack.callback(directory.chmod, 0o700)
+            self.command({"Purge": task_id}, diagnostics=events)
+            self.assertTrue(path.is_file())
+        event, = events
+        self.assertEqual(event["op"], "remove")
+        self.assertNotIn("private.bin", json.dumps(events))
+        self.assertNotIn(str(directory), json.dumps(events))
+        self.assertEqual(self.call("tasks/changes", dict(cursor=cursor))["task_ids"], [task_id])
+        self.assertIsNone(self.call("tasks/inspect", dict(task_id=task_id)))
+        self.assertEqual(self.call("tasks/owned", dict(paths=[str(path)])), [False])
+        self.stop()
+        self.port = self.launch()
+        again = []
+        self.assertEqual(self.call("tasks/list", {}, diagnostics=again), [])
+        self.assertEqual(again, [])
+        self.assertTrue(path.exists())
+        self.assertEqual(Path(self.call("tasks/add", request)["output"]).name, "private（1）.bin")
+
+    def test_global_sharing_preserves_manual_stop_and_list_state(self):
+        self.stop()
+        self.config["start_offline"] = True
+        self.port = self.launch()
+        self.assertTrue(self.call("session")["sharing_enabled"])
+        self.command({"GlobalSharing": False})
+        sources = [
+            dict(kind="public_magnet", directory=str(self.root),
+                 uri="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"),
+            dict(kind="ed2k", link="ed2k://|file|a|1|BDE52CB31DE33E46245E05FBDBD6FB24|/",
+                 output=str(self.root / "a")),
+        ]
+        bt, ed = [dict(task_id=self.call("tasks/add", dict(source=source, paused=True))["task_id"]) for source in sources]
+        self.command({"Sharing": [bt["task_id"], False]})
+        self.stop()
+        self.port = self.launch()
+        self.assertFalse(self.call("session")["sharing_enabled"])
+        rows = self.call("tasks")
+        self.assertEqual([row["task_id"] for row in rows], [bt["task_id"], ed["task_id"]])
+        for row, manual in zip(rows, [True, False]):
+            self.assertTrue(row["view"]["task"]["paused"])
+            self.assertNotIn(row["state"], ("AwaitingSource", "Failed"))
+            self.assertNotIn("connections", row)
+            self.assertNotIn("session_body", row)
+            self.assertEqual(row["view"]["task"]["share"], "Stopped")
+            self.assertEqual(row["view"]["task"]["manual_stop"], manual)
+        self.command({"GlobalSharing": True})
+        self.assertEqual(self.call("tasks/detail", bt)["view"]["task"]["share"], "Stopped")
+        self.assertEqual(self.call("tasks/detail", ed)["view"]["task"]["share"], "Paused")
+        self.assertEqual(self.call("tasks/detail", bt)["session_body"], {"download": 0, "upload": 0})
+
     def test_p2p_tasks(self):
         pieces = hashlib.sha1(b"x").digest()
         info = b"d6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:" + pieces + b"e"
         torrent = self.root / "sample.torrent"
         torrent.write_bytes(b"d4:info" + info + b"e")
-        self.assertTrue(self.call("bt/files", {"torrent_path": str(torrent)})["v1"])
         sources = [
-            dict(kind="torrent", torrent_path=str(torrent), outputs=[str(self.root / "x")]),
+            self.import_source(torrent),
             dict(kind="public_magnet", directory=str(self.root),
                  uri="magnet:?xt=urn:btih:" + hashlib.sha1(info).hexdigest()),
             dict(kind="ed2k", link="ed2k://|file|a|1|BDE52CB31DE33E46245E05FBDBD6FB24|/",
                  output=str(self.root / "a")),
         ]
         for source in sources:
+            self.assertIsNone(self.call("tasks/lookup", dict(source=source)))
             key = self.call("tasks/add", dict(source=source, paused=True))
+            self.assertEqual(self.call("tasks/lookup", dict(source=source)), key)
+            key = dict(task_id=key["task_id"])
             view = self.call("tasks/detail", key)["view"]
             self.assertTrue(view["task"]["paused"])
             self.assertEqual(view["task"]["policy"], "Unlimited")

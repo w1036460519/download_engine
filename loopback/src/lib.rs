@@ -1,12 +1,15 @@
-//! 仅监听本机的 HTTP/1.1 JSON 接口。认证通过后才分配请求体和执行同步业务。
+//! 仅监听本机的 HTTP/1.1 管理接口。认证通过后才分配请求体、执行同步业务或订阅事件。
 #![forbid(unsafe_code)]
 
+mod events;
+
+use events::Events;
 use std::{io, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpListener,
     runtime::{Builder, Runtime},
-    sync::Semaphore,
+    sync::{Semaphore, watch},
     time::{sleep, timeout},
 };
 
@@ -23,6 +26,7 @@ struct Endpoint {
     /// 包括 Bearer 前缀。请求头可能含凭证，拒绝请求时也不能整段记录。
     authorization: String,
     handler: Arc<Handler>,
+    events: Option<Events>,
 }
 
 /// 持有本机监听器。销毁时停止接收新请求，等待已开始的同步处理结束。
@@ -41,6 +45,20 @@ impl Listener {
         token: String,
         handler: impl Fn(&str, &str, &[u8]) -> Vec<u8> + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        Self::bind(token, Arc::new(handler), None)
+    }
+
+    /// 除普通管理请求外，经相同鉴权的 GET /v1/tasks/events 可订阅任务变更。
+    /// 订阅仅在本监听器存活期间有效，热重启后宿主须向新端口重新订阅。
+    pub fn start_with_events(
+        token: String,
+        handler: impl Fn(&str, &str, &[u8]) -> Vec<u8> + Send + Sync + 'static,
+        events: watch::Receiver<()>,
+    ) -> io::Result<Self> {
+        Self::bind(token, Arc::new(handler), Some(Events::new(events)))
+    }
+
+    fn bind(token: String, handler: Arc<Handler>, events: Option<Events>) -> io::Result<Self> {
         if token.is_empty() || !token.bytes().all(|c| c.is_ascii_graphic()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -53,7 +71,8 @@ impl Listener {
         let endpoint = Arc::new(Endpoint {
             authority: address.to_string(),
             authorization: format!("Bearer {token}"),
-            handler: Arc::new(handler),
+            handler,
+            events,
         });
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
@@ -235,6 +254,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 Err(_) | Ok(Ok(None)) => break,
                 Ok(Err(status)) => (status, Vec::new(), true),
                 Ok(Ok(Some(request))) => {
+                    if request.method == "GET"
+                        && request.path == "/v1/tasks/events"
+                        && let Some(events) = &endpoint.events
+                    {
+                        // 长连接独占当前 HTTP 流，不占用同步业务线程。
+                        return events.serve(&mut stream).await;
+                    }
                     let handler = endpoint.handler.clone();
                     // 解析种子和等待下载暂停都可能耗时，不能让这些请求堵住其他连接的心跳。
                     let response = tokio::task::spawn_blocking(move || {
@@ -289,6 +315,7 @@ mod tests {
         let endpoint = Endpoint {
             authority: "127.0.0.1:1234".into(),
             authorization: "Bearer secret".into(),
+            events: None,
             handler: Arc::new(|method, path, body| {
                 format!("{method} {path} {}", String::from_utf8_lossy(body)).into_bytes()
             }),

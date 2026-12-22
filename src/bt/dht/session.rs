@@ -2,6 +2,7 @@
 use super::{Core, Failure, Id, Node, Owner, Result, Swarm};
 use crate::{
     Download, Share, Snapshot,
+    backoff::DHT_LOOKUP,
     bt::{
         BtError, Metadata, Peer, Task,
         discovery::{Grant, Source},
@@ -30,7 +31,7 @@ pub struct Session {
     target: Id,                              // v2 仅在网络寻址时截短
     grant: CancellationToken,                // 端口或会话关闭后撤销
     next: Instant,                           // 查找或退避期限
-    failures: u32,                           // 连续失败轮数
+    failures: u8,                            // 连续失败轮数
     awaiting_share: bool,                    // 上轮仅查找，首次允许分享后可提前取得新令牌并发布
     pub(in crate::bt) candidates: Vec<Peer>, // 单来源磁力过渡和联合发现共用同一轮候选
 }
@@ -176,8 +177,7 @@ impl Session {
                 Err(Failure::Cancelled) => continue,
                 Err(e) => {
                     self.awaiting_share = false;
-                    self.next = Instant::now() + Duration::from_secs(15 << self.failures.min(6));
-                    self.failures = self.failures.saturating_add(1);
+                    self.next = Instant::now() + DHT_LOOKUP.failed(&mut self.failures);
                     return Err(e);
                 }
                 Ok(report) => return Ok(report),
@@ -225,7 +225,7 @@ impl Session {
                         source: Source::Dht(self.swarm),
                         referral: None,
                         remote: None,
-                        until: self.next,
+                        until: Some(self.next),
                         session: self.grant.clone(),
                         allow: core.settings.peer.clone(),
                     },

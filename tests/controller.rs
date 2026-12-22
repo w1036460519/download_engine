@@ -501,6 +501,59 @@ async fn stop_sharing_withdraws_queued_uploads_and_waits_only_for_active_upload(
 }
 
 #[tokio::test]
+async fn global_sharing_drains_uploads_and_keeps_task_intent_and_downloads() {
+    let (h, worker) = start(1, 1);
+    let bt = task(&h, Bt, "bt").await;
+    let ed = task(&h, Ed2k, "ed").await;
+    let d = h.download_ready(bt).await.unwrap();
+    h.verified(&d, 0..4).await.unwrap();
+    let up = h.upload_ready(bt, 0..1).await.unwrap();
+    let mut queued = Box::pin(h.upload_ready(bt, 1..2));
+    pending(queued.as_mut()).await;
+    let stop = h.submit(GlobalSharing(false)).await.unwrap();
+    assert_eq!(queued.await.err(), Some(Error::SharingStopped));
+    assert_eq!(stop.phase(), Phase::Draining);
+    assert!(up.is_cancelled());
+    drop(up);
+    stop.wait().await.unwrap();
+    assert!(!d.is_cancelled());
+    assert!(!h.management().session().await.unwrap().sharing_enabled);
+    let added = task(&h, Ed2k, "new").await;
+    for id in [bt, ed, added] {
+        let snapshot = h.snapshot(id).await.unwrap().task;
+        assert_eq!(snapshot.share, Share::Stopped);
+        assert!(!snapshot.manual_stop);
+    }
+    h.submit(Sharing(ed, false))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    h.submit(Sharing(bt, true))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        h.upload_ready(bt, 0..1).await.err(),
+        Some(Error::SharingStopped)
+    );
+    h.submit(GlobalSharing(true))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(h.snapshot(ed).await.unwrap().task.share, Share::Stopped);
+    assert_eq!(h.snapshot(added).await.unwrap().task.share, Share::Waiting);
+    drop(h.upload_ready(bt, 0..1).await.unwrap());
+    drop(d);
+    finish(h, worker).await;
+}
+
+#[tokio::test]
 async fn expired_operation_never_reexecutes_and_retained_receipt_is_stable() {
     let (h, w) = start(1, 1);
     let old = h.submit(add(Bt, "first")).await.unwrap();
@@ -659,6 +712,7 @@ async fn service_time_excludes_downloading_gates_manual_stop_and_offline() {
         (Pause(Task(id)), Resume(Task(id))),
         (Pause(Protocol(Bt)), Resume(Protocol(Bt))),
         (Sharing(id, false), Sharing(id, true)),
+        (GlobalSharing(false), GlobalSharing(true)),
     ] {
         h.submit(pause).await.unwrap().wait().await.unwrap();
         advance(Duration::from_secs(30)).await;

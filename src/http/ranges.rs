@@ -3,7 +3,7 @@ use super::{
     ChannelLease, Client, Evidence, Get, HttpError, Lease, NetworkError, Result, Transfer, Url,
     Wire,
     exchange::wait_enabled,
-    fingerprint,
+    representation_digest,
     wire::{Body, Framing},
 };
 use crate::{storage::Unit, transfer::RequestLease};
@@ -105,7 +105,7 @@ impl<'a> Plan<'a> {
                     200 => {
                         return Ok(Reply::Replace(
                             (channel.clone(), wire),
-                            head.body(None, fingerprint(self.url))?,
+                            head.body(None, representation_digest(self.url))?,
                         ));
                     }
                     416 => return Ok(Reply::Restart),
@@ -136,7 +136,7 @@ impl<'a> Plan<'a> {
             range,
             sha256: Sha256::digest(&block.bytes).into(),
             evidence: Evidence::Http {
-                representation: fingerprint(self.url),
+                representation: representation_digest(self.url),
                 strong_etag: self.tag.to_owned(),
             },
         });

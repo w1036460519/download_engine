@@ -12,6 +12,21 @@ pub(super) struct Stream {
     pub error: Option<NetworkError>,
     pub fallback: bool,
 }
+
+impl Stream {
+    // 与 Network::connections 的可见条件一致。尚在拨号、或已被撤销的流不改变连接详情。
+    fn visible(&self) -> bool {
+        self.connection.is_some() && !self.cancel.is_cancelled()
+    }
+
+    pub(super) fn cancel_bound(&self, activity: &crate::bandwidth::Activity) {
+        if self.visible() {
+            activity.task(self.source.task);
+        }
+        self.cancel.cancel();
+    }
+}
+
 pub(super) struct Pending {
     pub exclusive: bool,
     pub callback_wait: bool, // 原生回调信令，实际 TCP 对端在握手时核对
@@ -61,7 +76,9 @@ pub(super) struct Grant {
 impl Drop for Grant {
     fn drop(&mut self) {
         let mut state = self.net.inner.lock().unwrap();
-        state.streams.remove(&self.id);
+        if state.streams.remove(&self.id).is_some_and(|u| u.visible()) {
+            state.activity.task(self.source.task);
+        }
         // 换网、撤权或关闭时来源表可能已先行清空。
         if let Some(b) = state.sources.get_mut(&self.source) {
             b.channels -= 1;
@@ -168,6 +185,7 @@ impl ChannelLease {
             return Err(NetworkError::Stale);
         }
         stream.connection = Some(id);
+        s.activity.task(self.slot.source.task);
         Ok(())
     }
 
@@ -473,7 +491,7 @@ impl State {
 
     pub(super) fn cancel_where(&mut self, matches: impl Fn(&Stream) -> bool) {
         for u in self.streams.values().filter(|u| matches(u)) {
-            u.cancel.cancel();
+            u.cancel_bound(&self.activity);
         }
         self.reap();
     }
@@ -546,7 +564,7 @@ impl State {
                 p.cancel.cancel();
                 if let Some(binding) = self.sources.get_mut(&p.source) {
                     binding.stats.elapsed = p.started.elapsed();
-                    binding.failures.retain(|route, _| route.path != p.path);
+                    binding.cooldowns.retain(|route, _| route.path != p.path);
                 }
             } else if p.connection != id {
                 p.cancel.cancel();
@@ -565,6 +583,7 @@ impl State {
                 u.attempt = None;
                 if capacity > 0 && !u.cancel.is_cancelled() {
                     u.connection = Some(id);
+                    self.activity.task(u.source.task);
                     u.error = None;
                     capacity -= 1;
                 }

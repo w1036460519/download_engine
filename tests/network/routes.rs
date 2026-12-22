@@ -185,10 +185,11 @@ async fn timeout_backs_off_only_the_failed_address_without_spending_an_extra_tok
     assert!(d.call(0).cancel.is_cancelled());
     drop(a);
     let b = channel(&h, src).await;
-    assert!(matches!(
+    let until = Instant::now() + limits().retry;
+    assert_eq!(
         b.connect(d.clone(), None).await,
-        Err(NetworkError::RetryAt(_))
-    ));
+        Err(NetworkError::RetryAt(until))
+    );
     assert_eq!(d.count(), 1);
     let mut replacement = spec(Ed2k, 1);
     replacement.routes[0].address = addr(2);

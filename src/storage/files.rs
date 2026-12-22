@@ -1,68 +1,24 @@
 //! 文件同步和复核始终在数据库事务外执行。只访问任务明确提供的单个普通文件。
-use super::{Checkpoint, StorageResult};
+use super::{Checkpoint, RecoveryBlock, RecoveryError, StorageResult};
 use crate::Error;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
-#[derive(Serialize, Deserialize, Eq, PartialEq, Clone, Debug)]
-pub(crate) struct Identity {
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    birth: Option<SystemTime>,
-}
-
-impl Identity {
-    pub(super) fn of(meta: &Metadata) -> Result<Self, Error> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        if !meta.is_file() {
-            return Err(Error::FileChanged);
+/// 只允许读写登记路径下的普通文件。卷离线时保留断点，避免将整卷不可达当作文件丢失。
+pub(super) fn checked_metadata(path: &Path) -> Result<Metadata, Error> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(meta),
+        Ok(_) => Err(Error::FileChanged),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            canonical(path)?;
+            super::diagnostics::report("metadata", path, &e, None, false);
+            Err(Error::FileChanged)
         }
-        let birth = meta.created().ok();
-        #[cfg(not(unix))]
-        if birth.is_none() {
-            return Err(Error::Unsupported);
-        }
-        Ok(Self {
-            #[cfg(unix)]
-            device: meta.dev(),
-            #[cfg(unix)]
-            inode: meta.ino(),
-            birth,
-        })
-    }
-
-    pub fn inspect(path: &Path) -> Result<Option<Self>, Error> {
-        metadata(path)?.as_ref().map(Self::of).transpose()
-    }
-
-    pub fn matches(&self, path: &Path) -> Result<bool, Error> {
-        Ok(Self::inspect(path)?.as_ref() == Some(self))
-    }
-
-    /// 已登记的输出文件复核。只有父目录可达时，文件缺失才足以撤销原有断点。
-    /// 卷离线时让恢复流程隔离该任务，保留证据，待下次启动重新核对。
-    pub(super) fn checked_metadata(&self, path: &Path) -> Result<Metadata, Error> {
-        let meta = match path.symlink_metadata() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                canonical(path)?;
-                super::diagnostics::report("metadata", path, &e, None, false);
-                return Err(Error::FileChanged);
-            }
-            other => other.storage("metadata", path)?,
-        };
-        if Self::of(&meta)? != *self {
-            return Err(Error::FileChanged);
-        }
-        Ok(meta)
+        Err(e) => Err(e).storage("metadata", path),
     }
 }
 
@@ -79,38 +35,48 @@ pub(super) fn occupied(path: &Path) -> Result<bool, Error> {
 
 pub(crate) struct Synced {
     pub block: Checkpoint,
-    pub(super) identity: Identity,
 }
 
 pub(crate) fn canonical(path: &Path) -> Result<PathBuf, Error> {
+    Ok(resolve_parent(path)?)
+}
+
+/// 在映射为公共 Storage 错误前区分暂时不可达的父目录与其它路径错误。
+pub(super) fn resolve_parent(path: &Path) -> Result<PathBuf, RecoveryError> {
     if !path.is_absolute() || path.to_str().is_none() {
-        return Err(Error::InvalidInput);
+        return Err(Error::InvalidInput.into());
     }
     let parent = path.parent().ok_or(Error::InvalidInput)?;
     let name = path.file_name().ok_or(Error::InvalidInput)?;
-    Ok(parent
-        .canonicalize()
-        .storage("resolve_parent", path)?
-        .join(name))
+    let root = parent.canonicalize().map_err(|e| {
+        super::diagnostics::report("resolve_parent", path, &e, None, false);
+        let reason = match e.kind() {
+            io::ErrorKind::NotFound
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::TimedOut => RecoveryBlock::DirectoryUnavailable,
+            _ => RecoveryBlock::Output,
+        };
+        RecoveryError::Blocked(reason)
+    })?;
+    Ok(root.join(name))
 }
 
 impl Checkpoint {
-    pub(crate) fn sync(mut self, database: &Identity) -> Result<Synced, Error> {
+    pub(crate) fn sync(mut self, database: &Path) -> Result<Synced, Error> {
         self.path = canonical(&self.path)?;
-        let identity = Identity::inspect(&self.path)?.ok_or(Error::FileChanged)?;
-        if &identity == database {
+        if self.path == database {
             return Err(Error::Conflict);
         }
-        self.verify(&identity, true)?;
+        self.verify(true)?;
         sync_parent(&self.path)?;
-        Ok(Synced {
-            block: self,
-            identity,
-        })
+        Ok(Synced { block: self })
     }
 
-    pub(super) fn verify(&self, identity: &Identity, sync: bool) -> Result<(), Error> {
-        identity.checked_metadata(&self.path)?;
+    pub(super) fn verify(&self, sync: bool) -> Result<(), Error> {
+        checked_metadata(&self.path)?;
         // Windows 的 FlushFileBuffers 要求 GENERIC_WRITE。恢复复核只读即可。
         let mut file = File::options()
             .read(true)
@@ -118,10 +84,7 @@ impl Checkpoint {
             .open(&self.path)
             .storage("open_checkpoint", &self.path)?;
         let before = file.metadata().storage("metadata", &self.path)?;
-        if Identity::of(&before)? != *identity
-            || before.len() < self.range.end
-            || self.range.is_empty()
-        {
+        if !before.is_file() || before.len() < self.range.end || self.range.is_empty() {
             return Err(Error::FileChanged);
         }
         if sync {
@@ -147,10 +110,12 @@ impl Checkpoint {
             digest.update(&buffer[..size]);
             left -= size as u64;
         }
-        let after = file.metadata().storage("metadata", &self.path)?;
+        let after = checked_metadata(&self.path)?;
         let actual: [u8; 32] = digest.finalize().into();
-        identity.checked_metadata(&self.path)?;
-        if actual != self.sha256 || before.modified().ok() != after.modified().ok() {
+        if actual != self.sha256
+            || before.len() != after.len()
+            || before.modified().ok() != after.modified().ok()
+        {
             return Err(Error::FileChanged);
         }
         Ok(())
@@ -186,35 +151,21 @@ fn directory_sync_result(result: io::Result<()>, path: &Path) -> Result<(), Erro
     }
 }
 
-/// 同文件系统发布。原子创建目标名，不覆盖已有目录项。恢复时允许两端同时指向原文件。
-pub(super) fn publish(source: &Path, destination: &Path, identity: &Identity) -> Result<(), Error> {
-    if source == destination {
-        return Err(Error::Conflict);
+/// 独占创建目标名。两端都存在的中断发布由恢复流程先按内容复核。
+pub(super) fn publish(source: &Path, destination: &Path) -> Result<(), Error> {
+    checked_metadata(source)?;
+    match fs::hard_link(source, destination) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(Error::Conflict),
+        other => other.storage("publish", destination)?,
     }
-    let src = Identity::inspect(source)?;
-    let dst = Identity::inspect(destination)?;
-    if src.as_ref().is_some_and(|current| current != identity) {
-        return Err(Error::FileChanged);
-    }
-    match dst {
-        Some(current) if current != *identity => return Err(Error::Conflict),
-        Some(_) => {}
-        None if src.is_none() => return Err(Error::FileChanged),
-        None => match fs::hard_link(source, destination) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(Error::Conflict),
-            other => other.storage("publish", destination)?,
-        },
-    }
+    finish_publish(source, destination)
+}
+
+pub(super) fn finish_publish(source: &Path, destination: &Path) -> Result<(), Error> {
     sync_parent(destination)?;
-    if !identity.matches(destination)? {
-        return Err(Error::FileChanged);
-    }
-    if src.is_some() {
-        if !identity.matches(source)? {
-            return Err(Error::FileChanged);
-        }
-        fs::remove_file(source).storage("remove", source)?;
-    }
+    checked_metadata(destination)?;
+    checked_metadata(source)?;
+    fs::remove_file(source).storage("remove", source)?;
     sync_parent(source)
 }
 

@@ -2,7 +2,7 @@
 use super::{
     Checkpoint, Database, Evidence, RecoveryError, StorageResult, Synced, TaskState,
     database::{decode, encode},
-    files::{self, Identity},
+    files,
 };
 use crate::{Error, TaskId};
 use rusqlite::{OptionalExtension, params};
@@ -10,6 +10,9 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
 };
+
+#[cfg(test)]
+mod tests;
 
 impl Database {
     pub fn invalidate_file(&mut self, id: TaskId) -> Result<(), Error> {
@@ -29,24 +32,21 @@ impl Database {
         )?)
     }
 
-    pub(super) fn file(&self, id: TaskId) -> Result<Option<(PathBuf, Identity)>, Error> {
+    pub(super) fn file(&self, id: TaskId) -> Result<Option<PathBuf>, Error> {
         if self.namespace != id.0 {
             return Err(Error::Missing);
         }
-        let pair = self
+        let path = self
             .conn
-            .query_row(
-                "SELECT path,identity FROM files WHERE task=?1",
-                [id.1],
-                |r| Ok((r.get::<_, String>(0)?, r.get(1)?)),
-            )
+            .query_row("SELECT path FROM files WHERE task=?1", [id.1], |r| {
+                r.get::<_, String>(0)
+            })
             .optional()?;
-        pair.map(|(path, raw)| Ok((PathBuf::from(path), decode(raw)?)))
-            .transpose()
+        Ok(path.map(PathBuf::from))
     }
 
     pub fn checkpoints(&self, id: TaskId) -> Result<Vec<Checkpoint>, Error> {
-        let Some((path, _)) = self.file(id)? else {
+        let Some(path) = self.file(id)? else {
             return Ok(Vec::new());
         };
         let mut stmt = self.conn.prepare(
@@ -70,31 +70,27 @@ impl Database {
     }
 
     pub fn checkpoint(&mut self, id: TaskId, synced: Synced) -> Result<(), Error> {
-        let Synced { block, identity } = synced;
+        let Synced { block } = synced;
         if self.namespace != id.0 {
             return Err(Error::Missing);
         }
-        if !identity.matches(&block.path)? {
-            return Err(Error::FileChanged);
-        }
         let path = block.path.to_str().ok_or(Error::InvalidInput)?;
-        let raw = encode(&identity)?;
         let evidence = encode(&block.evidence)?;
         let tx = self.conn.transaction()?;
         if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM layout_claims WHERE path=?1 OR identity=?2)",
-            params![path, raw],
+            "SELECT EXISTS(SELECT 1 FROM layout_claims WHERE path=?1)",
+            [path],
             |row| row.get::<_, bool>(0),
         )? {
             return Err(Error::Conflict);
         }
         tx.execute(
-            "INSERT OR IGNORE INTO files(task,path,identity) VALUES(?1,?2,?3)",
-            params![id.1, path, raw],
+            "INSERT OR IGNORE INTO files(task,path) VALUES(?1,?2)",
+            params![id.1, path],
         )?;
         if !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM files WHERE task=?1 AND path=?2 AND identity=?3)",
-            params![id.1, path, raw],
+            "SELECT EXISTS(SELECT 1 FROM files WHERE task=?1 AND path=?2)",
+            params![id.1, path],
             |r| r.get::<_, bool>(0),
         )? {
             return Err(Error::Conflict);
@@ -140,24 +136,19 @@ impl Database {
         Ok(())
     }
 
-    pub(super) fn revalidate(
-        &mut self,
-        state: &mut TaskState,
+    /// 非托管单文件的初始进度只依赖数据库，不探测路径、不打开文件。
+    pub(super) fn checkpoint_ranges(
+        &self,
+        state: &TaskState,
     ) -> Result<Vec<Range<u64>>, RecoveryError> {
-        let mut ranges = Vec::new();
-        let Some((path, identity)) = self.file(state.id)? else {
+        if self.file(state.id)?.is_none() {
             if state.completed && state.size != 0 {
                 return Err(Error::InvalidStore.into());
             }
-            return Ok(ranges);
-        };
-        let mut invalid = Vec::new();
+            return Ok(Vec::new());
+        }
+        let mut ranges = Vec::new();
         let mut end = 0;
-        let mut total = 0;
-        // 文件被外部追加数据时，局部摘要仍可能全部正确，但不能继续宣告已完成。
-        let oversized = files::metadata(&path)
-            .map_err(RecoveryError::output)?
-            .is_some_and(|m| m.len() > state.size);
         for block in self.checkpoints(state.id)? {
             if block.range.start < end
                 || block.range.is_empty()
@@ -167,48 +158,32 @@ impl Database {
                 return Err(Error::InvalidStore.into());
             }
             end = block.range.end;
-            if oversized {
-                invalid.push(block.range.start);
-                continue;
-            }
-            match block.verify(&identity, false) {
-                Ok(()) => {
-                    total += block.range.end - block.range.start;
-                    ranges.push(block.range);
-                }
-                Err(Error::FileChanged) => invalid.push(block.range.start),
-                Err(error) => return Err(RecoveryError::output(error)),
-            }
-        }
-        if !invalid.is_empty() || (state.completed && total != state.size) {
-            state.completed = false;
-            let tx = self.conn.transaction()?;
-            if ranges.is_empty() {
-                tx.execute("DELETE FROM files WHERE task=?1", [state.id.1])?;
-            } else {
-                for start in invalid {
-                    tx.execute(
-                        "DELETE FROM checkpoints WHERE task=?1 AND start=?2",
-                        params![state.id.1, start.to_be_bytes()],
-                    )?;
-                }
-            }
-            tx.execute(
-                "UPDATE tasks SET state=?1 WHERE id=?2",
-                params![encode(state)?, state.id.1],
-            )?;
-            tx.commit()?;
-        }
-        if !ranges.is_empty() {
-            identity
-                .checked_metadata(&path)
-                .map_err(RecoveryError::output)?;
+            ranges.push(block.range);
         }
         Ok(ranges)
     }
 
+    /// 未托管的断点文件由调用方创建。只有明确丢失才撤销，不替调用方重建。
+    pub(crate) fn prepare_checkpoints(
+        &mut self,
+        mut state: TaskState,
+    ) -> Result<bool, RecoveryError> {
+        let Some(path) = self.file(state.id)? else {
+            return Ok(false);
+        };
+        if (super::layout::OwnedFile { path }).check_for_resume()? {
+            return Ok(true);
+        }
+        state.completed = false;
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM files WHERE task=?1", [state.id.1])?;
+        Self::write_tasks(&tx, std::slice::from_ref(&state))?;
+        tx.commit()?;
+        Ok(false)
+    }
+
     pub fn verification(&self, id: TaskId, size: u64) -> Result<Verification, Error> {
-        let (path, identity) = self.file(id)?.ok_or(Error::NotVerified)?;
+        let path = self.file(id)?.ok_or(Error::NotVerified)?;
         let mut blocks = self.checkpoints(id)?;
         if blocks.is_empty() {
             blocks = self
@@ -225,7 +200,6 @@ impl Database {
         Ok(Verification {
             id,
             path,
-            identity,
             size,
             blocks,
         })
@@ -233,12 +207,7 @@ impl Database {
 
     pub fn finalize(&mut self, checked: CheckedFile, target: PathBuf) -> Result<PathBuf, Error> {
         checked.validate()?;
-        let CheckedFile {
-            id,
-            source,
-            identity,
-            ..
-        } = checked;
+        let CheckedFile { id, source, .. } = checked;
         let dest = files::canonical(&target)?;
         // 改名事务已完成、任务终态尚未提交时回放相同命令。
         if source == dest {
@@ -252,34 +221,24 @@ impl Database {
             "INSERT INTO pending_fs(task,destination) VALUES(?1,?2)",
             params![id.1, dest.to_str().ok_or(Error::InvalidInput)?],
         )?;
-        self.finish_move(id, &source, &dest, &identity)?;
+        self.finish_move(id, &source, &dest)?;
         Ok(dest)
     }
 
-    fn finish_move(
-        &mut self,
-        id: TaskId,
-        source: &Path,
-        dest: &Path,
-        identity: &Identity,
-    ) -> Result<(), Error> {
-        // 发布前的目标冲突可安全结束。发布后若落库失败，保留意图让启动恢复继续核对。
-        match files::publish(source, dest, identity) {
-            Ok(()) => {}
-            Err(Error::Conflict) if identity.matches(source)? => {
-                self.conn
-                    .execute("DELETE FROM pending_fs WHERE task=?1", [id.1])?;
-                return Err(Error::Conflict);
-            }
-            Err(error)
-                if identity.matches(source)? && !dest.try_exists().storage("metadata", dest)? =>
-            {
+    fn finish_move(&mut self, id: TaskId, source: &Path, dest: &Path) -> Result<(), Error> {
+        // 尚未创建目标时可以撤销意图。发布已开始时保留记录，重启按内容继续。
+        if let Err(error) = files::publish(source, dest) {
+            if files::occupied(source)? && (error == Error::Conflict || !files::occupied(dest)?) {
                 self.conn
                     .execute("DELETE FROM pending_fs WHERE task=?1", [id.1])?;
                 return Err(error);
             }
-            Err(_) => return Err(Error::Storage),
+            return Err(Error::Storage);
         }
+        self.commit_move(id, dest)
+    }
+
+    fn commit_move(&mut self, id: TaskId, dest: &Path) -> Result<(), Error> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE files SET path=?1 WHERE task=?2",
@@ -299,29 +258,68 @@ impl Database {
         Ok(())
     }
 
-    pub(super) fn recover_moves(&mut self) -> Result<(), Error> {
-        let moves = self.conn.prepare("SELECT task,destination,state FROM pending_fs JOIN tasks ON tasks.id=pending_fs.task")?
-            .query_map([],|r|Ok((r.get::<_,i64>(0)?,PathBuf::from(r.get::<_,String>(1)?),r.get::<_,Vec<u8>>(2)?)))?
+    pub(crate) fn prepare_move(&mut self, state: &mut TaskState) -> Result<(), Error> {
+        if self.has_pending_move(state.id)? {
+            self.recover_moves(Some(state.id))?;
+            if let Some(manifest) = &mut state.manifest {
+                manifest.relocate(self.file(state.id)?.ok_or(Error::InvalidStore)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 加载时仅检查数据库约束。任务被调度后，才允许核对并完成该任务中断的发布。
+    pub(super) fn recover_moves(&mut self, scheduled: Option<TaskId>) -> Result<(), Error> {
+        let moves = self.conn.prepare("SELECT task,destination,state FROM pending_fs JOIN tasks ON tasks.id=pending_fs.task
+            WHERE ?1 IS NULL OR task=?1")?
+            .query_map([scheduled.map(|id| id.1)],|r|Ok((r.get::<_,i64>(0)?,PathBuf::from(r.get::<_,String>(1)?),r.get::<_,Vec<u8>>(2)?)))?
             .collect::<Result<Vec<_>,_>>()?;
         for (seq, dest, raw) in moves {
             let id = TaskId(self.namespace, seq);
             let state: TaskState = decode(raw)?;
-            let (source, identity) = self.file(id)?.ok_or(Error::InvalidStore)?;
-            if state.id != id || !dest.is_absolute() || !source.is_absolute() {
+            let source = self.file(id)?.ok_or(Error::InvalidStore)?;
+            if state.id != id || !dest.is_absolute() || !source.is_absolute() || source == dest {
                 return Err(Error::InvalidStore);
             }
-            let current = if identity.matches(&source)? {
-                &source
-            } else {
-                &dest
-            };
+            self.free_path(&dest)?;
+            if scheduled.is_none() {
+                continue;
+            }
+            if files::canonical(&dest)? != dest || files::canonical(&source)? != source {
+                return Err(Error::FileChanged);
+            }
+            let source_present = files::occupied(&source)?;
+            if source_present {
+                self.verification(id, state.size)?.check()?;
+            }
+            if !files::occupied(&dest)? {
+                if !source_present {
+                    return Err(Error::FileChanged);
+                }
+                match self.finish_move(id, &source, &dest) {
+                    Ok(()) | Err(Error::Conflict) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            // 目标可能是已发布的结果，也可能是中断后才出现的文件。
+            // 只接受完整断点覆盖且内容相符的目标，冲突时保留两端。
             let mut job = self.verification(id, state.size)?;
-            job.path = current.clone();
-            job.check()?;
-            match self.finish_move(id, &source, &dest, &identity) {
-                Ok(()) | Err(Error::Conflict) => {}
+            job.path = dest.clone();
+            match job.check() {
+                Ok(_) => {}
+                Err(Error::FileChanged) if source_present => {
+                    self.conn
+                        .execute("DELETE FROM pending_fs WHERE task=?1", [id.1])?;
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
+            if source_present {
+                files::finish_publish(&source, &dest)?;
+            } else {
+                files::sync_parent(&source)?;
+            }
+            self.commit_move(id, &dest)?;
         }
         Ok(())
     }
@@ -331,7 +329,6 @@ impl Database {
 pub(crate) struct Verification {
     id: TaskId,
     path: PathBuf,
-    identity: Identity,
     size: u64,
     blocks: Vec<Checkpoint>,
 }
@@ -339,17 +336,13 @@ pub(crate) struct Verification {
 pub(crate) struct CheckedFile {
     id: TaskId,
     source: PathBuf,
-    identity: Identity,
     modified: std::time::SystemTime,
     size: u64,
 }
 
 impl CheckedFile {
     pub fn validate(&self) -> Result<(), Error> {
-        if !self.identity.matches(&self.source)? {
-            return Err(Error::FileChanged);
-        }
-        let meta = std::fs::metadata(&self.source).storage("metadata", &self.source)?;
+        let meta = files::checked_metadata(&self.source)?;
         if meta.len() != self.size
             || meta.modified().storage("modified", &self.source)? != self.modified
         {
@@ -361,19 +354,18 @@ impl CheckedFile {
 
 impl Verification {
     pub fn check(self) -> Result<CheckedFile, Error> {
-        if !self.identity.matches(&self.path)? {
+        let metadata = files::checked_metadata(&self.path)?;
+        if metadata.len() != self.size {
             return Err(Error::FileChanged);
         }
-        let modified = std::fs::metadata(&self.path)
-            .and_then(|meta| meta.modified())
-            .storage("modified", &self.path)?;
+        let modified = metadata.modified().storage("modified", &self.path)?;
         let mut end = 0;
         for mut block in self.blocks {
             if block.range.start != end {
                 return Err(Error::NotVerified);
             }
             block.path = self.path.clone();
-            block.verify(&self.identity, false)?;
+            block.verify(false)?;
             end = block.range.end;
         }
         if end != self.size {
@@ -382,7 +374,6 @@ impl Verification {
         let checked = CheckedFile {
             id: self.id,
             source: self.path,
-            identity: self.identity,
             modified,
             size: self.size,
         };

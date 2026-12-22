@@ -14,7 +14,28 @@ use std::{
         atomic::{AtomicI64, Ordering},
     },
 };
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+
+/// 仅供宿主订阅任务变化，不接入下载调度。慢订阅者自动合并通知，不为每个块排队。
+#[derive(Clone)]
+pub(crate) struct TaskEvents(watch::Sender<()>);
+
+impl Default for TaskEvents {
+    fn default() -> Self {
+        Self(watch::channel(()).0)
+    }
+}
+
+impl TaskEvents {
+    pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
+        self.0.subscribe()
+    }
+
+    pub(crate) fn publish(&self) {
+        let _ = self.0.send(());
+    }
+}
 
 #[derive(Default)]
 struct Progress {
@@ -109,8 +130,10 @@ impl Generation {
 
 struct Task {
     managed: Option<Arc<crate::storage::Managed>>,
-    /// 启动复核因 I/O 中断时保留原完成标记。管理命令仍可保存，传输须等下次复核。
-    deferred_completion: Option<bool>,
+    /// 调度准备因 I/O 中断时保留原完成标记。管理命令仍可保存，传输须等下次复核。
+    deferred_completion: Option<(crate::storage::RecoveryBlock, bool)>,
+    // 重启和暂停后只标记待准备。直到调度开始前都不探测输出文件。
+    needs_prepare: bool,
     stream_end: Option<crate::storage::StreamEnd>,
     http_length: Option<u64>,
     purging: bool,
@@ -119,8 +142,12 @@ struct Task {
     paused: bool,
     deleting: bool,
     manual_stop: bool,
+    // 仅运行期镜像。持久化在会话设置中，不能覆盖用户对单任务的决定。
+    global_share_disabled: bool,
     progress: Arc<Mutex<Progress>>,
     verified: Ranges,
+    // 首个 BT 单元提交后按清单下标分配。恢复及改选复用同一次断点回放，无需另存计数。
+    verified_by_part: Box<[u64]>,
     authorized: Ranges,
     offline: bool,
     clock_blocked: bool, // 禁止上传期间不累计服务时长，不撤销仍有效的在途请求
@@ -131,6 +158,10 @@ struct Task {
 }
 
 impl Task {
+    fn sharing_stopped(&self) -> bool {
+        self.manual_stop || self.global_share_disabled
+    }
+
     fn require_recovery(&self) -> Result<(), Error> {
         if self.deferred_completion.is_some() {
             return Err(Error::Storage);
@@ -161,7 +192,7 @@ impl Task {
             Share::Unsupported
         } else if self.up.draining() {
             Share::Stopping
-        } else if self.deleting || self.manual_stop {
+        } else if self.deleting || self.sharing_stopped() {
             Share::Stopped
         } else if p.reached() {
             Share::TargetReached
@@ -200,18 +231,24 @@ impl Task {
 }
 
 pub struct Engine {
+    pub(crate) events: TaskEvents,
     pub(crate) bt: crate::bt::Registry,
+    pub(crate) ed2k: crate::ed2k::Registry,
     tasks: HashMap<TaskId, Task>,
     keys: HashMap<TaskKey, TaskId>,
+    global_share_disabled: bool,
     bandwidth: Bandwidth,
 }
 
 impl Default for Engine {
     fn default() -> Self {
         Self {
+            events: Default::default(),
             bt: Default::default(),
+            ed2k: Default::default(),
             tasks: HashMap::new(),
             keys: HashMap::new(),
+            global_share_disabled: false,
             bandwidth: Bandwidth::new(),
         }
     }
@@ -272,6 +309,7 @@ impl Engine {
             Task {
                 managed: None,
                 deferred_completion: None,
+                needs_prepare: false,
                 stream_end: None,
                 http_length: None,
                 purging: false,
@@ -280,8 +318,10 @@ impl Engine {
                 paused,
                 deleting: false,
                 manual_stop: false,
+                global_share_disabled: self.global_share_disabled,
                 progress: Arc::default(),
                 verified: Ranges::default(),
+                verified_by_part: Box::default(),
                 authorized: Ranges::default(),
                 offline: false,
                 clock_blocked: false,
@@ -312,9 +352,10 @@ impl Engine {
     }
 
     /// 策略暂停只取消现有工作，保留用户对单个任务的意图。
-    pub(crate) fn interrupt(&self, protocol: Option<Protocol>) {
-        for task in self.tasks.values() {
+    pub(crate) fn interrupt(&mut self, protocol: Option<Protocol>) {
+        for task in self.tasks.values_mut() {
             if protocol.is_none_or(|p| task.key.protocol == p) {
+                task.needs_prepare |= task.managed.is_some() || task.durable.bytes > 0;
                 task.stop();
             }
         }
@@ -340,7 +381,7 @@ impl Engine {
             if task.key.protocol == Protocol::Http {
                 return Err(Error::Unsupported);
             }
-            if task.manual_stop || task.offline || task.progress.lock().unwrap().reached() {
+            if task.sharing_stopped() || task.offline || task.progress.lock().unwrap().reached() {
                 return Err(Error::SharingStopped);
             }
             if range.is_empty()
@@ -349,7 +390,7 @@ impl Engine {
             {
                 return Err(Error::NotVerified);
             }
-        } else if task.progress.lock().unwrap().completed_size.is_some() {
+        } else if !task.needs_prepare && task.progress.lock().unwrap().completed_size.is_some() {
             return Err(Error::Completed);
         }
         Ok(())
@@ -357,6 +398,7 @@ impl Engine {
 
     pub fn pause(&mut self, id: TaskId) -> Result<(), Error> {
         let task = self.task_mut(id)?;
+        task.needs_prepare |= task.managed.is_some() || task.durable.bytes > 0;
         task.paused = true;
         task.update_service(false);
         task.stop();
@@ -374,26 +416,72 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn begin_remove(&mut self, id: TaskId) -> Result<(), Error> {
-        let task = self.tasks.get_mut(&id).ok_or(Error::Missing)?;
+    /// 删除沿用暂停的停机入口，保持手动分享与倍率设置不变。中断重放只接续原删除方式。
+    pub(crate) fn begin_removal(&mut self, id: TaskId, purge: bool) -> Result<(), Error> {
+        let task = self.tasks.get(&id).ok_or(Error::Missing)?;
+        if task.deleting {
+            return if task.purging == purge {
+                Ok(())
+            } else {
+                Err(Error::Deleting)
+            };
+        }
+        self.pause(id)?;
+        let task = self.task_mut(id)?;
         task.deleting = true;
-        task.stop();
+        task.purging = purge;
         Ok(())
     }
 
-    /// 仅移除内存记录。正在执行的作业释放所有句柄后再次调用即可完成。
-    pub fn remove(&mut self, id: TaskId) -> Result<(), Error> {
-        self.begin_remove(id)?;
+    pub(crate) fn ensure_drained(&self, id: TaskId) -> Result<(), Error> {
         let task = self.tasks.get(&id).ok_or(Error::Missing)?;
         if task.down.busy() || task.up.busy() {
             return Err(Error::Draining);
         }
-        self.keys.remove(&task.key);
-        self.tasks.remove(&id);
+        Ok(())
+    }
+
+    pub(crate) fn cancel_unstarted_removal(&mut self, id: TaskId) -> Result<(), Error> {
+        let task = self.tasks.get_mut(&id).ok_or(Error::Missing)?;
+        task.deleting = false;
+        task.purging = false;
+        Ok(())
+    }
+
+    /// 单写者在排空后禁止新凭证，持久化控制器只在删除事务成功后回收实例。
+    pub(crate) fn finish_removal(&mut self, id: TaskId) {
+        debug_assert!(self.ensure_drained(id).is_ok());
+        if let Some(task) = self.tasks.remove(&id) {
+            debug_assert!(task.deleting);
+            self.keys.remove(&task.key);
+        }
         registry::trim(&mut self.keys);
         registry::trim(&mut self.tasks);
         self.bandwidth.forget(id);
+    }
+
+    /// 仅移除内存记录。正在执行的作业释放所有句柄后再次调用即可完成。
+    pub fn remove(&mut self, id: TaskId) -> Result<(), Error> {
+        self.begin_removal(id, false)?;
+        self.ensure_drained(id)?;
+        self.finish_removal(id);
         Ok(())
+    }
+
+    pub(crate) fn global_sharing(&self) -> bool {
+        !self.global_share_disabled
+    }
+
+    /// 全局许可与任务手动停止分别生效。切换后由控制器重新计算服务时间和上传准入。
+    pub(crate) fn set_global_sharing(&mut self, enabled: bool) {
+        self.global_share_disabled = !enabled;
+        for task in self.tasks.values_mut() {
+            task.global_share_disabled = !enabled;
+            if !enabled {
+                task.up.stop();
+            }
+        }
+        self.bandwidth.sharing_changed();
     }
 
     pub fn set_sharing(&mut self, id: TaskId, enabled: bool) -> Result<(), Error> {
@@ -449,7 +537,11 @@ impl Engine {
         if t.key.protocol != Protocol::Http {
             t.authorized.insert(range.clone());
         }
+        let before = t.verified.bytes;
         t.verified.insert(range);
+        if before != t.verified.bytes {
+            run.events.publish();
+        }
         Ok(())
     }
 

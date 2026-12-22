@@ -3,6 +3,64 @@ use super::*;
 use download_kernel::{Direction, Limit, Scope};
 
 #[tokio::test]
+async fn pause_and_remove_revoke_both_directions_and_cancel_queued_work_before_acknowledging() {
+    let (h, w) = start(1, 1);
+    for (name, deleting) in [("pause", false), ("remove", true)] {
+        let id = task(&h, Bt, name).await;
+        let down = h.download_ready(id).await.unwrap();
+        h.verified(&down, 0..5).await.unwrap();
+        let up = h.upload_ready(id, 0..2).await.unwrap();
+        let mut waiting = Box::pin(h.upload_ready(id, 2..5));
+        pending(waiting.as_mut()).await;
+        let (command, denied) = if deleting {
+            (Remove(id), Error::Deleting)
+        } else {
+            (Pause(Task(id)), Error::Paused)
+        };
+        let receipt = h.submit(command).await.unwrap();
+        down.cancelled().await;
+        up.cancelled().await;
+        assert_eq!(waiting.await.err(), Some(denied));
+        let view = h.snapshot(id).await.unwrap().task;
+        assert!(view.paused);
+        assert_eq!(view.deleting, deleting);
+        assert_eq!(h.download_ready(id).await.err(), Some(denied));
+        drop(down);
+        assert_eq!(receipt.phase(), Phase::Draining);
+        drop(up);
+        assert_eq!(receipt.wait().await, Ok(Outcome::Applied));
+        assert_eq!(
+            h.active().await.unwrap(),
+            Slots {
+                downloads: 0,
+                uploads: 0
+            }
+        );
+        if deleting {
+            assert_eq!(h.snapshot(id).await, Err(Error::Missing));
+        } else {
+            h.submit(Resume(Task(id)))
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            // 继续不领取正文名额，仍保留以前通过验证的范围和分享许可。
+            assert_eq!(
+                h.active().await.unwrap(),
+                Slots {
+                    downloads: 0,
+                    uploads: 0
+                }
+            );
+            drop(h.upload_ready(id, 2..5).await.unwrap());
+            h.submit(Remove(id)).await.unwrap().wait().await.unwrap();
+        }
+    }
+    finish(h, w).await;
+}
+
+#[tokio::test]
 async fn protocol_pause_drains_old_generation_without_waking_a_waiter_after_resume() {
     let (h, w) = start(0, 0);
     let id = task(&h, Bt, "paused").await;

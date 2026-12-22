@@ -3,6 +3,7 @@ mod schedule;
 use super::{BtConfig, BtUtp};
 use crate::{
     EngineHandle, Error, TaskId,
+    backoff::{BT_TRANSPORT, BT_VALIDATION},
     bt::{
         BtError, Config, Metadata, Peer, Swarm, UtpEndpoint, bt_log,
         discovery::{Activity, Live},
@@ -107,6 +108,18 @@ pub(super) struct PeerPool {
 }
 
 impl PeerPool {
+    /// 暂停回收连接时不新增处罚。已交付整片的连接仍应清除此前的失败记录。
+    fn finish_paused(&mut self, key: Key, activity: &Activity) {
+        if activity.verified.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(retry) = self.retry.get_mut(&key)
+        {
+            *retry = Retry {
+                tried_pex: retry.tried_pex,
+                ..Retry::default()
+            };
+        }
+    }
+
     /// 发现来源可能在连接结束前轮换。历史已满时只能替换离开候选的地址，
     /// 如果所有位置都属于当前候选，迟到的旧结果不能突破上限或挤掉它们的退避。
     fn retry_for(
@@ -130,8 +143,8 @@ impl PeerPool {
 
 #[derive(Default, Clone, Copy)]
 struct Retry {
-    /// 区分连接、无数据和协议失败，避免不同阶段反复抬高同一计数。
-    failures: [u8; 3],
+    /// 两个独立计数依次为连接及传输失败、校验及协议失败，与 peer.retry 日志顺序一致。
+    failures: [u8; 2],
     until: Option<Instant>,
     /// 只有普通传输层拨号失败才给新到的 CONNECT 一次机会，不提前重试原路径。
     direct_backoff: bool,
@@ -162,9 +175,6 @@ impl Retry {
         let connected = activity.connected.load(Relaxed);
         // 主动打洞可能始于普通拨号，受邀方则可能在调用 punch 之前就因过期退出。
         let coordinated = dispatched == Priority::Invited || activity.route.get().is_some();
-        if connected {
-            self.failures[0] = 0;
-        }
         self.direct_backoff = !connected && !coordinated && connection_failed(result);
         let mut until = self.settle(now, result, activity.verified.load(Relaxed));
         // 邀请被撤销、容量不足或协调失败，均不能缩短普通直连的原退避。
@@ -177,34 +187,40 @@ impl Retry {
 
     /// 本地排队及暂停均不累计远端失败。网络层的 RetryAt 是最早重试下界。
     fn settle(&mut self, now: Instant, result: &Outcome, progress: bool) -> Instant {
+        // 仅握手成功无法证明对端能交付数据，否则连续下载超时每次都只会等 10 秒。
         if progress {
-            self.failures = [0; 3];
+            self.failures = [0; 2];
         }
-        let (class, base, cap): (usize, u64, u64) = match result {
+        let (class, policy) = match result {
             Ok(Some(_)) => {
                 *self = Self::default();
                 return now;
             }
-            Ok(None) => (0, 10, 60),
+            Ok(None) => return now + BT_TRANSPORT.step,
             Err(BtError::Network(NetworkError::RetryAt(at))) => {
                 return (*at).max(now + Duration::from_millis(200));
             }
             // 本机策略可能动态变化。短暂冷却避免持续重复尝试 TCP，但不惩罚对端。
             Err(BtError::Network(NetworkError::Policy)) => return now + Duration::from_secs(30),
-            Err(BtError::Network(NetworkError::Failed(Failure::Timeout))) => (0, 15, 1800),
-            _ if connection_failed(result) => (0, 10, 1800),
+            _ if connection_failed(result) => (0, BT_TRANSPORT),
             Err(
                 BtError::Timeout
                 | BtError::HandshakeInterrupted
                 | BtError::Encryption
                 | BtError::Io(
-                    ErrorKind::ConnectionReset
+                    ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
                     | ErrorKind::ConnectionAborted
+                    | ErrorKind::NotConnected
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::NetworkDown
                     | ErrorKind::UnexpectedEof
                     | ErrorKind::BrokenPipe
+                    | ErrorKind::WriteZero
                     | ErrorKind::TimedOut,
                 ),
-            ) => (1, 30, 1800),
+            ) => (0, BT_TRANSPORT),
             // 同一种身份拒绝在入站和出站的返回值不同，统一使用协议错误退避。
             Err(
                 BtError::Network(NetworkError::Failed(Failure::Content | Failure::Credentials))
@@ -215,14 +231,10 @@ impl Retry {
                 | BtError::Identity
                 | BtError::Wire
                 | BtError::MetadataRejected,
-            ) => (2, 300, 7200),
+            ) => (1, BT_VALIDATION),
             _ => return now + Duration::from_millis(500),
         };
-        let failures = &mut self.failures[class];
-        let seconds = (base << (*failures).min(10)).min(cap);
-        *failures = failures.saturating_add(1);
-        let jitter = u64::from(getrandom::u32().unwrap_or_default()) % (seconds * 100 + 1);
-        now + Duration::from_millis((seconds * 1000 + jitter).min(cap * 1000))
+        now + policy.failed(&mut self.failures[class])
     }
 }
 
@@ -408,11 +420,12 @@ impl<'a> Peers<'a> {
             let attempt = self.attempts;
             if entry.priority != Priority::Ordinary || attempt <= 4 || attempt.is_multiple_of(16) {
                 bt_log!(
-                    "peer.attempt task={} metadata={resolving} attempt={attempt} swarm={:?} candidates={} priority={:?} direct_retry_ms={direct_retry_ms}",
+                    "peer.attempt task={} metadata={resolving} attempt={attempt} swarm={:?} candidates={} priority={:?} explicit={} direct_retry_ms={direct_retry_ms}",
                     self.task.1,
                     k.0,
                     self.candidates.len(),
-                    entry.priority
+                    entry.priority,
+                    peer.has_explicit()
                 );
             }
             self.pending.push(Box::pin(async move {
@@ -433,6 +446,7 @@ impl<'a> Peers<'a> {
         let activity = self.busy.remove(&key).expect("active peer");
         // 暂停本身不算失败。但在等待 B 答复时，直连已明确失败，继续后仍要保留其退避。
         if paused && !connection_failed(&result) {
+            self.pool.finish_paused(key, &activity);
             return result;
         }
         let now = Instant::now();
@@ -519,7 +533,7 @@ mod tests {
         let direct = Activity::default();
         let refused = Err(BtError::Network(NetworkError::Failed(Failure::Refused)));
         let until = retry.record(now, &refused, &direct, Priority::Pex);
-        assert!(until > now + Duration::from_secs(8));
+        assert_eq!(until - now, Duration::from_secs(10));
         let next = now + Duration::from_secs(1);
         assert_eq!(retry.ready_at(Priority::Invited, next), next);
         for priority in [Priority::Pex, Priority::Ordinary] {
@@ -585,22 +599,19 @@ mod tests {
             assert!(!connection_failed(&result));
             retry.settle(now, &result, false);
         }
-        assert_eq!(retry.failures, [0; 3]);
+        assert_eq!(retry.failures, [0; 2]);
         for (error, seconds) in [
-            (failure(Failure::Content), 300),
-            (Err(BtError::Handshake), 600),
-            (Err(BtError::Identity), 1200),
+            (failure(Failure::Content), 60),
+            (Err(BtError::Handshake), 120),
+            (Err(BtError::Identity), 180),
         ] {
             assert!(!connection_failed(&error));
             let delay = retry.settle(now, &error, false) - now;
-            assert!(
-                (Duration::from_secs(seconds)..=Duration::from_secs(seconds * 11 / 10))
-                    .contains(&delay)
-            );
+            assert_eq!(delay, Duration::from_secs(seconds));
         }
-        assert_eq!(retry.failures, [0, 0, 3]);
+        assert_eq!(retry.failures, [0, 3]);
         retry.settle(now, &failure(Failure::Content), true);
-        assert_eq!(retry.failures, [0, 0, 1]);
+        assert_eq!(retry.failures, [0, 1]);
         for error in [
             BtError::Timeout,
             BtError::Encryption,
@@ -610,7 +621,36 @@ mod tests {
             assert!(!connection_failed(&result));
             retry.settle(now, &result, false);
         }
-        assert_eq!(retry.failures, [0, 3, 1]);
+        assert_eq!(retry.failures, [3, 1]);
+    }
+
+    #[test]
+    fn failed_download_delays_the_peer_across_discovery_sources() {
+        let activity = Activity::default();
+        activity
+            .connected
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let now = Instant::now();
+        let mut retry = Retry::default();
+        let refused = Err(BtError::Network(NetworkError::Failed(Failure::Refused)));
+        let mut next = retry.record(now, &refused, &Activity::default(), Priority::Ordinary);
+        assert_eq!(next - now, Duration::from_secs(10));
+        // 每轮握手都成功，后续超时和中断仍与此前的拨号共用一个计数。
+        for (failure, seconds) in [
+            (BtError::Timeout, 20),
+            (BtError::Integrity(7), 60),
+            (BtError::Io(ErrorKind::ConnectionReset), 30),
+            (BtError::Proof, 120),
+            (BtError::Timeout, 40),
+            (BtError::HashConflict(2), 180),
+        ] {
+            let until = retry.record(next, &Err(failure), &activity, Priority::Ordinary);
+            assert_eq!(until - next, Duration::from_secs(seconds));
+            for priority in [Priority::Ordinary, Priority::Pex, Priority::Invited] {
+                assert_eq!(retry.ready_at(priority, next), until);
+            }
+            next = until;
+        }
     }
 
     #[test]
@@ -618,21 +658,50 @@ mod tests {
         let now = Instant::now();
         let mut retry = Retry::default();
         let failure = Err(BtError::Timeout);
-        let delay = retry.settle(now, &failure, false) - now;
-        assert!((Duration::from_secs(30)..=Duration::from_secs(33)).contains(&delay));
+        retry.settle(now, &failure, false);
+        retry.settle(now, &Err(BtError::Integrity(1)), false);
         retry.settle(now, &Err(BtError::Network(NetworkError::Capacity)), false);
         retry.settle(now, &Err(BtError::Cancelled), false);
-        assert_eq!(retry.failures, [0, 1, 0]);
-        let delay = retry.settle(now, &failure, false) - now;
-        assert!((Duration::from_secs(60)..=Duration::from_secs(66)).contains(&delay));
-        for _ in 0..32 {
-            retry.settle(now, &failure, false);
-        }
+        let at = now + Duration::from_secs(45);
+        let blocked = Err(BtError::Network(NetworkError::RetryAt(at)));
+        assert_eq!(retry.settle(now, &blocked, false), at);
+        assert_eq!(
+            retry.settle(now, &Ok(None), false),
+            now + Duration::from_secs(10)
+        );
+        assert_eq!(retry.failures, [1, 1]);
         assert_eq!(
             retry.settle(now, &failure, false) - now,
-            Duration::from_secs(1800)
+            Duration::from_secs(20)
         );
-        retry.settle(now, &failure, true);
-        assert_eq!(retry.failures, [0, 1, 0]);
+        // 同一连接交付一片后再次超时，只计入交付后的这次失败。
+        let activity = Activity::default();
+        activity
+            .verified
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let until = retry.record(now, &failure, &activity, Priority::Ordinary);
+        assert_eq!(until - now, Duration::from_secs(10));
+        assert_eq!(retry.failures, [1, 0]);
+    }
+
+    #[test]
+    fn pause_preserves_backoff_unless_the_peer_delivered_a_verified_piece() {
+        let mut pool = PeerPool::default();
+        let key = (Swarm::V1, SocketAddr::from(([127, 0, 0, 1], 6881)));
+        let now = Instant::now();
+        let activity = Activity::default();
+        let retry = pool.retry.entry(key).or_default();
+        retry.tried_pex = true;
+        let until = retry.record(now, &Err(BtError::Timeout), &activity, Priority::Pex);
+        pool.finish_paused(key, &activity);
+        assert_eq!(pool.retry[&key].until, Some(until));
+        assert_eq!(pool.retry[&key].failures, [1, 0]);
+        activity
+            .verified
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        pool.finish_paused(key, &activity);
+        assert_eq!(pool.retry[&key].until, None);
+        assert_eq!(pool.retry[&key].failures, [0; 2]);
+        assert!(pool.retry[&key].tried_pex);
     }
 }

@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "download-kernel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "download-kernel-native"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "download-kernel",
  "download-loopback",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "download-loopback"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "httparse",
  "tokio",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "download-windows-sparse"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]

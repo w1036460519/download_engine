@@ -3,6 +3,7 @@
 
 mod api;
 mod config;
+mod outputs;
 mod sources;
 
 use api::Service;
@@ -14,6 +15,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::runtime::{Builder, Runtime};
+
+/// 宿主启动契约。发生不兼容变更时与 Flutter 同步升级，独立于发布版本。
+const API_VERSION: u16 = 5;
 
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 
@@ -27,9 +31,12 @@ impl Engine {
     fn listen(token: String, service: &Arc<Service>, runtime: &Runtime) -> Result<Listener, i32> {
         let service = service.clone();
         let handle = runtime.handle().clone();
-        Listener::start(token, move |method, path, body| {
-            handle.block_on(service.handle(method, path, body))
-        })
+        let events = service.events.clone();
+        Listener::start_with_events(
+            token,
+            move |method, path, body| handle.block_on(service.handle(method, path, body)),
+            events,
+        )
         .map_err(|_| -1)
     }
 
@@ -76,6 +83,14 @@ fn start(bytes: &[u8]) -> Result<u16, i32> {
             return Err(code);
         }
     };
+    // 打开数据库与调度分开，离线宿主等待首次允许联网，暂停任务不启动驱动。
+    if !service.settings.start_offline && runtime.block_on(service.schedule_sources()).is_err() {
+        drop(listener);
+        if let Ok(service) = Arc::try_unwrap(service) {
+            let _ = runtime.block_on(service.kernel.shutdown());
+        }
+        return Err(-5);
+    }
     let port = listener.port();
     *engine = Some(Engine {
         listener,
@@ -85,7 +100,8 @@ fn start(bytes: &[u8]) -> Result<u16, i32> {
     Ok(port)
 }
 
-/// 成功时返回 IPv4 回环端口。失败为负数，已有会话继续运行。
+/// 仅传精确字节串 `{"probe":"kernel"}` 时，返回 65536 加接口版本，不启动或修改会话。
+/// 正常配置启动成功时返回 IPv4 回环端口。失败为负数，已有会话继续运行。
 ///
 /// # Safety
 /// config 为空或指向调用期间有效的 NUL 结尾 UTF-8 JSON。请从宿主同步线程调用。
@@ -97,6 +113,10 @@ pub unsafe extern "C" fn engine_start(config: *const c_char) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: 仅在调用期间借用宿主提供的 C 字符串，所有保存的字段均已复制。
         let bytes = unsafe { CStr::from_ptr(config) }.to_bytes();
+        // 先于配置解析、目录访问和引擎锁。探测没有令牌，热重启时也不会撤销旧客户端。
+        if bytes == br#"{"probe":"kernel"}"# {
+            return 65_536 + i32::from(API_VERSION);
+        }
         start(bytes).map(i32::from).unwrap_or_else(|e| e)
     }))
     .unwrap_or(-1)
@@ -111,4 +131,29 @@ pub extern "C" fn engine_stop() {
             engine.stop();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn only_the_exact_probe_is_accepted_without_starting_or_opening_storage() {
+        let probe = c"{\"probe\":\"kernel\"}";
+        // SAFETY: 两次调用的参数在函数返回前均保持有效且以 NUL 结尾。
+        assert_eq!(unsafe { engine_start(probe.as_ptr()) }, 65_541);
+        let dir = tempfile::tempdir().unwrap();
+        let mixed = CString::new(
+            serde_json::json!({
+                "probe":"kernel", "client_id":"probe", "document_path":dir.path(),
+                "auth_token":"a".repeat(64), "start_offline":true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { engine_start(mixed.as_ptr()) }, -3);
+        assert!(ENGINE.lock().unwrap().is_none());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
 }

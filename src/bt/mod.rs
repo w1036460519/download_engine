@@ -12,6 +12,7 @@ mod extension;
 mod hybrid;
 mod magnet;
 use crate::integrity::{BLOCK, MAX_PADDING, merkle};
+pub(crate) mod catalog;
 mod meta;
 mod mse;
 pub mod pex;

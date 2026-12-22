@@ -196,9 +196,6 @@ async fn observe(
                 return Err("跳过私有元数据".into());
             }
             task.bind_files(files(&t, Some(&m), directory)?).await?;
-            if phase == Phase::Live {
-                fs::write(directory.join("metadata.torrent"), &data)?;
-            }
         }
         let snapshot = manager.snapshot(id).await?.task;
         let session = manager.session().await?;

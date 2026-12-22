@@ -207,6 +207,7 @@ impl State {
                 .get_mut(&id)
                 .ok_or(NetworkError::Stale)?
                 .connection = Some(key);
+            self.activity.task(src.task);
             return Ok(Step::Ready(key));
         }
         if let Some((&key, p)) = self.pending.iter().find(|(_, p)| {
@@ -228,7 +229,7 @@ impl State {
             if self.policy.proxy.is_some() && r.path != Path::Tcp {
                 return false;
             }
-            if let Some(&(_, until)) = binding.failures.get(r)
+            if let Some(&until) = binding.cooldowns.get(r)
                 && until > now
             {
                 retry = Some(retry.map_or(until, |t: Instant| t.min(until)));
@@ -401,7 +402,7 @@ impl State {
                     && let Some(route) = route
                     && let Some(l) = self.limits
                 {
-                    b.fail(route, l.retry, id);
+                    b.fail(route, l.retry);
                 }
             }
         }
@@ -540,7 +541,7 @@ impl Attempt {
                 };
                 if let Some(b) = s.sources.get_mut(&source) {
                     b.stats.elapsed = elapsed;
-                    b.failures.remove(&plan.route);
+                    b.cooldowns.remove(&plan.route);
                 }
                 s.publish(plan.connection, connection, Some(self.id), self.first);
             }

@@ -6,8 +6,8 @@ publish.workspace = true
 
 [dependencies]
 httparse = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros"] }
+tokio = { version = "1", features = ["test-util"] }

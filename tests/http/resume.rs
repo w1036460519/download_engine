@@ -178,7 +178,36 @@ async fn unsatisfied_range_retries_once_without_conditions() {
 }
 
 #[tokio::test]
-async fn modified_prefix_is_rehashed_and_recovery_discards_the_suffix() {
+async fn existing_prefix_uses_the_saved_range_without_rehashing_on_restart() {
+    let (url, job) = server(vec![
+        PARTIAL,
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew",
+    ])
+    .await;
+    let f = Fixture::new().await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
+    let saved = f.h.units(id).await.unwrap();
+    let dir = f.close().await;
+    fs::write(dir.path().join("output"), b"xxxxefgh").unwrap();
+    let f = Fixture::open(dir).await;
+    f.h.management().prepare_task(id).await.unwrap();
+    let state = f.h.snapshot(id).await.unwrap().task;
+    assert_eq!((state.recoverable, state.written), (8, 8));
+    assert_eq!(f.h.units(id).await.unwrap(), saved);
+    assert_eq!(f.bytes(), b"xxxxefgh");
+    // 断点来自数据库。远端仍可拒绝条件续传并返回完整的新表示。
+    run(&c, &f, id, &url).await.unwrap();
+    let requests = job.await.unwrap();
+    assert!(requests[1].contains("Range: bytes=8-"));
+    assert!(requests[1].contains("If-Range: \"v1\""));
+    assert_eq!(f.bytes(), b"new");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn missing_prefix_invalidates_all_ranges_before_the_next_request() {
     let (url, job) = server(vec![
         PARTIAL,
         "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew",
@@ -189,13 +218,92 @@ async fn modified_prefix_is_rehashed_and_recovery_discards_the_suffix() {
     let id = f.add(&c, &url).await;
     assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
     let dir = f.close().await;
-    fs::write(dir.path().join("output"), b"xxxxefgh").unwrap();
+    fs::remove_file(dir.path().join("output")).unwrap();
     let f = Fixture::open(dir).await;
-    assert!(f.h.units(id).await.unwrap().is_empty());
-    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 0);
+    // 只加载数据库时仍展示原断点。真正调度前不会创建文件或更改位图。
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 8);
+    assert!(!f.dir.path().join("output").exists());
     run(&c, &f, id, &url).await.unwrap();
     assert!(!job.await.unwrap()[1].contains("Range:"));
     assert_eq!(f.bytes(), b"new");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn resume_keeps_saved_prefix_until_dispatch_checks_for_missing_output() {
+    let (url, job) = server(vec![
+        PARTIAL,
+        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew",
+    ])
+    .await;
+    let f = Fixture::new().await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
+    for _ in 0..3 {
+        pause(&f, id).await;
+        resume(&f, id).await;
+        let state = f.h.snapshot(id).await.unwrap().task;
+        assert_eq!((state.recoverable, state.written), (8, 8));
+    }
+    pause(&f, id).await;
+    fs::remove_file(f.dir.path().join("output")).unwrap();
+    assert_eq!(
+        run(&c, &f, id, &url).await,
+        Err(HttpError::Kernel(Error::Paused))
+    );
+    resume(&f, id).await;
+    assert_eq!(
+        run(&c, &f, id, &format!("{url}-other")).await,
+        Err(HttpError::Kernel(Error::InvalidInput))
+    );
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 8);
+    assert!(!f.dir.path().join("output").exists());
+    run(&c, &f, id, &url).await.unwrap();
+    assert!(!job.await.unwrap()[1].contains("Range:"));
+    assert_eq!(f.bytes(), b"new");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn completed_stream_trusts_presence_but_missing_output_clears_completion_and_ranges() {
+    let reply = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"v1\"\r\n\r\nabcdefgh";
+    let (url, job) = server(vec![reply, reply]).await;
+    let f = Fixture::new().await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    run(&c, &f, id, &url).await.unwrap();
+    assert!(!f.h.units(id).await.unwrap().is_empty());
+    let dir = f.close().await;
+
+    // 即使长度和内容均有变化，重启也只恢复已提交的记录，不读写输出正文。
+    fs::write(dir.path().join("output"), b"x").unwrap();
+    let f = Fixture::open(dir).await;
+    f.h.management().prepare_task(id).await.unwrap();
+    let state = f.h.snapshot(id).await.unwrap().task;
+    assert_eq!(state.download, Download::Completed);
+    assert_eq!((state.recoverable, state.written), (8, 8));
+    assert_eq!(f.bytes(), b"x");
+    let dir = f.close().await;
+
+    fs::remove_file(dir.path().join("output")).unwrap();
+    let f = Fixture::open(dir).await;
+    assert_eq!(
+        f.h.snapshot(id).await.unwrap().task.download,
+        Download::Completed
+    );
+    assert!(!f.dir.path().join("output").exists());
+    f.h.management().prepare_task(id).await.unwrap();
+    let state = f.h.snapshot(id).await.unwrap().task;
+    assert_ne!(state.download, Download::Completed);
+    assert_eq!((state.recoverable, state.written), (0, 0));
+    assert!(f.h.units(id).await.unwrap().is_empty());
+    // 重建的空文件再次启动时已存在，不能因此恢复已撤销的旧进度。
+    let f = Fixture::open(f.close().await).await;
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 0);
+    run(&c, &f, id, &url).await.unwrap();
+    assert!(!job.await.unwrap()[1].contains("Range:"));
+    assert_eq!(f.bytes(), b"abcdefgh");
     f.close().await;
 }
 

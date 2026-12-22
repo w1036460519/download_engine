@@ -12,7 +12,7 @@ pub(super) fn prepare(file: &File, path: &Path) {
 #[cfg(any(windows, test))]
 fn try_enable(file: &File, path: &Path, enable: impl FnOnce(&File) -> std::io::Result<()>) {
     if let Err(error) = enable(file) {
-        // 只降级可选的稀疏属性。后续写入、同步、身份检查仍必须成功。
+        // 只降级可选的稀疏属性。后续写入、同步和内容校验仍必须成功。
         super::diagnostics::fallback("set_sparse", path, &error);
     }
 }

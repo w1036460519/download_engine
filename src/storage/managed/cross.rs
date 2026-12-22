@@ -6,15 +6,8 @@ impl Managed {
         self.manifest.cross_file.as_ref().ok_or(Error::InvalidStore)
     }
 
-    pub(in crate::storage) fn compact_parts(
-        &self,
-        dest: &OwnedFile,
-        units: &[Unit],
-    ) -> Result<(), Error> {
-        let state = self.ledger.lock().map_err(|_| Error::Storage)?;
-        self.current(&state, None)?;
-        self.cross
-            .copy_committed(self.parts_file()?, dest, units, Some(&state.records))
+    pub(in crate::storage) fn is_crossing(&self, range: &Range<u64>) -> Result<bool, Error> {
+        Ok(self.cross.record(range)?.is_some())
     }
 
     fn write_padding(&self, state: &mut Ledger, offset: u64, data: &[u8]) -> Result<(), Error> {
@@ -51,7 +44,7 @@ impl Managed {
         Ok(())
     }
 
-    // 调用前已验证整片。从同一条记录定位各输出范围，复核时只修复身份未变的托管文件。
+    // 调用前已验证整片。从同一条记录定位各输出范围，复核时只修复已登记路径上的托管文件。
     pub(super) fn project(
         &self,
         state: &mut Ledger,

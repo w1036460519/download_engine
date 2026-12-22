@@ -20,7 +20,6 @@ pub(crate) struct ServerAttempt<'a> {
     pub generation: u64,           // 每次重拨使用新编号
     pub cancel: CancellationToken, // 暂停只撤销本次拨号或已建立的连接
     pub timeout: Duration,         // 建连和登录共用截止时间
-    pub retry: Duration,           // 故障退避基数
 }
 
 impl Network {
@@ -91,7 +90,6 @@ impl ServerLease {
             generation,
             cancel,
             timeout: limits.attempt_timeout.min(limits.timeout),
-            retry: limits.retry,
         })
     }
 }

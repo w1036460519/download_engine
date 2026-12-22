@@ -1,6 +1,6 @@
 //! 校验、用户进度及可分享范围互相独立。跨文件片按整片授权，再按真实文件计量。
 use super::*;
-use crate::storage::{Layout, Managed, StreamEnd};
+use crate::storage::{Entry, Layout, Managed, StreamEnd};
 
 impl Task {
     pub(super) fn selected_size(&self) -> Option<u64> {
@@ -17,11 +17,20 @@ impl Task {
     pub(super) fn accept_unit(&mut self, range: Range<u64>) {
         if let Some(disk) = &self.managed {
             let grant = disk.manifest.eligible(range.clone());
-            for (part, span) in disk.manifest.slices(range) {
+            for (index, part, span) in disk.manifest.indexed_slices(range) {
                 if !part.selected {
                     continue;
                 }
+                let before = self.verified.bytes;
                 self.verified.insert(span.clone());
+                // 只累计当前文件的新增覆盖量。重复回执、填充和 .parts 中未选文件的内容不计入。
+                if matches!(disk.manifest.layout, Layout::Torrent { .. }) {
+                    if self.verified_by_part.is_empty() {
+                        self.verified_by_part =
+                            vec![0; disk.manifest.parts.len()].into_boxed_slice();
+                    }
+                    self.verified_by_part[index] += self.verified.bytes - before;
+                }
                 self.durable.insert(span.clone());
                 if grant && part.share {
                     self.authorized.insert(span);
@@ -75,20 +84,22 @@ impl Engine {
         Some((task.durable.bytes, complete))
     }
 
-    pub(crate) fn http_output(&self, id: TaskId) -> Result<std::path::PathBuf, Error> {
-        let t = self.tasks.get(&id).ok_or(Error::Missing)?;
-        let disk = t
-            .managed
-            .as_ref()
-            .filter(|d| d.manifest.stream())
-            .ok_or(Error::Unsupported)?;
-        Ok(disk
-            .manifest
-            .files()
-            .next()
-            .ok_or(Error::InvalidStore)?
-            .path
-            .clone())
+    pub(crate) fn single_output(
+        &self,
+        id: TaskId,
+        protocol: Protocol,
+    ) -> Result<std::path::PathBuf, Error> {
+        let task = self.tasks.get(&id).ok_or(Error::Missing)?;
+        if task.key.protocol != protocol {
+            return Err(Error::Unsupported);
+        }
+        let disk = task.managed.as_ref().ok_or(Error::Unsupported)?;
+        let file = match protocol {
+            Protocol::Http if disk.manifest.stream() => disk.manifest.files().next(),
+            Protocol::Ed2k => disk.manifest.single(),
+            _ => return Err(Error::Unsupported),
+        };
+        Ok(file.ok_or(Error::InvalidStore)?.path.clone())
     }
 
     // 暂停时也能核对重启后补回的地址。此处不创建文件，也不发起网络工作。
@@ -98,7 +109,7 @@ impl Engine {
             return Err(Error::Deleting);
         }
         if t.key.protocol != Protocol::Http
-            || t.key.fingerprint != fingerprint
+            || fingerprint != t.key.fingerprint
             || !t.managed.as_ref().is_some_and(|m| m.manifest.stream())
         {
             return Err(Error::InvalidInput);
@@ -145,6 +156,9 @@ impl Engine {
         direction: Direction,
     ) -> Result<Protocol, Error> {
         let t = self.tasks.get(&id).ok_or(Error::Missing)?;
+        if t.needs_prepare && !t.paused {
+            return Err(Error::Draining);
+        }
         if direction == Direction::Download {
             self.check_work(id, None)?;
         } else {
@@ -161,7 +175,7 @@ impl Engine {
             if t.key.protocol == Protocol::Http {
                 return Err(Error::Unsupported);
             }
-            if t.offline || t.manual_stop || t.progress.lock().unwrap().reached() {
+            if t.offline || t.sharing_stopped() || t.progress.lock().unwrap().reached() {
                 return Err(Error::SharingStopped);
             }
             if t.managed.as_ref().is_some_and(|d| d.revoked()) {
@@ -205,6 +219,35 @@ impl Engine {
         Ok(id)
     }
 
+    // 仅显式恢复已有实例时接受已分配的编号路径。新建与查回执仍按请求路径判重。
+    pub(crate) fn match_ed2k(
+        &self,
+        id: TaskId,
+        key: &TaskKey,
+        mut layout: Layout,
+    ) -> Result<Option<TaskId>, Error> {
+        let task = self.tasks.get(&id).ok_or(Error::Missing)?;
+        if task.key.protocol != Protocol::Ed2k || task.key.fingerprint != key.fingerprint {
+            return Err(Error::Conflict);
+        }
+        if task.key.destination != key.destination {
+            let Layout::Files(entries) = &mut layout else {
+                return Err(Error::Conflict);
+            };
+            let [Entry::Selected { path, .. }] = entries.as_mut_slice() else {
+                return Err(Error::Conflict);
+            };
+            if path.to_str() != Some(key.destination.as_str())
+                || *path != self.single_output(id, Protocol::Ed2k)?
+            {
+                return Err(Error::Conflict);
+            }
+            // 只归一化已核对的真实路径，其余布局字段仍须与建档时完全一致。
+            *path = task.key.destination.clone().into();
+        }
+        self.duplicate(&task.key, Some(&layout))
+    }
+
     // 改选可能改变首个输出。显式恢复已有实例时按原始种子身份及整个当前布局核对。
     pub(crate) fn match_torrent(
         &self,
@@ -219,19 +262,39 @@ impl Engine {
         self.duplicate(&task.key, layout)
     }
 
-    pub(crate) fn begin_selection(&mut self, id: TaskId) -> Result<(), Error> {
+    /// 内容和路径没有变化时保留当前调度与读写凭证，不打断正在下载的片。
+    pub(crate) fn begin_selection(
+        &mut self,
+        id: TaskId,
+        outputs: &[Option<std::path::PathBuf>],
+    ) -> Result<bool, Error> {
         let task = self.task_mut(id)?;
         task.require_recovery()?;
-        if !task
-            .managed
-            .as_ref()
-            .is_some_and(|d| matches!(d.manifest.layout, Layout::Torrent { .. }))
-        {
+        let Some(Layout::Torrent { entries, .. }) =
+            task.managed.as_ref().map(|d| &d.manifest.layout)
+        else {
             return Err(Error::Unsupported);
+        };
+        let mut requested = outputs.iter();
+        let mut same = true;
+        for entry in entries {
+            let current = match entry {
+                Entry::Selected { path, .. } => Some(path),
+                Entry::Skip(_) => None,
+                Entry::Padding(_) => continue,
+                Entry::Private { .. } => return Err(Error::InvalidStore),
+            };
+            same &= current == requested.next().ok_or(Error::InvalidInput)?.as_ref();
+        }
+        if requested.next().is_some() || outputs.iter().all(Option::is_none) {
+            return Err(Error::InvalidInput);
+        }
+        if same {
+            return Ok(false);
         }
         task.finalizing = true;
         task.stop();
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn end_selection(
@@ -245,17 +308,31 @@ impl Engine {
         let Some(recovered) = result else {
             return Ok(());
         };
-        let disk = recovered.managed.ok_or(Error::InvalidStore)?;
-        registry.reselect(id, &disk.manifest, &recovered.ranges);
-        task.managed = Some(disk);
+        if recovered.state.id != id || task.managed.is_some() != recovered.managed.is_some() {
+            return Err(Error::InvalidStore);
+        }
+        if task.key.protocol == Protocol::Bt
+            && let Some(disk) = &recovered.managed
+        {
+            registry.reselect(id, &disk.manifest, &recovered.ranges);
+        }
+        task.deferred_completion = recovered
+            .blocked
+            .map(|reason| (reason, recovered.state.completed));
+        task.stream_end = recovered.state.stream_end;
+        task.http_length = recovered.state.http_length;
+        task.managed = recovered.managed;
         task.authorized = Ranges::default();
         task.durable = Ranges::default();
         task.verified = Ranges::default();
+        task.verified_by_part = Box::default();
         for range in recovered.ranges {
             task.accept_unit(range);
         }
-        task.progress.lock().unwrap().completed_size =
-            recovered.state.completed.then_some(task.durable.bytes);
+        let complete = recovered.blocked.is_none()
+            && recovered.state.completed
+            && Some(task.durable.bytes) == task.selected_size();
+        task.progress.lock().unwrap().completed_size = complete.then_some(task.durable.bytes);
         Ok(())
     }
 
@@ -289,18 +366,8 @@ impl Engine {
     pub(crate) fn attach(&mut self, id: TaskId, disk: Managed) -> Result<(), Error> {
         let task = self.task_mut(id)?;
         task.size = disk.manifest.length;
+        task.needs_prepare = task.paused;
         task.managed = Some(Arc::new(disk));
-        Ok(())
-    }
-
-    pub(crate) fn begin_purge(&mut self, id: TaskId) -> Result<(), Error> {
-        let t = self.tasks.get_mut(&id).ok_or(Error::Missing)?;
-        if t.deleting && !t.purging {
-            return Err(Error::Deleting);
-        }
-        t.purging = true;
-        t.deleting = true;
-        t.stop();
         Ok(())
     }
 
@@ -308,15 +375,14 @@ impl Engine {
         self.tasks.get(&id)?.managed.as_ref()
     }
 
-    pub(crate) fn has_parts(&self, id: TaskId) -> bool {
-        self.tasks
-            .get(&id)
-            .and_then(|t| t.managed.as_ref())
-            .is_some_and(|d| d.manifest.cross_file.is_some())
-    }
-
-    pub(crate) fn purging(&self, id: TaskId) -> bool {
-        self.tasks.get(&id).is_some_and(|t| t.purging)
+    /// 同一次控制器查询内借用清单与进度，避免改选前后的文件索引错配。
+    pub(crate) fn bt_manifest(
+        &self,
+        id: TaskId,
+    ) -> Result<(&crate::storage::Manifest, &[u64]), Error> {
+        let task = self.tasks.get(&id).ok_or(Error::Missing)?;
+        let disk = task.managed.as_ref().ok_or(Error::Missing)?;
+        Ok((&disk.manifest, &task.verified_by_part))
     }
 
     pub(crate) fn finish_managed(

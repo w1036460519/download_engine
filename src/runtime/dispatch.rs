@@ -1,5 +1,8 @@
 //! 单个事件循环持有来源和重试时钟。驱动各自运行，等待控制回执时仍能释放传输许可。
-use super::{Binding, Config, HttpState, HttpTask, Request, Source};
+use super::{
+    Binding, BtState, BtTask, Config, DriverState, Ed2kState, Ed2kTask, HttpState, HttpTask,
+    Request, Source, TaskStatus,
+};
 use crate::{
     Direction, Download, EngineHandle, Error, Protocol, TaskId, bandwidth::Flow, http::HttpError,
     network::NetworkError,
@@ -16,6 +19,7 @@ use tokio::{
 
 struct Entry {
     source: Source,
+    events: crate::task::TaskEvents,
     status: watch::Sender<HttpState>,
     retries: u8,
     wait: Option<(Instant, HttpError)>,
@@ -23,9 +27,10 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(source: Source) -> Self {
+    fn new(source: Source, events: crate::task::TaskEvents) -> Self {
         Self {
             source,
+            events,
             status: watch::channel(HttpState::Queued).0,
             retries: 0,
             wait: None,
@@ -41,11 +46,13 @@ impl Entry {
     }
 
     fn publish(&self, state: HttpState) {
-        self.status.send_if_modified(|old| {
+        if self.status.send_if_modified(|old| {
             let changed = *old != state;
             *old = state;
             changed
-        });
+        }) {
+            self.events.publish();
+        }
     }
 
     fn ready(&mut self, gate: Option<HttpState>, now: Instant, next: &mut Option<Instant>) -> bool {
@@ -92,30 +99,41 @@ struct Dispatcher {
 }
 
 impl Dispatcher {
-    async fn state(&self, id: TaskId) -> Result<HttpState, Error> {
-        let task = self.h.snapshot(id).await?.task;
-        if task.protocol != Protocol::Http {
-            return Err(Error::Unsupported);
-        }
-        if task.download == Download::Completed {
-            return Ok(HttpState::Completed);
-        }
-        Ok(self
-            .jobs
-            .get(&id)
-            .map_or(HttpState::AwaitingSource, |job| *job.status.borrow()))
+    // 每一项只读内存中的登记表和 watch，不对控制器发起额外的逐任务请求。
+    fn status(&self, id: TaskId, view: crate::controller::TaskView) -> TaskStatus {
+        let driver = match view.task.protocol {
+            Protocol::Http if view.task.download == Download::Completed => {
+                DriverState::Http(HttpState::Completed)
+            }
+            Protocol::Http => DriverState::Http(
+                self.jobs
+                    .get(&id)
+                    .map_or(HttpState::AwaitingSource, |job| *job.status.borrow()),
+            ),
+            Protocol::Bt => {
+                DriverState::Bt(self.bt.state(id, BtState::AwaitingSource, BtTask::state))
+            }
+            Protocol::Ed2k => DriverState::Ed2k(self.ed2k.jobs.state(
+                id,
+                Ed2kState::AwaitingSource,
+                Ed2kTask::state,
+            )),
+        };
+        TaskStatus { id, view, driver }
     }
 
     async fn bind(&mut self, binding: Binding, source: Source) -> Result<HttpTask, HttpError> {
         let client = &self.config.http;
         let id = match binding {
-            Binding::Add { output, paused } => {
-                // 规范化父目录，保留期望文件名。路径别名不应为同一 URL 启动第二个驱动。
-                let output =
-                    tokio::task::spawn_blocking(move || crate::storage::canonical_output(&output))
-                        .await
-                        .map_err(|_| Error::Storage)??;
-                client.add(&self.h, &source.url, output, paused).await?
+            Binding::Add {
+                output,
+                paused,
+                input,
+            } => {
+                let output = crate::storage::canonical_output(output).await?;
+                client
+                    .add_with_input(&self.h, &source.url, output, paused, input)
+                    .await?
             }
             Binding::Restore(id) => {
                 client.check_source(&self.h, id, &source.url).await?;
@@ -123,7 +141,10 @@ impl Dispatcher {
             }
         };
         let disk = source.disk;
-        let job = self.jobs.entry(id).or_insert_with(|| Entry::new(source));
+        let job = self.jobs.entry(id).or_insert_with(|| {
+            self.h.events.publish();
+            Entry::new(source, self.h.events.clone())
+        });
         if job.source.disk != disk {
             return Err(Error::Conflict.into());
         }
@@ -281,13 +302,14 @@ impl Dispatcher {
                         self.bt.request(request, &self.h, self.config.network).await;
                         continue;
                     }
-                    Some(Request::FailedP2p(reply)) => {
-                        let failed = self.bt.failed_ids().chain(self.ed2k.jobs.failed_ids()).collect();
-                        let _ = reply.send(failed);
+                    Some(Request::State(id,reply)) => {
+                        let _ = reply.send(self.h.snapshot(id).await.map(|view| self.status(id, view)));
                         continue;
                     }
-                    Some(Request::State(id,reply)) => {
-                        let _ = reply.send(self.state(id).await);
+                    Some(Request::List(rows, reply)) => {
+                        if !reply.is_closed() {
+                            let _ = reply.send(rows.into_iter().map(|(id, view)| self.status(id, view)).collect());
+                        }
                         continue;
                     }
                     Some(Request::Bind(target,source,reply)) => {
@@ -298,8 +320,8 @@ impl Dispatcher {
                     }
                 },
                 changed = updates.changed() => changed.map_err(|_| Error::Closed)?,
-                result = self.bt.reap() => { result?; continue; }
-                result = self.ed2k.jobs.reap() => { result?; continue; }
+                result = self.bt.reap() => { result?; self.h.events.publish(); continue; }
+                result = self.ed2k.jobs.reap() => { result?; self.h.events.publish(); continue; }
                 changed = availability.changed() => changed.map_err(|_| Error::Closed)?,
                 Some(result) = self.active.join_next(), if !self.active.is_empty() => {
                     let (id,result) = result.map_err(|_|Error::Closed)?;
@@ -361,10 +383,13 @@ mod tests {
 
     #[test]
     fn offline_and_pause_freeze_one_pending_timer_and_never_wake_early() {
-        let mut entry = Entry::new(Source {
-            url: "https://example.invalid/".into(),
-            disk: DiskId(1),
-        });
+        let mut entry = Entry::new(
+            Source {
+                url: "https://example.invalid/".into(),
+                disk: DiskId(1),
+            },
+            Default::default(),
+        );
         let now = Instant::now();
         let at = |secs| now + Duration::from_secs(secs);
         entry.wait = Some((at(12), HttpError::Status(503)));

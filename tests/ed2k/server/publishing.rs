@@ -44,10 +44,11 @@ async fn completed_file_republish_obeys_policy_pause_and_per_server_interval() {
     command(&f, Command::Pause(Target::Task(task.id()))).await;
     assert_eq!(t.report().unwrap().published, None);
     command(&f, Command::Resume(Target::Task(task.id()))).await;
+    f.h.management().prepare_task(task.id()).await.unwrap();
     quiet(&mut s).await;
     drop(s);
     wait(&client, |s| matches!(s, State::Waiting { .. })).await;
-    elapse(2).await;
+    elapse(16).await;
     let mut s = authorized(&l, &client, 0x11).await;
     quiet(&mut s).await;
     elapse(60).await;

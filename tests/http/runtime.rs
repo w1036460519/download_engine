@@ -78,6 +78,80 @@ async fn open(dir: &TempDir) -> Runtime {
     Runtime::open_trial(settings(), dir.path()).await.unwrap()
 }
 
+#[tokio::test]
+async fn http_identity_requires_original_request_and_never_uses_the_representation_digest() {
+    use download_kernel::{TaskKey, storage::Layout};
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().canonicalize().unwrap().join("item");
+    let app = open(&dir).await;
+    let base = "http://127.0.0.1/item";
+    let first = format!("{base}#one");
+    let second = format!("{base}#two");
+    // 规范化后两者发送同一请求，但表示摘要只能校验续传，不能授权任务。
+    let key = TaskKey {
+        protocol: Protocol::Http,
+        fingerprint: format!("http1:{}", hex::encode(Sha256::digest(base))),
+        destination: output.to_str().unwrap().into(),
+    };
+    let Outcome::Added(other) = app
+        .management()
+        .submit(Command::AddLayout {
+            key,
+            layout: Layout::Stream(output.clone()),
+            paused: true,
+        })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let add = |url: &str| {
+        let url = url.to_owned();
+        let output = output.clone();
+        let app = &app;
+        async move { app.add_http(&url, output, DISK, true).await.unwrap().id() }
+    };
+    let a = add(&first).await;
+    let b = add(&second).await;
+    assert_ne!(a, other);
+    assert_ne!(a, b);
+    assert_eq!(add(&first).await, a);
+    app.shutdown().await.unwrap();
+
+    let app = open(&dir).await;
+    for (id, wrong) in [(a, &second), (b, &first), (other, &first)] {
+        assert_eq!(
+            app.restore_http(id, wrong, DISK).await.err(),
+            Some(HttpError::Kernel(Error::InvalidInput))
+        );
+    }
+    for (id, url) in [(a, &first), (b, &second)] {
+        assert_eq!(
+            app.management()
+                .find_http(url, output.clone())
+                .await
+                .unwrap(),
+            Some(id)
+        );
+        assert_eq!(app.restore_http(id, url, DISK).await.unwrap().id(), id);
+    }
+    assert_eq!(
+        app.management()
+            .session()
+            .await
+            .unwrap()
+            .network
+            .recent_dials,
+        0
+    );
+    app.shutdown().await.unwrap();
+}
+
 async fn apply(app: &Runtime, cmd: Command) {
     let receipt = app.management().submit(cmd).await.unwrap();
     assert_eq!(
@@ -95,6 +169,154 @@ async fn wait(task: &mut HttpTask, state: HttpState) {
 
 async fn next(l: &TcpListener) -> TcpStream {
     timeout(TIME, l.accept()).await.unwrap().unwrap().0
+}
+
+#[tokio::test]
+async fn io_events_report_connection_body_and_release_without_polling() {
+    use std::collections::HashSet;
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let mut io = app.io_events();
+    let (listener, addr) = listen().await;
+    let task = app
+        .add_http(
+            &format!("http://{addr}/body"),
+            dir.path().join("data"),
+            DISK,
+            false,
+        )
+        .await
+        .unwrap();
+    let id = task.id();
+    let mut peer = next(&listener).await;
+    // 仅发送响应头。建立物理连接即可收到详情变更，尚无正文或写盘进度。
+    exchange(&mut peer, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n").await;
+    timeout(TIME, io.changed()).await.unwrap().unwrap();
+    assert_eq!(app.take_io_changes().0, Some(HashSet::from([id])));
+    assert_eq!(app.management().connections(id).await.unwrap().len(), 1);
+    assert_eq!(app.task_transferred(id, Down), 0);
+    peer.write_all(b"abcd").await.unwrap();
+    timeout(TIME, io.changed()).await.unwrap().unwrap();
+    assert_eq!(app.take_io_changes().0, Some(HashSet::from([id])));
+    assert_eq!(app.task_transferred(id, Down), 4);
+    // 保持余下正文未发送，暂停后连接释放且已结算流量不变。
+    apply(&app, Command::Pause(Target::Task(id))).await;
+    timeout(TIME, io.changed()).await.unwrap().unwrap();
+    assert_eq!(app.take_io_changes().0, Some(HashSet::from([id])));
+    assert_eq!(app.task_transferred(id, Down), 4);
+    assert!(app.management().connections(id).await.unwrap().is_empty());
+    assert!(!io.has_changed().unwrap());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn task_events_deliver_writes_completion_and_removal_without_polling() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let mut events = app.task_events();
+    let (listener, addr) = listen().await;
+    let path = dir.path().join("data");
+    let mut task = app
+        .add_http(&format!("http://{addr}/body"), path.clone(), DISK, true)
+        .await
+        .unwrap();
+    let id = task.id();
+    wait(&mut task, HttpState::Paused).await;
+    assert!(events.has_changed().unwrap());
+    app.task_status(id).await.unwrap();
+    events.borrow_and_update();
+    // 查询不会触发第二轮通知，空闲的数据库定期保存也不会唤醒订阅者。
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(91)).await;
+    for _ in 0..3 {
+        app.task_list().await.unwrap();
+        app.task_status(id).await.unwrap();
+        app.management().connections(id).await.unwrap();
+        app.management().session().await.unwrap();
+    }
+    tokio::time::resume();
+    assert!(!events.has_changed().unwrap());
+
+    apply(&app, Command::Resume(Target::Task(id))).await;
+    let mut peer = next(&listener).await;
+    exchange(&mut peer, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n").await;
+    timeout(TIME, async {
+        loop {
+            events.changed().await.unwrap();
+            if app.task_status(id).await.unwrap().view.task.selected_size == Some(8) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    // 只发送第一个块，再等待主动通知。无 ETag 时不会额外提交中间断点。
+    peer.write_all(b"abcd").await.unwrap();
+    timeout(TIME, async {
+        loop {
+            events.changed().await.unwrap();
+            if app.task_status(id).await.unwrap().view.task.written == 4 {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"abcd");
+    peer.write_all(b"efgh").await.unwrap();
+    timeout(TIME, async {
+        loop {
+            events.changed().await.unwrap();
+            if app.http_state(id).await.unwrap() == HttpState::Completed {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"abcdefgh");
+    events.borrow_and_update();
+    apply(&app, Command::Remove(id)).await;
+    assert!(events.has_changed().unwrap());
+    assert!(app.task_list().await.unwrap().is_empty());
+    app.shutdown().await.unwrap();
+    assert!(events.has_changed().is_err());
+}
+
+#[tokio::test]
+async fn task_events_wake_when_http_driver_fails_without_a_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = settings();
+    config.retry.max_retries = 0;
+    let app = Runtime::open_trial(config, dir.path()).await.unwrap();
+    let (listener, addr) = listen().await;
+    let task = app
+        .add_http(
+            &format!("http://{addr}/busy"),
+            dir.path().join("data"),
+            DISK,
+            false,
+        )
+        .await
+        .unwrap();
+    let mut peer = next(&listener).await;
+    exchange(&mut peer, "").await;
+    let mut events = app.task_events();
+    peer.write_all(BUSY.as_bytes()).await.unwrap();
+    timeout(TIME, async {
+        loop {
+            events.changed().await.unwrap();
+            if matches!(
+                app.http_state(task.id()).await.unwrap(),
+                HttpState::Failed(_)
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -141,6 +363,34 @@ async fn disconnect_during_header_wait_restores_without_spending_the_retry_budge
 }
 
 #[tokio::test]
+async fn receipt_lookup_works_before_and_after_commit_when_parent_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let dest = dir.path().canonicalize().unwrap().join("volume");
+    let output = dest.join("out");
+    let url = "https://localhost/data";
+    let m = app.management();
+    assert_eq!(m.find_http(url, output.clone()).await.unwrap(), None);
+    assert!(!dest.exists());
+    fs::create_dir(&dest).unwrap();
+    let id = app
+        .add_http(url, output.clone(), DISK, true)
+        .await
+        .unwrap()
+        .id();
+    fs::rename(&dest, dest.with_file_name("moved")).unwrap();
+    assert_eq!(m.find_http(url, output.clone()).await.unwrap(), Some(id));
+    assert_eq!(
+        m.find_http("https://localhost/other", output)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(!dest.exists());
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn explicit_parent_alias_is_not_a_new_download_destination() {
     let dir = tempfile::tempdir().unwrap();
     let app = open(&dir).await;
@@ -156,7 +406,7 @@ async fn explicit_parent_alias_is_not_a_new_download_destination() {
         .unwrap();
     assert_eq!(first.id(), second.id());
     assert_eq!(app.management().task_ids().await.unwrap(), [first.id()]);
-    assert!(!dir.path().join("out (1)").exists());
+    assert!(!dir.path().join("out（1）").exists());
     app.shutdown().await.unwrap();
 }
 
@@ -233,7 +483,7 @@ async fn one_job_per_instance_honors_all_gates_and_priority() {
     }
     app.shutdown().await.unwrap();
     assert_eq!(m.list().await, Err(Error::Closed));
-    let db = fs::read(dir.path().join("kernel-trial/tasks.sqlite3")).unwrap();
+    let db = fs::read(dir.path().join("application/db/tasks.sqlite3")).unwrap();
     assert!(
         !db.windows(b"local-secret".len())
             .any(|s| s == b"local-secret")
@@ -326,6 +576,40 @@ async fn paused_restart_validates_address_before_resuming_one_verified_prefix() 
             .recent_dials,
         0
     );
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restored_output_is_not_created_by_listing_binding_or_resuming_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let (listener, addr) = listen().await;
+    let url = format!("http://{addr}/idle");
+    let output = dir.path().join("idle");
+    let id = app
+        .add_http(&url, output.clone(), DISK, true)
+        .await
+        .unwrap()
+        .id();
+    app.shutdown().await.unwrap();
+    fs::remove_file(&output).unwrap();
+
+    let app = open(&dir).await;
+    app.set_online(false).await.unwrap();
+    assert_eq!(app.management().list().await.unwrap().len(), 1);
+    assert!(!output.exists());
+    let mut task = app.restore_http(id, &url, DISK).await.unwrap();
+    wait(&mut task, HttpState::Paused).await;
+    assert!(!output.exists());
+    apply(&app, Command::Resume(Target::Task(id))).await;
+    wait(&mut task, HttpState::Offline).await;
+    assert!(!output.exists());
+
+    app.set_online(true).await.unwrap();
+    let request = exchange(next(&listener).await, OK).await;
+    assert!(!request.contains("Range:"));
+    wait(&mut task, HttpState::Completed).await;
+    assert_eq!(fs::read(output).unwrap(), b"data");
     app.shutdown().await.unwrap();
 }
 

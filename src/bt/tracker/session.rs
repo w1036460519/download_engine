@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     Direction, Download, Scope, Snapshot,
+    backoff::TRACKER,
     bt::{
         bt_log,
         discovery::{Grant, Source},
@@ -556,12 +557,9 @@ impl Session {
             }
             Err(e) => {
                 state = Reachability::failure(e).unwrap_or(Reachability::Unreachable);
-                stats.consecutive_failures = stats.consecutive_failures.saturating_add(1);
                 stats.failures += 1;
                 stats.timeouts += u64::from(e == Failure::Timeout);
-                // 连续失败从 15 秒起翻倍，最长等待一小时。成功回复会清零连续失败次数。
-                let delay = (15u64 << (stats.consecutive_failures - 1).min(8)).min(3600);
-                site.next = now + Duration::from_secs(delay);
+                site.next = now + TRACKER.failed(&mut stats.consecutive_failures);
                 if state == Reachability::Blocked {
                     site.disabled = true;
                 }
@@ -599,7 +597,7 @@ impl Session {
                                 source: Source::Tracker(self.swarm),
                                 referral: None,
                                 remote,
-                                until: site.next,
+                                until: Some(site.next),
                                 session: self.grant.clone(),
                                 allow: settings.peer.clone(),
                             },

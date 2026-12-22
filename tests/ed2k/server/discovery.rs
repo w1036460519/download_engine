@@ -130,6 +130,7 @@ async fn shared_hash_one_query_per_session_with_independent_task_grants() {
     assert_eq!(r.peers.len(), 1);
     assert!(ta.report().unwrap().peers.is_empty());
     command(&f, Command::Resume(Target::Task(a.id()))).await;
+    f.h.management().prepare_task(a.id()).await.unwrap();
     let old = ta.report().unwrap().peers.pop().unwrap();
     assert!(
         tb.connect(&old, config(), Instant::now() + TIME)
@@ -161,9 +162,11 @@ async fn stale_reply_after_pause_or_readd_cannot_fill_the_new_request() {
     let mut s = authorized(&l, &c, 1).await;
     quiet(&mut s).await;
     command(&f, Command::Resume(Target::Task(task.id()))).await;
+    f.h.management().prepare_task(task.id()).await.unwrap();
     query(&mut s, hash, 3).await;
     command(&f, Command::Pause(Target::Task(task.id()))).await;
     command(&f, Command::Resume(Target::Task(task.id()))).await;
+    f.h.management().prepare_task(task.id()).await.unwrap();
     quiet(&mut s).await;
     let stale = found(hash, &[([127, 0, 0, 1], 1234)]);
     s.write_all(&stale).await.unwrap();
@@ -224,7 +227,7 @@ async fn budget_survives_relogin_and_new_files_precede_periodic_reasks() {
     drop(s);
     wait(&c, |s| matches!(s, State::Waiting { .. })).await;
     assert!(active[0].report().unwrap().peers.is_empty());
-    elapse(2).await;
+    elapse(16).await;
     let mut s = authorized(&l, &c, 1).await;
     assert_ne!(old.generation, active[0].report().unwrap().generation);
     assert!(

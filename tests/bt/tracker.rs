@@ -201,6 +201,9 @@ async fn failed_tracker_records_backoff_then_recovers_without_logging_secrets() 
     for secret in ["pass", "secret", "127.0.0.1", "announce"] {
         assert!(!data.contains(secret));
     }
+    assert_eq!(report[0].consecutive_failures, 1);
+    // 旧版首次失败只等 15 秒。新策略到 30 秒之前没有新的请求。
+    jump(16).await;
     assert!(matches!(
         session
             .next(Instant::now() + Duration::from_millis(20))
@@ -208,9 +211,11 @@ async fn failed_tracker_records_backoff_then_recovers_without_logging_secrets() 
         Err(Failure::Timeout)
     ));
     assert_eq!(statuses(&f.h, task.id()), report);
-    jump(16).await;
+    jump(15).await;
     announce(&l, &mut session, &response(&[])).await;
-    assert_eq!(statuses(&f.h, task.id())[0].state, Reachability::Empty);
+    let recovered = statuses(&f.h, task.id())[0];
+    assert_eq!(recovered.state, Reachability::Empty);
+    assert_eq!(recovered.consecutive_failures, 0);
     f.close().await;
 }
 
@@ -300,6 +305,7 @@ async fn paused_overdue_announce_resumes_once_without_overriding_manual_pause() 
     assert!(timeout(Duration::from_millis(30), &mut next).await.is_err());
     assert_eq!(f.h.network().usage().recent_dials, 0);
     submit(&f, Command::Resume(Target::Task(t.id()))).await;
+    f.h.management().prepare_task(t.id()).await.unwrap();
     let body = response(&[]);
     let (result, request) = tokio::join!(next, reply(&l, &body));
     assert_eq!(result.unwrap().event, Event::Regular);
@@ -333,6 +339,7 @@ async fn cancellation_during_response_drains_before_pause_or_deletion_finishes()
         assert_eq!(s.read(&mut [0]).await.unwrap(), 0);
         if pause {
             submit(&f, Command::Resume(gate)).await;
+            f.h.management().prepare_task(t.id()).await.unwrap();
         }
     }
     assert!(matches!(

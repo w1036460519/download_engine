@@ -156,7 +156,7 @@ pub struct Limits {
     pub tickets: usize,                // 本地一次性票据记录上限，满时拒绝新协商
     pub timeout: Duration,             // 一轮路由尝试总时限
     pub attempt_timeout: Duration,     // 单次拨号或入站握手时限
-    pub retry: Duration,               // 路径失败退避基数
+    pub retry: Duration,               // 路径超时或不可达后的固定冷却时间
 }
 
 /// 驱动必须区分网络故障和协议拒绝。只有不可达、超时才会触发协助。

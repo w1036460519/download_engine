@@ -27,11 +27,16 @@ impl DiskAccess {
         let guard = lease.clone();
         let (result, notice) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let written = guard.run.downloading().then(|| disk.written());
             let result = if guard.is_cancelled() {
                 Err(Error::Stale)
             } else {
                 crate::storage::with_task(guard.run.task_id(), || job(&disk))
             };
+            // 在实际写盘线程发出通知。外层等待超时也不会漏掉已写入的进度。
+            if written.is_some_and(|before| before != disk.written()) {
+                guard.run.events.publish();
+            }
             let notice = if matches!(result, Err(Error::FileChanged)) {
                 disk.revoke();
                 // 外层 future 即使因超时被丢弃，文件变化也必须独立通知控制器。

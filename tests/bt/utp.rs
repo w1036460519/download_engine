@@ -274,6 +274,7 @@ async fn pause_interrupts_passive_wait_and_a_zero_window_handshake() {
         Err(BtError::Cancelled)
     );
     command(&f, Command::Resume(Target::Task(id))).await;
+    f.h.management().prepare_task(id).await.unwrap();
     let remote = server.local_addr().unwrap();
     let dial = {
         let task = task.clone();

@@ -226,6 +226,7 @@ async fn pause_drains_the_active_slot_resume_keeps_only_live_candidates_and_rota
     assert!(s.peers().await.unwrap().is_empty());
     assert_eq!(f.h.network().usage().connected, 0);
     command(&f, Command::Resume(task_target)).await;
+    f.h.management().prepare_task(task.id()).await.unwrap();
     let live = single_peer(&s).await;
     assert_eq!(live.sources(), [TRACKER]);
     let (mut socket, job) = start_dial(live, &target, hash).await;

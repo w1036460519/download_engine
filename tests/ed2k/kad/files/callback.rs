@@ -304,6 +304,7 @@ async fn wrong_user_gets_no_hello_and_old_candidates_cannot_survive_a_pause() {
     });
     assert_eq!(got, Err(Ed2kError::Cancelled));
     command(&f, Command::Resume(Target::Task(task.id()))).await;
+    f.h.management().prepare_task(task.id()).await.unwrap();
     let net = f.h.network();
     let before = net.usage().recent_dials;
     assert_eq!(

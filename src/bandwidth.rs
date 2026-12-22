@@ -1,4 +1,6 @@
 //! 每次只授权一次非阻塞 I/O。限速器内部的短期许可不会交给调用方跨 await 保存。
+mod activity;
+pub(crate) use activity::Activity;
 mod bucket;
 mod socket;
 pub use socket::{BtTraffic, SocketBytes};
@@ -344,6 +346,11 @@ impl Drop for Ticket<'_> {
             }
         }
         s.wake_next();
+        drop(s);
+        // 正文结算早于落盘，重复块或校验失败的流量也应更新会话明细。
+        if self.used != 0 {
+            self.owner.sockets.activity.task(self.flow.0);
+        }
     }
 }
 

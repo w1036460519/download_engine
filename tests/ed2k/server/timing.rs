@@ -31,7 +31,7 @@ async fn welcome_does_not_extend_login_and_partial_frames_have_a_deadline() {
     })
     .await;
     eof(&mut s).await;
-    elapse(2).await;
+    elapse(16).await;
     let (mut s, _) = accept(&l, &c).await;
     s.write_all(&packet(BASE, 0x34, &[0; 8])[..6])
         .await
@@ -98,11 +98,11 @@ async fn quick_disconnects_back_off_per_endpoint_and_recheck_address_authorizati
     let permission = allowed.clone();
     cfg.allow = Arc::new(move |_| permission.load(Ordering::Acquire));
     let c = Client::start(&f.h, cfg).await.unwrap();
-    for (index, seconds) in [1, 2, 4, 1].into_iter().enumerate() {
+    for (index, seconds) in [15, 30, 45, 15].into_iter().enumerate() {
         let (s, session) = accept(&l, &c).await;
         assert_eq!(session.flags, 0);
         assert!(session.statistics.is_none());
-        if seconds == 4 {
+        if index == 2 {
             // 第三次断线前仍为短连接，第四次维持满一分钟后才清除前面的惩罚。
             allowed.store(false, Ordering::Release);
         }
@@ -117,13 +117,13 @@ async fn quick_disconnects_back_off_per_endpoint_and_recheck_address_authorizati
             unreachable!()
         };
         assert!(retry_at >= at + Duration::from_secs(seconds));
-        assert!(retry_at <= Instant::now() + Duration::from_millis(1250 * seconds));
+        assert!(retry_at <= Instant::now() + Duration::from_secs(seconds));
         assert!(!f.h.network().usage().ed2k_server);
         if index == 3 {
             break;
         }
-        elapse(2 * seconds).await;
-        if seconds == 4 {
+        elapse(seconds + 1).await;
+        if index == 2 {
             wait(&c, |s| {
                 matches!(
                     s,

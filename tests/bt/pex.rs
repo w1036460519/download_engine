@@ -342,6 +342,7 @@ async fn pause_revokes_introductions_and_resume_accepts_new_connections_only() {
     assert_eq!(job.await.unwrap(), Err(BtError::Cancelled));
     assert!(session.peers().unwrap().is_empty());
     command(&f, Command::Resume(Target::Task(task.id()))).await;
+    f.h.management().prepare_task(task.id()).await.unwrap();
     assert_eq!(peer.connect(config(), end()).await, Err(BtError::Cancelled));
     let (mut s, job) = dial(&task, THEIR, true).await;
     send(&mut s, &negotiate(8)).await;

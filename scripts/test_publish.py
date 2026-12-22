@@ -1,124 +1,81 @@
-"""Release tests use an in-memory stand-in. No GitHub credentials or network."""
+"""使用真实压缩包和模拟的 gh 命令验证发布流程，不访问 GitHub。"""
+import hashlib
 import io
+import json
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from platforms import PLATFORMS, select
-from publish import collect, digest, replace
-
-
-class Release:
-    def __init__(self, draft=True):
-        self.draft = draft
-        self.entries = {}
-        self.sequence = 0
-        self.corrupt = False
-        self.fail_target = None
-
-    def release(self):
-        return self.draft
-
-    def publish(self):
-        self.draft = False
-
-    def assets(self):
-        return {x["name"]: x.copy() for x in self.entries.values()}
-
-    def upload(self, paths):
-        for path in paths:
-            self.sequence += 1
-            self.entries[self.sequence] = dict(id=self.sequence, name=path.name, state="uploaded",
-                                               digest="corrupt" if self.corrupt else digest(path))
-
-    def rename(self, asset_id, name):
-        if self.fail_target == name:
-            self.fail_target = None
-            raise RuntimeError("injected failure")
-        if name in self.assets():
-            raise RuntimeError("duplicate asset")
-        self.entries[asset_id]["name"] = name
-
-    def remove(self, asset_id):
-        del self.entries[asset_id]
+from platforms import PLATFORMS
+from publish import collect, publish
 
 
 class ReleaseTest(unittest.TestCase):
+    tag = "kernel-v0.1.1"
+    commit = "a" * 40
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.remote = Release()
-        self.version = "kernel-v0.1.0"
-        self.subset = select({"ios-arm64": True, "windows-x64": True})
         for p in PLATFORMS:
-            self.package(p, b"old")
+            self.package(p)
 
-    def package(self, p, data, member=None):
-        output = self.root / ("kernel-" + p.name)
-        output.mkdir(exist_ok=True)
-        with tarfile.open(output / (p.library + ".tar.gz"), "w:gz") as tar:
+    def package(self, p, data=b"library", member=None):
+        with tarfile.open(self.root / (p.library + ".tar.gz"), "w:gz") as tar:
             entry = tarfile.TarInfo(member or p.library)
             entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
 
-    def prepare(self):
-        replace(self.remote, collect(self.root, PLATFORMS, self.version), "10-1")
-        self.assertFalse(self.remote.draft)
-        for p in self.subset:
-            self.package(p, b"new")
-        return collect(self.root, self.subset, self.version)
-
-    def test_partial_replacement_preserves_other_seven_assets(self):
-        files = self.prepare()
-        before = self.remote.assets()
-        replace(self.remote, files, "11-1")
-        after = self.remote.assets()
-        self.assertEqual(len(after), 9)
-        self.assertEqual(before.keys(), after.keys())
-        for name in before:
-            if name in files:
-                self.assertNotEqual(before[name]["id"], after[name]["id"])
-                self.assertEqual(after[name]["digest"], digest(files[name]))
-            else:
-                self.assertEqual(before[name], after[name])
-
-    def test_new_version_can_start_with_one_platform(self):
-        files = collect(self.root, self.subset[:1], "kernel-v0.2.0")
-        replace(self.remote, files, "12-1")
-        self.assertFalse(self.remote.draft)
-        self.assertEqual(list(self.remote.assets()), ["kernel-v0.2.0-ios-arm64.tar.gz"])
-
-    def test_reject_bad_package_before_release(self):
-        self.package(self.subset[0], b"")
+    def test_requires_all_libraries(self):
+        (self.root / (PLATFORMS[-1].library + ".tar.gz")).unlink()
         with self.assertRaises(ValueError):
-            collect(self.root, self.subset, self.version)
+            collect(self.root, self.tag)
+
+    def test_rejects_empty_or_legacy_library_and_bad_tag(self):
         with self.assertRaises(ValueError):
-            collect(self.root, PLATFORMS, "engine-v0.1.0")
+            collect(self.root, "engine-v0.1.1")
+        for data, name in [(b"", None), (b"old", "old.dll")]:
+            self.package(PLATFORMS[0], data, name)
+            with self.assertRaises(ValueError):
+                collect(self.root, self.tag)
 
-    def test_reject_legacy_library_inside_renamed_package(self):
-        p = self.subset[0]
-        self.package(p, b"old engine", member=f"download-{p.name}.{p.extension}")
-        with self.assertRaisesRegex(ValueError, "Incorrect archive contents"):
-            collect(self.root, self.subset, self.version)
+    def draft(self):
+        return {"tag_name": self.tag, "draft": True, "target_commitish": self.commit}
 
-    def test_bad_upload_preserves_old_assets(self):
-        files = self.prepare()
-        before = self.remote.assets()
-        self.remote.corrupt = True
-        with self.assertRaisesRegex(RuntimeError, "Upload verification failed"):
-            replace(self.remote, files, "13-1")
-        self.assertEqual(self.remote.assets(), before)
+    @patch("publish.gh")
+    def test_create_and_resume(self, gh):
+        files = collect(self.root, self.tag)
+        self.assertEqual([p.name for p in files], [f"{self.tag}-{p.name}.tar.gz" for p in PLATFORMS])
+        assets = [{"name": p.name, "state": "uploaded",
+                   "digest": "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()} for p in files]
+        for existing in ([], [self.draft()]):
+            gh.reset_mock()
+            gh.side_effect = [json.dumps([existing])] + ([] if existing else ["created"]) + [
+                "", "https://example.invalid", json.dumps(assets), ""]
+            publish(self.tag, self.commit, files)
+            gh.assert_any_call("release", "upload", self.tag, *map(str, files), "--clobber")
+            gh.assert_called_with("release", "edit", self.tag, "--draft=false", "--latest=false")
 
-    def test_rollback_after_second_asset_fails(self):
-        files = self.prepare()
-        before = self.remote.assets()
-        self.remote.fail_target = list(files)[1]
-        with self.assertRaisesRegex(RuntimeError, "injected failure"):
-            replace(self.remote, files, "14-1")
-        self.assertEqual(self.remote.assets(), before)
+    @patch("publish.gh")
+    def test_never_replaces_published_or_unrelated_draft(self, gh):
+        files = collect(self.root, self.tag)
+        for item in [dict(self.draft(), draft=False), dict(self.draft(), target_commitish="other")]:
+            gh.reset_mock()
+            gh.return_value = json.dumps([[item]])
+            with self.assertRaises(RuntimeError):
+                publish(self.tag, self.commit, files)
+            self.assertEqual(gh.call_count, 1)
 
-
-if __name__ == "__main__":
-    unittest.main()
+    @patch("publish.gh")
+    def test_failure_leaves_draft_unpublished(self, gh):
+        files = collect(self.root, self.tag)
+        for responses in [[subprocess.CalledProcessError(1, "gh")], ["", "url", "[]"]]:
+            gh.reset_mock()
+            gh.side_effect = [json.dumps([[self.draft()]])] + responses
+            with self.assertRaises((subprocess.CalledProcessError, RuntimeError)):
+                publish(self.tag, self.commit, files)
+            self.assertFalse(any(c.args[:2] == ("release", "edit") for c in gh.call_args_list))

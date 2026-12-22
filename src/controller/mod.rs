@@ -2,7 +2,10 @@
 mod disk;
 mod handle;
 pub use handle::EngineHandle;
+mod catalog;
+pub use catalog::BtOutputs;
 mod diagnostics;
+mod lookup;
 mod management;
 pub use diagnostics::{LimitView, SavedLimit, SessionView, TrafficView};
 mod operation;
@@ -58,6 +61,13 @@ impl Target {
     }
 }
 
+/// 由持久化 Manager 提供，随第一次建档提交。运行时不解析、不记录来源参数。
+/// data 最大 4 MiB，可包含签名链接，不应放入调试输出、事件或公开任务列表。
+pub struct TaskInput {
+    pub data: Vec<u8>,
+    pub policy: Option<SharePolicy>,
+}
+
 /// 所有变更命令按目标串行。命令内使用永不复用的任务实例号。
 #[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Command {
@@ -87,15 +97,19 @@ pub enum Command {
     /// 按原始非填充文件顺序改选。None 跳过，已选文件保持原路径。
     SelectBt {
         task: TaskId,
+        /// 用户提交改选时携带所见版本，控制器内部显式调用允许不提供。
+        expected: Option<OperationId>,
         outputs: Vec<Option<std::path::PathBuf>>,
     },
     Pause(Target),
     Resume(Target),
     Remove(TaskId), // 移除任务及断点，保留用户文件
-    /// 移除任务并按已登记的文件身份逐项清理。失败时保留删除意图供显式重试。
+    /// 移除任务并尽力清理登记的普通文件。文件删除失败只写日志，不阻止移除任务。
     Purge(TaskId),
     /// 等待所有读写退出，将已同步完整的单文件发布到未占用的绝对路径。
     Finalize(TaskId, std::path::PathBuf),
+    /// 全局分享许可，关闭时撤销所有上传，不改变单任务手动停止和分享策略。
+    GlobalSharing(bool),
     Sharing(TaskId, bool),
     Policy(TaskId, SharePolicy),
     Priority(TaskId, u8), // 数值越大，竞争时优先级越高
@@ -119,9 +133,14 @@ pub enum Outcome {
 /// 用户手动暂停和两个上层开关分别记录，便于解释阻塞原因。
 #[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
 pub struct TaskView {
+    /// 仅供本机调度判定。普通查询不会触发文件访问。
+    #[serde(skip)]
+    pub(crate) needs_prepare: bool,
     pub task: Snapshot,
-    /// 输出卷无法读写，启动复核未完成。修复文件访问权限后需重新打开任务库。
+    /// 恢复时无法安全访问输出。父目录暂时不可达时可显式继续该任务，其它异常须排查后重开任务库。
     pub recovery_blocked: bool,
+    /// 已绑定 BT 文件映射的版本。未绑定和其他协议无此字段值。
+    pub layout_revision: Option<OperationId>,
     pub global_paused: bool,
     pub protocol_paused: bool,
     pub priority: u8,
@@ -157,6 +176,7 @@ pub(crate) trait PublicationIndex: Send + Sync {
 }
 
 enum Message {
+    PrepareTask(TaskId, Reply<()>),
     TrackerResume(TaskId, Option<Vec<u8>>, Reply<Option<Vec<u8>>>),
     ServerLease(
         std::sync::Weak<dyn PublicationIndex>,
@@ -171,7 +191,13 @@ enum Message {
         SourcePhase,
         Reply<Result<crate::network::Discovery, NetworkError>>,
     ),
-    HttpOutput(TaskId, Reply<std::path::PathBuf>),
+    FindAdded(
+        TaskKey,
+        Option<crate::storage::Layout>,
+        Reply<Option<TaskId>>,
+    ),
+    OwnedPaths(Vec<std::path::PathBuf>, Reply<Vec<bool>>),
+    SingleOutput(TaskId, Protocol, Reply<std::path::PathBuf>),
     CheckHttp(TaskId, String, Reply<()>),
     CheckP2pSource(
         TaskId,
@@ -200,7 +226,24 @@ enum Message {
     Changed(Lease, Reply<()>),
     End(Lease, Option<crate::storage::StreamEnd>, Reply<()>),
     Online(bool, Reply<()>),
-    Submit(Command, Reply<Receipt>),
+    TaskInputs(Option<TaskId>, Reply<Vec<(TaskId, Vec<u8>)>>),
+    ResumePending(Reply<Vec<Receipt>>),
+    Submit(
+        Command,
+        Option<Box<crate::bt::catalog::Import>>,
+        Option<TaskInput>,
+        Reply<Receipt>,
+    ),
+    CachedMetadata(crate::bt::catalog::Hashes, Reply<Option<Arc<[u8]>>>),
+    RememberMetadata(TaskId, Arc<[u8]>, Reply<()>),
+    RegisterDirectories(TaskId, Vec<std::path::PathBuf>, Reply<()>),
+    FindImport(String, Reply<Option<TaskId>>),
+    BtOutputs(TaskId, Reply<BtOutputs>),
+    RestoreImport(
+        TaskId,
+        String,
+        Reply<(crate::bt::catalog::Exchange, Vec<u8>)>,
+    ),
     Checkpoint(Lease, Box<Synced>, Reply<()>),
     Checkpoints(TaskId, Reply<Vec<Checkpoint>>),
     Shutdown(Reply<()>),
@@ -355,7 +398,8 @@ impl EngineHandle {
 
     /// 返回 HTTP 任务实际占用的绝对路径，包含重名编号。任务已删除或不是 HTTP 流时返回错误。
     pub async fn http_output(&self, id: TaskId) -> Result<std::path::PathBuf, Error> {
-        self.call(|tx| Message::HttpOutput(id, tx)).await
+        self.call(|tx| Message::SingleOutput(id, Protocol::Http, tx))
+            .await
     }
 
     /// 取得共享限速器，原地更新速率不会中断其他任务。
@@ -438,7 +482,7 @@ impl EngineHandle {
             .await
     }
 
-    /// 同步一段经过协议验证的数据，并原子提交文件身份、摘要和恢复证据。
+    /// 同步一段经过协议验证的数据，并原子提交文件路径、摘要和恢复证据。
     /// 只接受本引擎的下载句柄。内存模式返回 Unsupported，内容变化返回 FileChanged。
     /// 在阻塞线程中持有运行句柄，即使调用方取消，暂停回执仍会等待文件使用结束。
     pub async fn checkpoint(&self, lease: &Lease, block: Checkpoint) -> Result<(), Error> {

@@ -1,4 +1,4 @@
-//! 同文件不同来源共享可信哈希集与整片所有权。来源提示、远端排名和本机队列彼此独立。
+//! 每个任务单独持有可信哈希集、整片所有权和来源提示。相同内容的不同链接互不授权。
 use super::{
     Hash, IdentState, Link, PART_SIZE, Result,
     link::{File, MAX_SOURCES},
@@ -35,6 +35,28 @@ pub(crate) struct Registry {
     pub(super) waiting: super::upload::Waiting,
 }
 
+impl Registry {
+    // 与当前任务句柄共享弱索引。只有已绑定实例需要更新，不注册新任务或发起连接。
+    pub(crate) fn recheck(&self, id: TaskId, size: u64, ranges: &[std::ops::Range<u64>]) {
+        let Some(shared) = self.tasks.get(id) else {
+            return;
+        };
+        let mut book = shared.book.lock().unwrap();
+        book.revision = book.revision.wrapping_add(1);
+        book.done.fill(false);
+        for range in ranges {
+            if range.start.is_multiple_of(PART_SIZE)
+                && range.end == range.start.saturating_add(PART_SIZE).min(size)
+                && let Some(done) = book.done.get_mut((range.start / PART_SIZE) as usize)
+            {
+                *done = true;
+            }
+        }
+        drop(book);
+        shared.changed.send_replace(());
+    }
+}
+
 #[cfg(test)]
 impl Registry {
     pub(crate) fn registered_tasks(&self) -> usize {
@@ -51,6 +73,7 @@ struct Shared {
 }
 
 struct Book {
+    revision: u64, // 磁盘复核换代后，旧连接尚未处理的提交回执不能重新置位。
     sources: Vec<SocketAddr>,
     parts: Option<Arc<[Hash]>>,
     done: Vec<bool>,
@@ -69,9 +92,27 @@ pub struct Task {
 
 impl Link {
     /// 在持久化引擎内创建或恢复任务。输出路径须为绝对路径，父目录已存在。
-    /// 重复添加同一文件时合并本次运行的来源提示，保留控制器中的暂停状态和分享策略。
+    /// 只有同一原始链接和请求路径才复用任务，保留控制器中的暂停状态和分享策略。
     pub async fn add(self, h: &EngineHandle, output: PathBuf, paused: bool) -> Result<Task> {
-        self.attach(h, output, paused, None).await
+        self.attach(h, output, paused, None, None).await
+    }
+
+    pub(crate) fn creation_layout(
+        &self,
+        output: PathBuf,
+    ) -> std::result::Result<(TaskKey, Layout), Error> {
+        let file = self.file;
+        let key = TaskKey {
+            protocol: Protocol::Ed2k,
+            fingerprint: format!("ed2k2:{}", hex::encode(self.source_digest)),
+            destination: output.to_str().ok_or(Error::InvalidInput)?.to_owned(),
+        };
+        let layout = Layout::Files(vec![Entry::Selected {
+            path: output,
+            length: file.size,
+            share: true,
+        }]);
+        Ok((key, layout))
     }
 
     pub(crate) async fn attach(
@@ -80,28 +121,26 @@ impl Link {
         output: PathBuf,
         paused: bool,
         existing: Option<TaskId>,
+        input: Option<crate::controller::TaskInput>,
     ) -> Result<Task> {
         let file = self.file;
-        let key = TaskKey {
-            protocol: Protocol::Ed2k,
-            fingerprint: format!("ed2k:{}:{}", file.size, hex::encode(file.hash)),
-            destination: output.to_str().ok_or(Error::InvalidInput)?.to_owned(),
-        };
-        let layout = Layout::Files(vec![Entry::Selected {
-            path: output,
-            length: file.size,
-            share: true,
-        }]);
+        let (key, layout) = self.creation_layout(output)?;
         let id = if let Some(id) = existing {
+            // 即使文件大小和内容哈希一致，显式恢复也必须匹配完整输入链接和登记布局。
             h.check_p2p_source(id, key, Some(layout)).await?;
             id
         } else {
             let Outcome::Added(id) = h
-                .submit(Command::AddLayout {
-                    key,
-                    layout,
-                    paused,
-                })
+                .management()
+                .submit_with_input(
+                    Command::AddLayout {
+                        key,
+                        layout,
+                        paused,
+                    },
+                    None,
+                    input,
+                )
                 .await?
                 .wait()
                 .await?
@@ -119,6 +158,22 @@ impl Link {
                 .map(|v| file.validate(&v))
                 .transpose()?
         };
+        let shared = h.ed2k.tasks.get_or_insert_with(id, || Shared {
+            queue: Default::default(),
+            exchange: Default::default(),
+            name: self.name,
+            changed: watch::channel(()).0,
+            book: Mutex::new(Book {
+                revision: 0,
+                sources: Vec::new(),
+                parts: None,
+                done: vec![false; file.parts()],
+                busy: HashSet::new(),
+                peers: HashMap::new(),
+            }),
+        });
+        // 复核引起代次变化时，不能让较早的断点快照覆盖最新位图。
+        let revision = shared.book.lock().unwrap().revision;
         let units = h.units(id).await?;
         let mut recovered = Vec::new();
         for unit in units {
@@ -135,26 +190,15 @@ impl Link {
             }
             recovered.push(index);
         }
-        let shared = h.ed2k.tasks.get_or_insert_with(id, || Shared {
-            queue: Default::default(),
-            exchange: Default::default(),
-            name: self.name,
-            changed: watch::channel(()).0,
-            book: Mutex::new(Book {
-                sources: Vec::new(),
-                parts: None,
-                done: vec![false; file.parts()],
-                busy: HashSet::new(),
-                peers: HashMap::new(),
-            }),
-        });
         {
             let mut book = shared.book.lock().unwrap();
             if let Some(v) = parts {
                 book.parts = Some(v.into());
             }
-            for i in recovered {
-                book.done[i] = true;
+            if book.revision == revision {
+                for i in recovered {
+                    book.done[i] = true;
+                }
             }
             for address in self.sources {
                 if book.sources.len() == MAX_SOURCES {
@@ -304,6 +348,7 @@ impl Task {
         let expected = *b.parts.as_ref()?.get(i)?;
         b.busy.insert(i);
         Some(Part {
+            revision: b.revision,
             shared: self.shared.clone(),
             index: i,
             expected,
@@ -363,6 +408,7 @@ impl Drop for Peer {
 }
 
 pub(super) struct Part {
+    revision: u64,
     pub index: usize,
     pub expected: Hash,
     shared: Arc<Registered<Shared>>,
@@ -370,6 +416,9 @@ pub(super) struct Part {
 impl Part {
     pub fn verified(self) -> bool {
         let mut b = self.shared.book.lock().unwrap();
+        if b.revision != self.revision {
+            return false;
+        }
         b.done[self.index] = true;
         b.done.iter().all(|v| *v)
     }

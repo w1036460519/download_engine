@@ -18,8 +18,8 @@ async fn concurrent_collisions_survive_restart_even_if_preferred_name_becomes_fr
     let other = f.h.http_output(second).await.unwrap();
     let mut names = [path.file_name().unwrap(), other.file_name().unwrap()];
     names.sort();
-    assert_eq!(names[0], "movie (1).mp4");
-    assert_eq!(names[1], "movie (2).mp4");
+    assert_eq!(names[0], "movie（1）.mp4");
+    assert_eq!(names[1], "movie（2）.mp4");
     assert_eq!(fs::read(&original).unwrap(), b"original");
     let dir = f.close().await;
     fs::rename(&original, dir.path().join("moved.mp4")).unwrap();
@@ -82,7 +82,7 @@ async fn different_urls_with_identical_etags_and_content_do_not_share_checkpoint
     job.await.unwrap().unwrap();
     assert_eq!(f.bytes(), b"abcd");
     let path = f.h.http_output(second).await.unwrap();
-    assert_eq!(path.file_name().unwrap(), "output (1)");
+    assert_eq!(path.file_name().unwrap(), "output（1）");
     assert_eq!(fs::read(path).unwrap(), b"abcdefgh");
     f.close().await;
 }

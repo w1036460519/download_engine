@@ -3,10 +3,7 @@ use super::*;
 #[cfg(test)]
 mod tests;
 use crate::PeerId;
-use std::{
-    hash::{BuildHasher, RandomState},
-    num::NonZeroU64,
-};
+use std::num::NonZeroU64;
 
 /// 当前来源最近的路径结果和累计计数，不保留历史票据。
 #[derive(Clone, Copy, Debug, Default)]
@@ -126,7 +123,7 @@ pub(super) struct Binding {
     pub spec: SourceSpec,
     pub stats: SourceStats,
     pub blocked: Option<Instant>,
-    pub failures: HashMap<Route, (u32, Instant)>,
+    pub cooldowns: HashMap<Route, Instant>,
 }
 impl Binding {
     pub fn block_until(&mut self, until: Instant) {
@@ -142,20 +139,16 @@ impl Binding {
         }
         Ok(())
     }
-    pub fn fail(&mut self, route: Route, base: Duration, attempt: AttemptId) {
-        let n = self
-            .failures
-            .get(&route)
-            .map_or(0, |(n, _)| n.saturating_add(1))
-            .min(6);
-        // 用独立随机种子错开同一网络恢复时各来源的重试。时间溢出时保守退避至来源过期。
-        let jitter = RandomState::new().hash_one(attempt) % 501;
-        let delay = base.saturating_mul(1 << n);
-        let delta = delay / 2 + (delay / 1000).saturating_mul(jitter as u32);
+    /// 路径仅在超时或不可达后固定冷却，连续失败计数由业务调度器维护。
+    pub fn fail(&mut self, route: Route, retry: Duration) {
+        let delay = match self.kind {
+            Registration::BtV1 | Registration::BtV2 => retry.min(crate::backoff::BT_TRANSPORT.step),
+            Registration::Standard => retry,
+        };
         let until = Instant::now()
-            .checked_add(delta.max(Duration::from_nanos(1)))
+            .checked_add(delay)
             .unwrap_or(self.spec.expires);
-        self.failures.insert(route, (n + 1, until));
+        self.cooldowns.insert(route, until);
     }
 }
 
@@ -318,7 +311,7 @@ impl Network {
                 return Err(NetworkError::Capacity);
             }
             b.spec.routes = routes;
-            b.failures.retain(|route, _| b.spec.routes.contains(route));
+            b.cooldowns.retain(|route, _| b.spec.routes.contains(route));
             b.spec.expires = b.spec.expires.max(spec.expires);
             return Ok(src);
         }
@@ -360,7 +353,7 @@ impl Network {
                 spec,
                 stats: SourceStats::default(),
                 blocked,
-                failures: HashMap::new(),
+                cooldowns: HashMap::new(),
             },
         );
         Ok(source)

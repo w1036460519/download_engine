@@ -36,7 +36,12 @@ async fn fixture() -> (
     };
     let (handle, mut worker, receiver) = EngineHandle::build(config).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let (store, recovery, _) = Store::open(dir.path().join("db"), 8).await.unwrap();
+    let (store, recovery, _) = Store::open(
+        crate::storage::StorePath::Explicit(dir.path().join("db")),
+        8,
+    )
+    .await
+    .unwrap();
     worker.recover(store, recovery).await.unwrap();
     (handle, worker, receiver, dir)
 }
@@ -53,7 +58,7 @@ async fn add(worker: &mut Worker, protocol: Protocol) -> TaskId {
         paused: false,
     };
     worker
-        .handle(crate::controller::Message::Submit(command, tx))
+        .handle(crate::controller::Message::Submit(command, None, None, tx))
         .await
         .unwrap();
     worker.advance_commands().await.unwrap();
@@ -61,6 +66,38 @@ async fn add(worker: &mut Worker, protocol: Protocol) -> TaskId {
         panic!("未取得任务编号")
     };
     id
+}
+
+#[tokio::test]
+async fn progress_events_are_independent_of_scheduler_updates_and_duplicate_verification() {
+    let (h, mut worker, receiver, _dir) = fixture().await;
+    let id = add(&mut worker, Protocol::Bt).await;
+    let running = tokio::spawn(worker.run(receiver));
+    let download = h.download_ready(id).await.unwrap();
+    let mut events = h.events.subscribe();
+    let mut scheduler = h.updates.clone();
+    scheduler.borrow_and_update();
+    h.verified(&download, 0..3).await.unwrap();
+    assert!(events.has_changed().unwrap());
+    events.borrow_and_update();
+    h.verified(&download, 0..3).await.unwrap();
+    assert!(!events.has_changed().unwrap());
+    let upload = h.upload_ready(id, 0..3).await.unwrap();
+    let mut window = upload
+        .try_reserve(
+            crate::transfer::DiskId(1),
+            0..3,
+            tokio::time::Instant::now() + WAIT,
+        )
+        .unwrap();
+    events.borrow_and_update();
+    assert_eq!(window.transfer(3, |_| Ok(2)).await.unwrap(), 2);
+    assert!(events.has_changed().unwrap());
+    assert_eq!(h.snapshot(id).await.unwrap().task.uploaded, 2);
+    assert!(!scheduler.has_changed().unwrap());
+    drop((window, upload, download));
+    h.shutdown().await.unwrap();
+    running.await.unwrap();
 }
 
 #[tokio::test]

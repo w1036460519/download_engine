@@ -1,5 +1,5 @@
 //! 操作先落库再返回受理回执。任务变更和最终回执在同一短事务中提交。
-use super::{Commit, Managed, Record, RecoveredTask, Recovery, RecoveryError, Settings, TaskState};
+use super::{Commit, Record, RecoveredTask, Recovery, Settings, TaskState};
 use crate::{
     Error, Scope, TaskId,
     controller::{Command, OperationId, SavedLimit},
@@ -9,8 +9,11 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
 
 const APPLICATION_ID: i32 = 0x514B444C;
-// v5 的表结构沿用 v4。阻止旧内核将带记录头的 .parts 当成连续正文读写。
-const VERSION: i32 = 5;
+// 只接受当前版本。已有库在校验通过前不得建表、修改数据或触碰任务输出。
+const VERSION: i32 = 7;
+
+#[cfg(test)]
+mod tests;
 
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
@@ -18,6 +21,7 @@ impl From<rusqlite::Error> for Error {
             && matches!(
                 detail.code,
                 ErrorCode::PermissionDenied
+                    | ErrorCode::ConstraintViolation
                     | ErrorCode::ReadOnly
                     | ErrorCode::SystemIoFailure
                     | ErrorCode::DiskFull
@@ -77,8 +81,13 @@ impl Database {
         }
     }
 
-    pub fn open(path: &Path, keep: usize) -> Result<Self, Error> {
-        let path = super::files::canonical(path)?;
+    #[cfg(test)]
+    pub(super) fn open(path: &Path, keep: usize) -> Result<Self, Error> {
+        Self::open_at(path, keep, false)
+    }
+
+    /// 与断点写入共用 Store 打开时确定的绝对路径。
+    pub(super) fn open_at(path: &Path, keep: usize, application: bool) -> Result<Self, Error> {
         let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_CREATE
@@ -94,38 +103,27 @@ impl Database {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
         let app: i32 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if app == 0
-            && version == 0
-            && !tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
-                r.get::<_, bool>(0)
-            })?
-        {
+        if app == 0 {
+            if application && version != 0 {
+                super::trial::clear_legacy(&tx, version)?;
+            } else if version != 0
+                || tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |r| {
+                    r.get::<_, bool>(0)
+                })?
+            {
+                return Err(Error::InvalidStore);
+            }
             tx.execute_batch(include_str!("schema.sql"))?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-            tx.execute("INSERT INTO kernel(singleton,namespace,settings) VALUES (1, (random() & 9223372036854775807) | 1,?1)",[encode(&Settings::default())?])?;
-        } else if app != APPLICATION_ID || !(1..=VERSION).contains(&version) {
+            tx.pragma_update(None, "user_version", VERSION)?;
+            tx.execute(
+                "INSERT INTO kernel(singleton,namespace,settings)
+                 VALUES (1, (random() & 9223372036854775807) | 1,?1)",
+                [encode(&Settings::default())?],
+            )?;
+        } else if app != APPLICATION_ID || version != VERSION {
             return Err(Error::InvalidStore);
         }
-        if version < 2 {
-            tx.execute_batch(include_str!("v2.sql"))?;
-        }
-        if version < 3 {
-            tx.execute_batch(include_str!("v3.sql"))?;
-        }
-        if version < 4 {
-            tx.execute_batch(include_str!("v4.sql"))?;
-        }
-        if version < VERSION {
-            tx.pragma_update(None, "user_version", VERSION)?;
-        }
-        // 可选的管理层恢复快照。只关联任务实例，不改变已存在的文件及校验格式。
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS tracker_resume (
-            task INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-            snapshot BLOB NOT NULL
-        ) STRICT;",
-        )?;
-        tx.execute_batch(include_str!("retired.sql"))?;
         let namespace =
             tx.query_row("SELECT namespace FROM kernel WHERE singleton=1", [], |r| {
                 r.get(0)
@@ -138,14 +136,6 @@ impl Database {
         })
     }
 
-    pub fn accept(&mut self, command: &Command) -> Result<OperationId, Error> {
-        self.conn.execute(
-            "INSERT INTO operations(command) VALUES(?1)",
-            [encode(command)?],
-        )?;
-        Ok(OperationId(self.namespace, self.conn.last_insert_rowid()))
-    }
-
     pub(super) fn write_tasks(conn: &Connection, tasks: &[TaskState]) -> Result<(), Error> {
         let mut stmt = conn.prepare_cached(
             "INSERT INTO tasks(id,state) VALUES (?1,?2)
@@ -155,13 +145,9 @@ impl Database {
             stmt.execute(params![t.id.1, encode(t)?])?;
             if let Some(file) = t.manifest.as_ref().and_then(|m| m.single()) {
                 conn.execute(
-                    "INSERT INTO files(task,path,identity) VALUES(?1,?2,?3)
+                    "INSERT INTO files(task,path) VALUES(?1,?2)
                     ON CONFLICT(task) DO NOTHING",
-                    params![
-                        t.id.1,
-                        file.path.to_str().ok_or(Error::InvalidInput)?,
-                        encode(&file.identity)?
-                    ],
+                    params![t.id.1, file.path.to_str().ok_or(Error::InvalidInput)?],
                 )?;
             }
         }
@@ -188,14 +174,21 @@ impl Database {
             && let Some(manifest) = c.tasks.first().and_then(|t| t.manifest.as_ref())
             && manifest.single().is_none()
         {
-            let mut insert =
-                tx.prepare("INSERT INTO layout_claims(task,path,identity) VALUES(?1,?2,?3)")?;
+            let mut insert = tx.prepare("INSERT INTO layout_claims(task,path) VALUES(?1,?2)")?;
             for file in manifest.files() {
                 insert.execute(params![
                     id.1,
-                    file.path.to_str().ok_or(Error::InvalidInput)?,
-                    encode(&file.identity)?
+                    file.path.to_str().ok_or(Error::InvalidInput)?
                 ])?;
+            }
+        }
+        if matches!(c.result, Ok(crate::controller::Outcome::Added(_)) | Err(_)) {
+            Self::finish_import(&tx, c.id, c.result)?;
+            // 只有首次创建才接收来源。重复添加、绑定磁链和失败命令均不得覆盖原来源。
+            if matches!(c.result, Ok(crate::controller::Outcome::Added(id)) if id.1 == c.id.1) {
+                tx.execute("UPDATE task_inputs SET task=?1,operation=NULL,initial_policy=NULL WHERE operation=?1", [c.id.1])?;
+            } else {
+                tx.execute("DELETE FROM task_inputs WHERE operation=?1", [c.id.1])?;
             }
         }
         if let Some(id) = c.remove {
@@ -239,8 +232,9 @@ impl Database {
             [self.keep],
         )?;
         let mut stmt = self.conn.prepare(
-            "SELECT id,command,outcome FROM operations
-            ORDER BY finished IS NULL, finished, id",
+            "SELECT id,command,outcome,initial_policy FROM operations
+             LEFT JOIN task_inputs ON operation=id
+             ORDER BY finished IS NULL, finished, id",
         )?;
         let mut rows = stmt.query([])?;
         let mut records = Vec::new();
@@ -249,6 +243,7 @@ impl Database {
                 id: OperationId(self.namespace, row.get(0)?),
                 command: decode(row.get(1)?)?,
                 outcome: row.get::<_, Option<Vec<u8>>>(2)?.map(decode).transpose()?,
+                initial_policy: row.get::<_, Option<Vec<u8>>>(3)?.map(decode).transpose()?,
             });
         }
         Ok(records)
@@ -285,9 +280,36 @@ impl Database {
         Ok(limits)
     }
 
+    /// 打开任务库和重新调度离线目录共用同一快照。读取数据库证据，不访问输出卷。
+    pub(crate) fn task_snapshot(
+        &mut self,
+        mut state: TaskState,
+        removing: bool,
+    ) -> Result<RecoveredTask, Error> {
+        let skip = removing || state.purging;
+        let (ranges, managed) = if state.manifest.is_some() {
+            let mode = if skip {
+                super::units::LayoutCheck::Removing
+            } else {
+                super::units::LayoutCheck::Snapshot
+            };
+            let (ranges, disk) = self.check_layout(&mut state, mode)?;
+            (ranges, Some(Arc::new(disk)))
+        } else if skip {
+            (Vec::new(), None)
+        } else {
+            (self.checkpoint_ranges(&state)?, None)
+        };
+        Ok(RecoveredTask {
+            state,
+            ranges,
+            managed,
+            blocked: None,
+        })
+    }
+
     pub fn recover(&mut self) -> Result<Recovery, Error> {
-        self.recover_moves()?;
-        self.retry_retired_parts()?;
+        self.recover_moves(None)?;
         let settings = decode(
             self.conn
                 .query_row("SELECT settings FROM kernel", [], |r| r.get(0))?,
@@ -307,39 +329,15 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()?;
         let mut tasks = Vec::with_capacity(encoded.len());
         for (seq, raw) in encoded {
-            let mut state: TaskState = decode(raw)?;
+            let state: TaskState = decode(raw)?;
             if state.id != TaskId(self.namespace, seq) {
                 return Err(Error::InvalidStore);
             }
-            // 上次已受理删除的任务不重新读取或授权内容。启动门在待处理命令全部结束后才开放。
-            let skip = removing.contains(&state.id) || state.purging;
-            let checked = super::with_task(state.id, || {
-                if state.manifest.is_some() {
-                    self.check_layout(&mut state, skip)
-                        .map(|(ranges, disk)| (ranges, Some(disk)))
-                } else if skip {
-                    Ok((Vec::new(), None))
-                } else {
-                    self.revalidate(&mut state).map(|ranges| (ranges, None))
-                }
-            });
-            let (ranges, managed, recovery_blocked) = match checked {
-                Ok((ranges, disk)) => (ranges, disk, false),
-                Err(RecoveryError::Fatal(error)) => return Err(error),
-                // 未通过完整复核，连已读出的前缀也不能授权。保留最近提交的布局、
-                // 原始凭证和完成标记，下次启动按相同流程重新验证。
-                Err(RecoveryError::OutputIo) => (
-                    Vec::new(),
-                    state.manifest.clone().map(Managed::detached),
-                    true,
-                ),
-            };
-            tasks.push(RecoveredTask {
-                state,
-                ranges,
-                managed: managed.map(Arc::new),
-                recovery_blocked,
-            });
+            // 上次已受理删除的任务不再授权内容，清理命令按原操作号接续。
+            let skip = removing.contains(&state.id);
+            tasks.push(super::with_task(state.id, || {
+                self.task_snapshot(state, skip)
+            })?);
         }
         Ok(Recovery {
             settings,

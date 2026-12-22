@@ -46,6 +46,8 @@ def launch(root, library, ed):
         try:
             api.port, = exchange(host, json.dumps(api.config).encode() + b"\n")
             api.assertGreater(api.port, 0)
+            api.assertEqual(api.call("session")["kernel"]["api_version"], 5)
+            api.assertTrue((root / "application" / "db" / "tasks.sqlite3").is_file())
             yield api, host
         finally:
             host.stdin.close()
@@ -79,13 +81,13 @@ def batch(api, folder, count, url, sample):
     for i in range(count):
         name = f"file{i}"
         if i % 3 == 0:
-            source, _ = wire.torrent(folder, name)
+            path, _ = wire.torrent(folder, name)
+            request = dict(source=api.import_source(path))
         elif i % 3 == 1:
-            source = dict(kind="ed2k", link=f"ed2k://|file|{name}|26|{i:032X}|/",
-                          output=str(folder / name))
+            request = dict(link=f"ed2k://|file|{name}|26|{i:032X}|/", directory=str(folder))
         else:
-            source = dict(kind="http", url=f"{url}/{name}", output=str(folder / name))
-        keys.append(api.call("tasks/add", dict(source=source, paused=True)))
+            request = dict(link=f"{url}/{name}", directory=str(folder))
+        keys.append(api.call("tasks/add", dict(request, paused=True)))
     api.assertEqual(len(api.call("tasks")), count)
     sample("batch")
     remove(api, keys)
@@ -111,19 +113,19 @@ def transfer(api, folder, ed, http, url, hold, payload, sample):
         peers = []
         for i in range(PEERS):
             name = f"piece{i}"
-            source, digest = wire.torrent(folder, name, announce, payload)
+            path, digest = wire.torrent(folder, name, announce, payload)
+            source = api.import_source(path)
             keys.append(api.call("tasks/add", dict(source=source, paused=False)))
             expected[folder / name] = payload
             peers.append(wire.bt_peer(stack, api, tracker, pool, digest))
 
         link = f"ed2k://|file|sample.bin|26|{wire.ED_HASH.hex()}|/"
-        for name, data, source in [
-            ("sample.bin", wire.ED_DATA, dict(kind="ed2k", link=link)),
-            ("origin", PAYLOAD, dict(kind="http", url=url + "/origin")),
+        for name, data, address in [
+            ("sample.bin", wire.ED_DATA, link),
+            ("origin", PAYLOAD, url + "/origin"),
         ]:
             expected[folder / name] = data
-            source["output"] = str(folder / name)
-            keys.append(api.call("tasks/add", dict(source=source, paused=False)))
+            keys.append(api.call("tasks/add", dict(link=address, directory=str(folder), paused=False)))
         ed_peer, origin = wire.accept(stack, ed), wire.accept(stack, http)
         until(api, "session", lambda s: s["network"]["occupied"] == PEERS + 2)
         sample("busy")

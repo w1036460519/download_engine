@@ -1,4 +1,4 @@
-"""Select Release targets before allocating runners. No user-supplied runner or path."""
+"""定义构建目标，供本地编译、Actions 全平台构建和发布校验共用。"""
 import json
 import os
 from pathlib import Path
@@ -33,27 +33,13 @@ PLATFORMS = (
 )
 
 
-def select(inputs):
-    """An empty selection must never accidentally replace every platform."""
-    names = {p.name for p in PLATFORMS}
-    if not isinstance(inputs, dict) or inputs.keys() - names - {"all"}:
-        raise ValueError("未知的构建平台")
-    if any(type(flag) is not bool for flag in inputs.values()):
-        raise ValueError("平台选择必须为布尔值")
-    chosen = {name for name, enabled in inputs.items() if enabled}
-    if not chosen or ("all" in chosen and len(chosen) > 1):
-        raise ValueError("请勾选全部平台，或只勾选需要构建的一个或多个平台")
-    return [p for p in PLATFORMS if "all" in chosen or p.name in chosen]
-
-
 if __name__ == "__main__":
-    selected = select(json.loads(os.environ["SELECTION"]))
     manifest = Path(__file__).resolve().parents[1] / "Cargo.toml"
     version = tomllib.loads(manifest.read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("版本号应为三个用点分隔的数字")
-    matrix = {"include": [dict(asdict(p), library=p.library) for p in selected]}
+    matrix = {"include": [dict(asdict(p), library=p.library) for p in PLATFORMS]}
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print("tag=kernel-v" + version, file=output)
         print("matrix=" + json.dumps(matrix, separators=(",", ":")), file=output)
-    print("构建平台　" + "、".join(p.name for p in selected))
+    print("构建平台　" + "、".join(p.name for p in PLATFORMS))

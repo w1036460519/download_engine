@@ -2,138 +2,111 @@ name: Build Download Kernel
 
 on:
   workflow_dispatch:
-    inputs:
-      all:
-        description: 全部平台（单独勾选），或在下方选择一个或多个平台
-        type: boolean
-        default: false
-      macos-universal:
-        description: macOS · ARM64 + x64
-        type: boolean
-        default: false
-      ios-arm64:
-        description: iOS · ARM64 真机
-        type: boolean
-        default: false
-      ios-simulator-universal:
-        description: iOS 模拟器 · ARM64 + x64
-        type: boolean
-        default: false
-      android-arm64:
-        description: Android · ARM64
-        type: boolean
-        default: false
-      android-x64:
-        description: Android · x64
-        type: boolean
-        default: false
-      linux-x64:
-        description: Linux · x64
-        type: boolean
-        default: false
-      linux-arm64:
-        description: Linux · ARM64
-        type: boolean
-        default: false
-      windows-x64:
-        description: Windows · x64
-        type: boolean
-        default: false
-      windows-arm64:
-        description: Windows · ARM64
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
-# 排队整个构建，避免先触发的慢任务在后一次发布后覆盖文件。
-concurrency:
-  group: download-kernel-release
-  queue: max
+env:
+  PYTHONUTF8: '1'
 
 jobs:
-  select:
+  prepare:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       tag: ${{ steps.plan.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - &python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
       - id: plan
-        env:
-          SELECTION: ${{ toJSON(inputs) }}
-        run: python3 -B scripts/platforms.py
+        run: python -B scripts/platforms.py
+      - run: python -B -m unittest discover -s scripts
+
+  check:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - &cargo-cache
+        uses: actions/cache@v6
+        with:
+          # 只复用下载的依赖，每次用当前提交重新编译，避免跨 SDK 复用二进制文件。
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
 
   build:
-    needs: select
+    needs: prepare
     name: Build / ${{ matrix.name }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.13'
+      - *checkout
+      - *python
+      - *cargo-cache
       - name: Prepare Rust targets
-        # Target triples come exclusively from the allowlist in scripts/platforms.py.
-        run: rustup target add ${{ matrix.targets }}
+        run: |
+          rustup target add ${{ matrix.targets }}
+          rustup show active-toolchain
+          rustc -Vv
+          cargo -V
       - name: Compile and package native library
         if: runner.os != 'Windows'
-        shell: bash
-        env:
-          KERNEL_PLATFORM: ${{ matrix.name }}
-        run: python -B scripts/build_native.py "${KERNEL_PLATFORM:?missing platform in build matrix}"
-      # Keep vcvarsall and Cargo in the same native shell. Git Bash prepends its own link.exe.
+        run: python -B scripts/build_native.py ${{ matrix.name }}
       - name: Compile and package with MSVC
         if: runner.os == 'Windows'
         shell: cmd
-        env:
-          KERNEL_PLATFORM: ${{ matrix.name }}
-          KERNEL_MSVC_ARCH: ${{ matrix.msvc }}
         run: |
-          set "KERNEL_VCVARS="
-          pushd "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer" || exit /b 1
-          for /f "delims=" %%I in ('vswhere.exe -latest -products * -find VC\Auxiliary\Build\vcvarsall.bat') do set "KERNEL_VCVARS=%%I"
-          popd
-          if not defined KERNEL_VCVARS (
-            echo ::error::Visual Studio C++ tools not found
-            exit /b 1
-          )
-          call "%KERNEL_VCVARS%" %KERNEL_MSVC_ARCH%
-          if errorlevel 1 exit /b 1
-          python -B scripts/build_native.py "%KERNEL_PLATFORM%"
+          call scripts\prepare_msvc.cmd ${{ matrix.msvc }} || exit /b 1
+          python -B scripts/build_native.py ${{ matrix.name }}
       - uses: actions/upload-artifact@v7
         with:
-          name: kernel-${{ matrix.name }}
+          # 单个 tar.gz 直接上传，Artifact 名称即文件名。
+          name: ${{ matrix.library }}.tar.gz
           path: target/package/${{ matrix.library }}.tar.gz
+          archive: false
+          retention-days: 3
           if-no-files-found: error
           overwrite: true
 
   release:
-    needs: [select, build]
+    needs: [prepare, check, build]
+    concurrency:
+      group: kernel-release-${{ needs.prepare.outputs.tag }}
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+      - *checkout
+      - *python
       - uses: actions/download-artifact@v8
         with:
-          pattern: kernel-*
+          pattern: 'download-kernel-*.tar.gz'
+          merge-multiple: true
+          skip-decompress: true
           path: artifacts
-      - name: Publish selected platforms
+      - name: Publish all nine libraries
         env:
           GH_TOKEN: ${{ github.token }}
-          SELECTION: ${{ toJSON(inputs) }}
-          RELEASE_TAG: ${{ needs.select.outputs.tag }}
-        run: python3 -B scripts/publish.py
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: python -B scripts/publish.py

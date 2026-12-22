@@ -1,10 +1,12 @@
 //! 每个任务一个磁盘写入者。只有阻塞工作线程等待文件锁，控制器读取不可变布局和撤权标记。
 use super::{
-    Evidence, Identity, Manifest, StorageResult,
+    Evidence, Manifest, StorageResult, files,
     layout::OwnedFile,
     parts::{Parts, Records},
 };
 mod cross;
+mod resume;
+use super::units::LayoutCheck;
 use crate::{Error, Protocol, task::Ranges};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,12 +36,12 @@ pub(crate) struct StreamEnd {
     pub digest: [u8; 32],
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct Stamp(u64, SystemTime);
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Stamp(u64, SystemTime);
 
 impl OwnedFile {
-    pub(super) fn stamp(&self) -> Result<Stamp, Error> {
-        let meta = self.identity.checked_metadata(&self.path)?;
+    fn stamp(&self) -> Result<Stamp, Error> {
+        let meta = files::checked_metadata(&self.path)?;
         Ok(Stamp(
             meta.len(),
             meta.modified().storage("modified", &self.path)?,
@@ -66,20 +68,24 @@ impl OwnedFile {
             .write(write)
             .open(&self.path)
             .storage(if write { "open_write" } else { "open_read" }, &self.path)?;
-        if Identity::of(&file.metadata().storage("metadata", &self.path)?)? != self.identity {
-            return Err(Error::FileChanged);
-        }
         file.seek(SeekFrom::Start(offset))
             .storage_at("seek", &self.path, offset, 0)?;
         Ok(file)
     }
 }
 
+/// 断点表示已经提交的进度。跨会话恢复后，首次向外发送前才核对该单元的正文。
+#[derive(Clone)]
+struct Sealed {
+    unit: Unit,
+    check_before_upload: bool,
+}
+
 #[derive(Default)]
 struct Ledger {
     selected: Ranges,
     written: Ranges,
-    sealed: BTreeMap<u64, Unit>,
+    sealed: BTreeMap<u64, Sealed>,
     stream_bytes: u64,
     versions: Vec<Option<Stamp>>,
     cross_version: Option<Stamp>,
@@ -143,6 +149,14 @@ impl Managed {
     }
 
     pub fn new(manifest: Manifest, key: &crate::TaskKey) -> Result<Self, Error> {
+        Self::open(manifest, key, LayoutCheck::Repair)
+    }
+
+    pub(super) fn open(
+        manifest: Manifest,
+        key: &crate::TaskKey,
+        mode: LayoutCheck,
+    ) -> Result<Self, Error> {
         let bt_proof = match (
             crate::integrity::magnet_key(key),
             manifest.bt_binding.as_deref(),
@@ -153,12 +167,25 @@ impl Managed {
             (false, None) => crate::integrity::ProofKind::required(key),
             _ => return Err(Error::InvalidStore),
         };
+        // 引擎启动阶段仅重建数据库范围，版本与 .parts 索引在该任务首次调度时取得。
+        if mode == LayoutCheck::Snapshot {
+            return Ok(Self {
+                cross: Parts::new(&manifest),
+                manifest,
+                bt_proof,
+                written: Default::default(),
+                invalid: false.into(),
+                ledger: Default::default(),
+            });
+        }
         let versions = manifest
             .parts
             .iter()
             .map(|part| {
                 let stamp = part.file.as_ref().map(OwnedFile::stamp).transpose()?;
-                if stamp.is_some_and(|s| s.0 > part.span.end.saturating_sub(part.span.start)) {
+                if mode == LayoutCheck::Repair
+                    && stamp.is_some_and(|s| s.0 > part.span.end.saturating_sub(part.span.start))
+                {
                     return Err(Error::FileChanged);
                 }
                 Ok(stamp)
@@ -172,9 +199,6 @@ impl Managed {
         let cross = Parts::new(&manifest);
         let records = if let Some(file) = &manifest.cross_file {
             let stamp = cross_version.ok_or(Error::InvalidStore)?;
-            if !manifest.indexed_parts {
-                return Err(Error::InvalidStore);
-            }
             let records = cross.load(file, stamp.0)?;
             if file.stamp()? != stamp {
                 return Err(Error::FileChanged);
@@ -198,21 +222,27 @@ impl Managed {
         })
     }
 
-    pub(super) fn check_versions(&self) -> Result<(), Error> {
+    pub(crate) fn check_versions(&self) -> Result<(), Error> {
         let state = self.ledger.lock().map_err(|_| Error::Storage)?;
         self.current(&state, None)
     }
 
-    // 改选只会保留原有普通片或丢弃它。两代文件身份和版本在切换前后统一复核。
+    // 改选只会保留原有普通片或丢弃它。两代文件路径和版本在切换前后统一复核。
     pub(super) fn inherit_unchanged(&self, old: &Self, unit: &Unit) -> Result<(), Error> {
-        if old.sealed_unit(unit.range.start)?.as_ref() != Some(unit)
-            || old.cross.record(&unit.range)?.is_some()
-        {
+        let sealed = old
+            .ledger
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .sealed
+            .get(&unit.range.start)
+            .cloned()
+            .ok_or(Error::NotVerified)?;
+        if sealed.unit != *unit || old.cross.record(&unit.range)?.is_some() {
             return Err(Error::NotVerified);
         }
         let mut state = self.ledger.lock().map_err(|_| Error::Storage)?;
         self.record_write(&mut state, unit.range.clone());
-        state.sealed.insert(unit.range.start, unit.clone());
+        state.sealed.insert(unit.range.start, sealed);
         Ok(())
     }
 
@@ -232,7 +262,7 @@ impl Managed {
     }
 
     fn current(&self, state: &Ledger, range: Option<&Range<u64>>) -> Result<(), Error> {
-        if self.revoked() {
+        if self.revoked() || state.versions.is_empty() {
             return Err(Error::FileChanged);
         }
         if let Some(file) = &self.manifest.cross_file
@@ -250,13 +280,13 @@ impl Managed {
                 .sealed
                 .range(..=r.start)
                 .next_back()
-                .filter(|(_, u)| u.range.end > r.start)
-                .map_or(r.start, |(_, u)| u.range.start);
+                .filter(|(_, u)| u.unit.range.end > r.start)
+                .map_or(r.start, |(_, u)| u.unit.range.start);
             let end = state
                 .sealed
                 .range(..r.end)
                 .next_back()
-                .map_or(r.end, |(_, u)| r.end.max(u.range.end));
+                .map_or(r.end, |(_, u)| r.end.max(u.unit.range.end));
             parts.partition_point(|p| p.span.end <= start)
                 ..parts.partition_point(|p| p.span.start < end)
         } else {
@@ -273,7 +303,7 @@ impl Managed {
     // 文件封存和 SQLite 回执之间发生暂停或事务失败时，允许驱动重试同一证据，不能覆盖旧片。
     pub fn sealed_unit(&self, start: u64) -> Result<Option<Unit>, Error> {
         let state = self.ledger.lock().map_err(|_| Error::Storage)?;
-        Ok(state.sealed.get(&start).cloned())
+        Ok(state.sealed.get(&start).map(|s| s.unit.clone()))
     }
 
     // 发送前只做版本复核。磁盘正忙时让出字节额度，不能在限速器的回调中等锁。
@@ -294,7 +324,7 @@ impl Managed {
             return Err(Error::FileChanged);
         }
         owned.truncate_sync(offset, &mut state.versions[0])?;
-        state.sealed.retain(|_, u| u.range.end <= offset);
+        state.sealed.retain(|_, u| u.unit.range.end <= offset);
         state.stream_bytes = offset;
         state.stream_sealed = false;
         state.selected = Ranges::default();
@@ -323,7 +353,7 @@ impl Managed {
             .sealed
             .range(..range.end)
             .next_back()
-            .is_some_and(|(_, u)| u.range.end > range.start)
+            .is_some_and(|(_, u)| u.unit.range.end > range.start)
             || (self.manifest.stream() && range.start != state.stream_bytes)
         {
             return Err(Error::Conflict);
@@ -400,11 +430,15 @@ impl Managed {
                 consume,
             );
         }
-        for (part, r) in self.manifest.slices(range) {
+        for (i, part, r) in self.manifest.indexed_slices(range) {
             if part.skipped {
                 return Err(Error::NotVerified);
             }
             if let Some(file) = &part.file {
+                // 已复核的长度不足表示这一片还未落盘。真实 I/O 失败仍需保留原有证据。
+                if state.versions[i].is_some_and(|stamp| stamp.0 < r.end - part.span.start) {
+                    return Err(Error::NotVerified);
+                }
                 read_chunks(
                     file,
                     r.start - part.span.start,
@@ -427,11 +461,12 @@ impl Managed {
     }
 
     pub fn read(&self, range: Range<u64>) -> Result<Vec<u8>, Error> {
-        let state = self.ledger.lock().map_err(|_| Error::Storage)?;
+        let mut state = self.ledger.lock().map_err(|_| Error::Storage)?;
         self.current(&state, Some(&range))?;
         if !self.manifest.eligible(range.clone()) {
             return Err(Error::SharingStopped);
         }
+        self.check_upload(&mut state, &range)?;
         let mut output = Vec::new();
         let len = usize::try_from(range.end - range.start).map_err(|_| Error::InvalidInput)?;
         output.try_reserve_exact(len).map_err(|_| Error::Busy)?;
@@ -442,15 +477,20 @@ impl Managed {
         Ok(output)
     }
 
-    pub fn verify(&self, protocol: Protocol, unit: &Unit, recover: bool) -> Result<(), Error> {
-        let mut state = self.ledger.lock().map_err(|_| Error::Storage)?;
+    // 只检查数据库证据和逻辑范围。此处不访问实际文件。
+    fn validate_unit(
+        &self,
+        state: &Ledger,
+        protocol: Protocol,
+        unit: &Unit,
+        recover: bool,
+    ) -> Result<Option<u64>, Error> {
         if self
             .bt_proof
             .is_some_and(|kind| !kind.accepts(&unit.evidence))
         {
             return Err(Error::NotVerified);
         }
-        self.current(&state, Some(&unit.range))?;
         if unit.range.is_empty()
             || (!self.manifest.stream() && unit.range.end > self.manifest.length)
             || (self.manifest.stream()
@@ -461,27 +501,24 @@ impl Managed {
             return Err(Error::InvalidInput);
         }
         if let Some((_, old)) = state.sealed.range(..unit.range.end).next_back()
-            && old.range.end > unit.range.start
+            && old.unit.range.end > unit.range.start
         {
-            return if old == unit {
-                Ok(())
-            } else {
-                Err(Error::Conflict)
-            };
+            return Err(Error::Conflict);
         }
         if let Some((_, old)) = state.sealed.first_key_value()
-            && !old.evidence.compatible(&unit.evidence)
+            && !old.unit.evidence.compatible(&unit.evidence)
         {
             return Err(Error::Conflict);
         }
         if matches!(unit.evidence, Evidence::BtV1 { .. }) {
             self.cross.check_unit(&unit.range)?;
         }
-        let base = self
-            .cross
-            .record(&unit.range)?
-            .map(|record| state.records.offset(record))
-            .transpose()?;
+        let record = self.cross.record(&unit.range)?;
+        let base = if state.versions.is_empty() {
+            None // 数据库快照阶段尚未打开 .parts
+        } else {
+            record.map(|r| state.records.offset(r)).transpose()?
+        };
         let mut selected = false;
         for (part, r) in self.manifest.slices(unit.range.clone()) {
             selected |= part.selected;
@@ -492,11 +529,45 @@ impl Managed {
         if !selected {
             return Err(Error::InvalidInput);
         }
+        Ok(base)
+    }
+
+    pub fn verify(&self, protocol: Protocol, unit: &Unit, recover: bool) -> Result<(), Error> {
+        let mut state = self.ledger.lock().map_err(|_| Error::Storage)?;
+        self.current(&state, Some(&unit.range))?;
+        if state
+            .sealed
+            .get(&unit.range.start)
+            .is_some_and(|s| s.unit == *unit)
+        {
+            return Ok(());
+        }
+        let base = self.validate_unit(&state, protocol, unit, recover)?;
         if let Some(base) = base
             && !recover
         {
             self.fill_padding(&mut state, base, &unit.range)?;
         }
+        self.check_content(&state, unit, recover)?;
+        if let Some(offset) = base {
+            self.project(&mut state, offset, &unit.range, recover)?;
+            self.current(&state, Some(&unit.range))?;
+        }
+        state.sealed.insert(
+            unit.range.start,
+            Sealed {
+                unit: unit.clone(),
+                check_before_upload: false,
+            },
+        );
+        if recover || base.is_some() {
+            self.record_write(&mut state, unit.range.clone());
+        }
+        Ok(())
+    }
+
+    // 新下载、运行时修复、首次上传复用同一套协议证据。只读校验不会补写文件。
+    fn check_content(&self, state: &Ledger, unit: &Unit, recover: bool) -> Result<(), Error> {
         let piece = match unit.evidence {
             Evidence::BtV1 { piece }
             | Evidence::BtHybrid { piece, .. }
@@ -520,7 +591,7 @@ impl Managed {
             _ => None,
         };
         let mut sha256 = Sha256::new();
-        self.scan(&state, unit.range.clone(), !recover, |chunk| {
+        self.scan(state, unit.range.clone(), !recover, |chunk| {
             sha256.update(chunk);
             if let Some((tree, _, _)) = &mut merkle {
                 tree.update(chunk);
@@ -532,7 +603,7 @@ impl Managed {
                 h.update(chunk);
             }
         })?;
-        self.current(&state, Some(&unit.range))?;
+        self.current(state, Some(&unit.range))?;
         let digest: [u8; 32] = sha256.finalize().into();
         if digest != unit.sha256 {
             return Err(Error::NotVerified);
@@ -561,14 +632,6 @@ impl Managed {
             || md4.is_some_and(|(h, expected)| <[u8; 16]>::from(h.finalize()) != expected)
         {
             return Err(Error::NotVerified);
-        }
-        if let Some(offset) = base {
-            self.project(&mut state, offset, &unit.range, recover)?;
-            self.current(&state, Some(&unit.range))?;
-        }
-        state.sealed.insert(unit.range.start, unit.clone());
-        if recover || base.is_some() {
-            self.record_write(&mut state, unit.range.clone());
         }
         Ok(())
     }

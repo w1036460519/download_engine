@@ -36,7 +36,46 @@ async fn one_matching_hash_never_publishes_even_when_the_peer_declines_proofs() 
 }
 
 #[tokio::test]
-async fn restart_rechecks_each_independent_digest_and_revokes_only_the_failed_piece() {
+async fn offline_first_upload_checks_both_hybrid_digests_even_for_a_partial_task() {
+    let sample = Sample::new(true);
+    for corrupt_v1 in [true, false] {
+        let f = Fixture::new().await;
+        let id = sample.add(&f).await.id();
+        f.commit_piece(
+            id,
+            0,
+            b"abc",
+            Evidence::BtHybridPiece {
+                piece: sample.hashes[0],
+                root: digest(b"abc"),
+                height: 0,
+                padding: (SIZE - 3) as u32,
+            },
+        )
+        .await;
+        let mut unit = f.h.units(id).await.unwrap().remove(0);
+        let Evidence::BtHybridPiece { piece, root, .. } = &mut unit.evidence else {
+            panic!("缺少混合证据");
+        };
+        if corrupt_v1 {
+            piece[0] ^= 1;
+        } else {
+            root[0] ^= 1;
+        }
+        let dir = f.close().await;
+        replace_unit(&dir, &unit);
+        let f = Fixture::open(dir).await;
+        assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 3);
+        f.reject_stale_upload(id, 0).await;
+        assert!(f.h.units(id).await.unwrap().is_empty());
+        assert_eq!(sample.add(&f).await.id(), id);
+        assert_eq!(f.h.network().usage().recent_dials, 0);
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn first_upload_rechecks_each_independent_digest_and_revokes_only_the_failed_piece() {
     for corrupt_v1 in [true, false] {
         let f = Fixture::new().await;
         let sample = Sample::new(true);
@@ -82,6 +121,12 @@ async fn restart_rechecks_each_independent_digest_and_revokes_only_the_failed_pi
         let dir = f.close().await;
         replace_unit(&dir, &second);
         let f = Fixture::open(dir).await;
+        // 跳过协议重绑，直接检查磁盘层也不会向上传方交付单侧证据损坏的内容。
+        assert_eq!(
+            f.h.snapshot(t.id()).await.unwrap().task.recoverable,
+            3 + sample.data.len() as u64
+        );
+        f.reject_stale_upload(t.id(), SIZE as u64).await;
         let recovered = sample.add(&f).await;
         assert_eq!(recovered.id(), t.id());
         let state = f.h.snapshot(t.id()).await.unwrap().task;
@@ -131,6 +176,7 @@ async fn pause_then_reopen_via_another_swarm_keeps_selection_and_no_unverified_d
         .wait()
         .await
         .unwrap();
+    f.h.management().prepare_task(id).await.unwrap();
     let (mut s, job) = open(&t, Swarm::V1, Swarm::V2).await;
     start(&mut s, 0xc0, 0x80).await;
     sample.second(&mut s, true).await;
@@ -146,7 +192,34 @@ async fn pause_then_reopen_via_another_swarm_keeps_selection_and_no_unverified_d
 async fn single_version_records_never_restore_hybrid_permissions_before_rebinding() {
     let f = Fixture::new().await;
     let sample = Sample::new(false);
-    let task = sample.seed(&f).await;
+    let task = sample.add(&f).await;
+    f.commit_piece(
+        task.id(),
+        0,
+        b"abc",
+        Evidence::BtHybridPiece {
+            piece: sample.hashes[0],
+            root: digest(b"abc"),
+            height: 0,
+            padding: (SIZE - 3) as u32,
+        },
+    )
+    .await;
+    f.commit_piece(
+        task.id(),
+        SIZE as u64,
+        &sample.data,
+        Evidence::BtHybridPiece {
+            piece: sample.hashes[1],
+            root: sample.root,
+            height: 1,
+            padding: 0,
+        },
+    )
+    .await;
+    f.h.complete(&f.h.download_ready(task.id()).await.unwrap())
+        .await
+        .unwrap();
     let mut units = f.h.units(task.id()).await.unwrap();
     let dir = f.close().await;
     // 两条记录各自都能通过对应版本的校验，但已丢失另一种证据。
@@ -167,6 +240,10 @@ async fn single_version_records_never_restore_hybrid_permissions_before_rebindin
         (0, 0, 0)
     );
     assert_ne!(state.download, Download::Completed);
+    // 调度前重绑只能看到已接纳的断点，数据库中的单侧证据留到调度时清理。
+    assert!(f.h.units(task.id()).await.unwrap().is_empty());
+    assert_eq!(sample.add(&f).await.id(), task.id());
+    f.h.management().prepare_task(task.id()).await.unwrap();
     assert!(f.h.units(task.id()).await.unwrap().is_empty());
     assert_eq!(sample.add(&f).await.id(), task.id());
     f.close().await;

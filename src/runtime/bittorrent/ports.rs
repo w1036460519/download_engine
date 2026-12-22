@@ -24,6 +24,10 @@ impl BtDht {
         self.settings.peer_id
     }
 
+    pub(super) fn peer_policy(&self) -> PeerPolicy {
+        self.settings.peer.clone()
+    }
+
     pub(super) async fn node(&self, h: &EngineHandle) -> Result<dht::Node, dht::Failure> {
         let mut saved = self.node.lock().await;
         if let Some(node) = saved.as_ref() {

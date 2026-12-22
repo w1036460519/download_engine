@@ -36,6 +36,7 @@ impl Hashes {
 
 /// 已验证的 v1、纯 v2 或混合种子。完整任务标识和握手中的 20 字节地址分开保留。
 pub struct Torrent {
+    pub(super) import: Option<Box<super::catalog::Import>>, // 仅在预览与确认之间持有
     pub(super) tiered: bool, // 仅外层 announce-list 启用 BEP 12 顺序规则
     pub(super) trackers: Vec<Vec<url::Url>>, // 外层 Tracker 分组，不作为可信授权或对外交换的内容
     pub(super) info: std::sync::Arc<[u8]>, // 完整原始字典，供 BEP 9 交换，不包含外部 Tracker 或片层
@@ -92,9 +93,13 @@ impl Torrent {
     /// 输入最多 16 MiB，嵌套不超过 48 层。混合种子的两套布局、片层和真实文件顺序必须一致。
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let root = bencode::decode(bytes)?;
-        let mut torrent = Self::parse_info(&root)?;
+        Self::from_root(&root)
+    }
+
+    pub(super) fn from_root(root: &Value<'_>) -> Result<Self> {
+        let mut torrent = Self::parse_info(root)?;
         torrent.tiered = root.get(b"announce-list").is_some();
-        torrent.trackers = super::tracker::tiers(&root);
+        torrent.trackers = super::tracker::tiers(root);
         Ok(torrent)
     }
 
@@ -214,6 +219,7 @@ impl Torrent {
             return Err(Metainfo);
         }
         Ok(Self {
+            import: None,
             tiered: false,
             trackers: Vec::new(),
             info: info.raw.into(),

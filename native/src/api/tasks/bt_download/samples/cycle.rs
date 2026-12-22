@@ -5,22 +5,7 @@ use download_kernel::{Snapshot, TaskId, controller::SessionView};
 impl Case {
     pub(super) fn source(&self, dir: &Path) -> Result<(BtSource, Option<Magnet>, Option<String>)> {
         let directory = dir.to_path_buf();
-        let saved = dir.join("metadata.torrent");
         Ok(match &self.input {
-            Input::Link(m) if saved.exists() => {
-                let torrent = Torrent::parse(&fs::read(saved)?)?;
-                let entries = files(&torrent, Some(m), dir)?;
-                (
-                    BtSource::BoundMagnet {
-                        magnet: m.clone(),
-                        directory,
-                        torrent: Box::new(torrent),
-                        entries,
-                    },
-                    None,
-                    None,
-                )
-            }
             Input::Link(m) => (
                 BtSource::PublicMagnet {
                     magnet: m.clone(),
@@ -76,6 +61,24 @@ pub(super) async fn restore(app: &Runtime, source: BtSource, cfg: Arc<BtConfig>)
     let list = app.management().list().await?;
     let [(id, view)] = list.as_slice() else {
         return Err("重开后任务数不一致".into());
+    };
+    let source = match source {
+        BtSource::PublicMagnet { magnet, directory } if view.task.selected_size.is_some() => {
+            let bytes = app
+                .management()
+                .cached_metadata(&magnet)
+                .await?
+                .ok_or("缺少已绑定元数据")?;
+            let torrent = Torrent::parse(&bytes)?;
+            let entries = files(&torrent, Some(&magnet), &directory)?;
+            BtSource::BoundMagnet {
+                magnet,
+                directory,
+                torrent: Box::new(torrent),
+                entries,
+            }
+        }
+        source => source,
     };
     let t = app.restore_bt(*id, source, cfg).await?;
     println!(

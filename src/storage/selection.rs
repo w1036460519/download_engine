@@ -1,11 +1,9 @@
-//! BT 改选。旧布局一直有效到新整片、输出和归属一起提交。增加跨文件片时复用现有记录，删除跨文件片时才压缩。
+//! BT 改选只变更输出归属与有效片。整片文件按首次选中创建，后续改选不移动或删除记录。
 use super::{
     Database, Entry, Layout, Managed, Manifest, RecoveredTask, TaskState,
     database::{decode, encode},
     files,
     layout::OwnedFile,
-    parts::Parts,
-    retired::RetiredParts,
 };
 use crate::{Error, Protocol, controller::OperationId};
 use rusqlite::{OptionalExtension, params};
@@ -26,33 +24,20 @@ impl Database {
         let old = state.manifest.take().ok_or(Error::InvalidStore)?;
         self.validate_claims(id, &old)?;
         previous.check_versions()?;
-        // 命令回放时清理上次未提交的输出。已切换布局的整片文件由独立清理记录管理。
+        // 命令回放时清理上次未提交的输出。
         self.clean_selection(op)?;
         let mut created = Vec::new();
+        let mut directories = super::directories::SelectionDirectories::default();
         let result = (|| {
             let mut plan = old.clone();
+            plan.revision = Some(op);
+            let paths = directories.prepare(&self.conn, id, &outputs)?;
             self.choose_files(&mut plan, outputs, &mut created)?;
-            let before = Parts::new(&old);
-            let after = Parts::new(&plan);
-            let repack = before
-                .ids
-                .iter()
-                .any(|id| after.ids.binary_search(id).is_err());
-            let mut retired = None;
-            if repack || plan.cross_file.is_none() {
-                retired = plan
-                    .cross_file
-                    .take()
-                    .as_ref()
-                    .map(|file| RetiredParts::capture(id, file))
-                    .transpose()?;
-                if !after.ids.is_empty() {
-                    let f = plan.create_parts(id, |p| self.free_path(p))?;
-                    created.push(f.clone());
-                    plan.cross_file = Some(f);
-                }
+            if plan.cross_file.is_none() && plan.crossings().any(|(_, active)| active) {
+                let f = plan.create_parts(id, |p| self.free_path(p))?;
+                created.push(f.clone());
+                plan.cross_file = Some(f);
             }
-            plan.indexed_parts = plan.cross_file.is_some();
             plan.validate(Protocol::Bt)?;
             self.conn.execute(
                 "INSERT INTO staged_layouts(operation,manifest) VALUES(?1,?2)",
@@ -67,14 +52,11 @@ impl Database {
                 }
                 keep
             });
-            if repack && let Some(dest) = &plan.cross_file {
-                previous.compact_parts(dest, &units)?;
-            }
             let disk = Managed::new(plan.clone(), &state.key)?;
             let mut done = 0;
             let mut ranges = Vec::with_capacity(units.len());
             for unit in &units {
-                if after.record(&unit.range)?.is_some() {
+                if disk.is_crossing(&unit.range)? {
                     disk.verify(Protocol::Bt, unit, true)?;
                 } else {
                     disk.inherit_unchanged(previous, unit)?;
@@ -95,12 +77,18 @@ impl Database {
             state.manifest = Some(plan.clone());
             // SQLite 提交前仅写新文件。崩溃时回放同一命令，只处理旧、新布局以外的文件。
             let tx = self.conn.transaction()?;
+            if let Some(paths) = paths {
+                tx.execute(
+                    "UPDATE bt_directories SET paths=?1 WHERE task=?2",
+                    params![paths, id.1],
+                )?;
+            }
             tx.execute("DELETE FROM layout_claims WHERE task=?1", [id.1])?;
             if plan.single().is_none() {
                 for f in plan.claims() {
                     tx.execute(
-                        "INSERT INTO layout_claims(task,path,identity) VALUES(?1,?2,?3)",
-                        params![id.1, f.path.to_str(), encode(&f.identity)?],
+                        "INSERT INTO layout_claims(task,path) VALUES(?1,?2)",
+                        params![id.1, f.path.to_str()],
                     )?;
                 }
             }
@@ -114,21 +102,20 @@ impl Database {
                 "UPDATE tasks SET state=?1 WHERE id=?2",
                 params![encode(&state)?, id.1],
             )?;
-            let pending = retired.map(|item| item.enqueue(&tx)).transpose()?;
             tx.execute("DELETE FROM staged_layouts WHERE operation=?1", [op.1])?;
             tx.commit()?;
-            self.clean_retired_parts(pending);
             Ok(RecoveredTask {
                 state,
                 ranges,
                 managed: Some(Arc::new(disk)),
-                recovery_blocked: false,
+                blocked: None,
             })
         })();
         if result.is_err() {
             for f in created {
                 let _ = f.unlink();
             }
+            directories.rollback();
         }
         result
     }
@@ -185,9 +172,8 @@ impl Database {
                         .map(|(file, _)| file)
                         .filter(|f| f.path == canonical);
                     if let Some(file) = existing {
-                        if !file.check()? {
-                            return Err(Error::FileChanged);
-                        }
+                        // 原清单仍拥有该路径，回放时不能把它当作新建的未登记文件删除。
+                        file.restore_missing()?;
                         part.file = Some(file);
                     } else {
                         self.free_path(&canonical)?;

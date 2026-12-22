@@ -4,7 +4,6 @@ use super::{
     Hash, PART_SIZE, Result,
 };
 use md4::{Digest, Md4};
-use percent_encoding::percent_decode_str;
 use std::{net::SocketAddr, ops::Range};
 
 const MAX_FILE: u64 = 1 << 38;
@@ -51,6 +50,8 @@ impl File {
 
 /// 离线解析结果。仅文件大小和文件哈希参与内容标识，来源和 AICH 提示由上层决定是否采用。
 pub struct Link {
+    // 任务的来源身份独立于协议文件哈希，保留文件名及来源参数的差异。
+    pub(super) source_digest: [u8; 32],
     pub(super) file: File,
     pub(super) name: String,
     pub(super) parts: Option<Vec<Hash>>,
@@ -88,36 +89,30 @@ fn aich(s: &str) -> Result<[u8; 20]> {
     Ok(out)
 }
 fn filename(s: &str) -> Result<String> {
-    let bytes = s.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'%'
-            && !bytes
-                .get(i + 1..i + 3)
-                .is_some_and(|v| v.iter().all(u8::is_ascii_hexdigit))
-        {
-            return Err(Invalid);
-        }
-    }
-    let decoded = percent_decode_str(s).decode_utf8().map_err(|_| Invalid)?;
-    let name = decoded.trim();
-    if matches!(name, "" | "." | "..")
+    // 只把字段本身解码一次。'+' 在文件名中就是加号，字段内空白不能从任务身份中丢失。
+    let name = crate::link::text_component(s).ok_or(Invalid)?;
+    if matches!(name.trim(), "" | "." | "..")
         || name.len() > 255
-        || name.chars().any(char::is_control)
         || name.contains(['/', '\\', ':', '|'])
     {
         return Err(Invalid);
     }
-    Ok(name.to_owned())
+    Ok(name.into_owned())
 }
 
 impl Link {
     /// 从完整 ed2k 文件链接读取哈希、文件名和可选 p、h、sources 字段。拒绝错误的哈希集和重复字段。
     /// 最长 2 MiB，支持至 256 GiB 的文件。仅接受明确的 IP 端点，不自动解析或连接。
     pub fn parse(input: &str) -> Result<Self> {
+        Self::parse_normalized(input).map(|(link, _)| link)
+    }
+
+    pub(crate) fn parse_normalized(input: &str) -> Result<(Self, String)> {
         if input.len() > 2 * 1024 * 1024 {
             return Err(Invalid);
         }
-        let mut fields = input.trim().split('|');
+        let input = input.trim();
+        let mut fields = input.split('|');
         if !fields
             .next()
             .is_some_and(|v| v.eq_ignore_ascii_case("ed2k://"))
@@ -140,7 +135,9 @@ impl Link {
         if size > MAX_FILE || (size == 0 && file.hash != Hash::from(Md4::digest([]))) {
             return Err(Invalid);
         }
+        let address = Self::address(input, &name)?;
         let mut link = Self {
+            source_digest: sha2::Sha256::digest(address.as_bytes()).into(),
             file,
             name,
             parts: None,
@@ -189,7 +186,12 @@ impl Link {
                 return Err(Invalid);
             }
         }
-        Ok(link)
+        Ok((link, address))
+    }
+    fn address(raw: &str, name: &str) -> Result<String> {
+        let fields = raw.trim().splitn(4, '|').nth(3).ok_or(Invalid)?;
+        let name = name.replace('%', "%25");
+        Ok(format!("ed2k://|file|{name}|{fields}"))
     }
     /// 返回经过路径检查的展示名，不作为默认保存路径。
     pub fn name(&self) -> &str {

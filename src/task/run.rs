@@ -27,6 +27,9 @@ impl Drop for UploadCredit<'_> {
             }
             reached
         };
+        if self.used != 0 {
+            self.run.events.publish();
+        }
         if reached {
             self.run.token.cancel();
             // 倍率由最后一次实际写入触发，没有对应的管理命令。立即通知等待重询的来源。
@@ -43,6 +46,7 @@ impl Drop for UploadCredit<'_> {
 /// 只允许本轮运行在获准区间内提交一次非阻塞 I/O。驱动收到取消后释放句柄。
 #[derive(Clone)]
 pub struct Run {
+    pub(crate) events: TaskEvents,
     channel: Option<crate::network::ChannelLease>,
     pub(crate) changed: Option<Arc<tokio::sync::Notify>>,
     pub(crate) managed: Option<Arc<crate::storage::Managed>>,
@@ -220,6 +224,7 @@ impl Engine {
     pub(super) fn open(&mut self, id: TaskId, upload: Option<Range<u64>>) -> Result<Run, Error> {
         self.check_work(id, upload.as_ref())?;
         let bandwidth = self.bandwidth.clone();
+        let events = self.events.clone();
         let task = self.task_mut(id)?;
         let (direction, range, token) = if let Some(range) = upload {
             (Direction::Upload, range, task.up.open()?)
@@ -232,6 +237,7 @@ impl Engine {
             (Direction::Download, 0..end, task.down.open()?)
         };
         Ok(Run {
+            events,
             channel: None,
             changed: None,
             managed: task.managed.clone(),

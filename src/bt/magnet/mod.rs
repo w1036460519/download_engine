@@ -13,10 +13,10 @@ use std::{net::SocketAddr, ops::RangeInclusive, path::Path, sync::Arc};
 use tokio::sync::Semaphore;
 use url::Url;
 
-/// 磁力声明及待筛选的来源。原始 URI 和带访问参数的地址不会写入任务库。
+/// 磁力声明及待筛选的来源。运行期身份只使用规范化地址摘要。
 #[derive(Clone)]
 pub struct Magnet {
-    source: [u8; 32],                     // 原始 URI 的摘要，包括来源及选文件参数
+    source: [u8; 32],                     // 规范化 URI 的摘要，包括来源及选文件参数
     v1: Option<[u8; 20]>,                 // SHA-1
     v2: Option<[u8; 32]>,                 // 完整 SHA-256
     name: Option<String>,                 // 显示提示，不参与路径选择
@@ -73,10 +73,10 @@ impl Default for Budget {
 }
 
 impl Magnet {
-    /// 在持久化引擎中按原始地址和绝对目标目录建档。首次暂停意图由 paused 指定。
+    /// 在持久化引擎中按规范化地址和绝对目标目录建档。首次暂停意图由 paused 指定。
     /// 不创建输出文件。相同作用域重复添加返回原实例，路径无效或内核拒绝时返回错误。
     pub async fn add(self, h: &EngineHandle, directory: &Path, paused: bool) -> Result<MagnetTask> {
-        self.attach(h, directory, paused, None).await
+        self.attach(h, directory, paused, None, None).await
     }
 
     pub(crate) fn key(&self, directory: &Path) -> Result<TaskKey> {
@@ -96,6 +96,7 @@ impl Magnet {
         directory: &Path,
         paused: bool,
         existing: Option<TaskId>,
+        input: Option<crate::controller::TaskInput>,
     ) -> Result<MagnetTask> {
         let key = self.key(directory)?;
         let id = if let Some(id) = existing {
@@ -103,10 +104,15 @@ impl Magnet {
             id
         } else {
             let op = h
-                .submit(Command::PrepareMagnet {
-                    key: key.clone(),
-                    paused,
-                })
+                .management()
+                .submit_with_input(
+                    Command::PrepareMagnet {
+                        key: key.clone(),
+                        paused,
+                    },
+                    None,
+                    input,
+                )
                 .await?;
             let Outcome::Added(id) = op.wait().await? else {
                 return Err(Error::InvalidStore.into());
