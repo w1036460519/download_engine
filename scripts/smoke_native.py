@@ -709,7 +709,10 @@ class NativeTest(LoopbackApi):
             send(b"\x14\0d1:md11:ut_metadatai7ee13:metadata_sizei" + size + b"ee")
             self.assertEqual(receive()[:2], b"\x14\x07")
             send(b"\x14\1d8:msg_typei1e5:piecei0e10:total_sizei" + size + b"ee" + info)
-            wait_for("AwaitingLayout")
+        # 元数据到达后内核自动绑定文件，轮询可能错过短暂的 AwaitingLayout。
+        # 模拟对端尚未发送正文，此时应已进入下载阶段，并选中完整文件。
+        task = wait_for("Downloading")
+        self.assertEqual(task["selected_size"], len(payload))
         path = self.root / "x"
         query = dict(key, uri=uri, directory=str(self.root))
         layout = self.call("bt/layout", query)

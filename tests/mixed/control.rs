@@ -44,6 +44,8 @@ async fn pause_and_delete() {
     f.bw.set_limit(Scope::Combined, Limit::Unlimited);
     f.apply(Command::Resume(bt_target)).await;
     assert!(f.h.snapshot(f.http).await.unwrap().task.paused);
+    // 协议恢复只解除暂停。这里直接拨号，需像 BT 调度器一样先检查断点文件。
+    f.h.management().prepare_task(f.bt.id()).await.unwrap();
     let mut bt = f.bt_source(true).await;
     f.apply(Command::Resume(http_target)).await;
     let mut http = f.http_source(true).await;

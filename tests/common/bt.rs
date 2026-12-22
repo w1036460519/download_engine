@@ -60,8 +60,14 @@ pub(crate) async fn outbound_with(task: &Task, settings: Config) -> (TcpStream, 
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let t = task.clone();
-    let job = tokio::spawn(async move { t.connect(addr, settings, Instant::now() + TIME).await });
-    let (mut s, _) = timeout(TIME, l.accept()).await.unwrap().unwrap();
+    let mut job =
+        tokio::spawn(async move { t.connect(addr, settings, Instant::now() + TIME).await });
+    // 拨号可能在建立 TCP 连接前就被拒绝，直接报告原因，避免只看到 accept 超时。
+    let (mut s, _) = tokio::select! {
+        result = &mut job => panic!("BT 拨号提前结束 task={:?} addr={addr} result={result:?}", task.id()),
+        accepted = l.accept() => accepted.expect("接受 BT 回环连接"),
+        _ = tokio::time::sleep(TIME) => panic!("等待 BT 回环连接超时 task={:?} addr={addr}", task.id()),
+    };
     s.set_nodelay(true).unwrap();
     let mut raw = [0; 68];
     timeout(TIME, s.read_exact(&mut raw))
