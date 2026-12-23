@@ -33,7 +33,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    runs-on: ${{ matrix.os }}
+    # Apple 目标交给自托管 Mac，离线时由 GitHub 排队等待。
+    runs-on: >-
+      ${{ matrix.os == 'macos-latest'
+          && fromJSON('["self-hosted","macOS","ARM64"]')
+          || matrix.os }}
     timeout-minutes: 60
     steps:
       - *checkout
