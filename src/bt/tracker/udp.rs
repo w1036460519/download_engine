@@ -167,12 +167,13 @@ pub(super) async fn send(
         let Some(response) = io.exchange(&packet, Some(expires)).await? else {
             continue;
         };
-        if response.len() < 20 {
+        // BEP 15 的前两个字段已验证。随后依次为间隔、未完成节点数、做种节点数。
+        let [_, _, interval, leechers, seeders, ..] = response.as_chunks::<4>().0 else {
             return Err(Failure::Malformed);
-        }
-        let interval =
-            u32::from_be_bytes(response[8..12].try_into().map_err(|_| Failure::Malformed)?);
-        let mut reply = Reply::new(u64::from(interval));
+        };
+        let mut reply = Reply::new(u64::from(u32::from_be_bytes(*interval)));
+        reply.leechers = Some(u32::from_be_bytes(*leechers));
+        reply.seeders = Some(u32::from_be_bytes(*seeders));
         reply.compact(&response[20..], address.is_ipv6())?;
         return Ok(reply);
     }

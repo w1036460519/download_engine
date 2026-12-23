@@ -1,10 +1,9 @@
 //! 文件同步和复核始终在数据库事务外执行。只访问任务明确提供的单个普通文件。
-use super::{Checkpoint, RecoveryBlock, RecoveryError, StorageResult};
+use super::{RecoveryBlock, RecoveryError, StorageResult};
 use crate::Error;
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata},
-    io::{self, Read, Seek, SeekFrom},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -31,10 +30,6 @@ pub(super) fn metadata(path: &Path) -> Result<Option<Metadata>, Error> {
 
 pub(super) fn occupied(path: &Path) -> Result<bool, Error> {
     Ok(metadata(path)?.is_some())
-}
-
-pub(crate) struct Synced {
-    pub block: Checkpoint,
 }
 
 pub(crate) fn canonical(path: &Path) -> Result<PathBuf, Error> {
@@ -64,64 +59,6 @@ pub(super) fn resolve_parent(path: &Path) -> Result<PathBuf, RecoveryError> {
     Ok(root.join(name))
 }
 
-impl Checkpoint {
-    pub(crate) fn sync(mut self, database: &Path) -> Result<Synced, Error> {
-        self.path = canonical(&self.path)?;
-        if self.path == database {
-            return Err(Error::Conflict);
-        }
-        self.verify(true)?;
-        sync_parent(&self.path)?;
-        Ok(Synced { block: self })
-    }
-
-    pub(super) fn verify(&self, sync: bool) -> Result<(), Error> {
-        checked_metadata(&self.path)?;
-        // Windows 的 FlushFileBuffers 要求 GENERIC_WRITE。恢复复核只读即可。
-        let mut file = File::options()
-            .read(true)
-            .write(cfg!(windows) && sync)
-            .open(&self.path)
-            .storage("open_checkpoint", &self.path)?;
-        let before = file.metadata().storage("metadata", &self.path)?;
-        if !before.is_file() || before.len() < self.range.end || self.range.is_empty() {
-            return Err(Error::FileChanged);
-        }
-        if sync {
-            file.sync_all().storage("sync_checkpoint", &self.path)?;
-        }
-        file.seek(SeekFrom::Start(self.range.start)).storage_at(
-            "seek",
-            &self.path,
-            self.range.start,
-            0,
-        )?;
-        let mut left = self.range.end - self.range.start;
-        let mut digest = Sha256::new();
-        let mut buffer = [0u8; 64 * 1024];
-        while left > 0 {
-            let size = left.min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..size]).storage_at(
-                "read_checkpoint",
-                &self.path,
-                self.range.end - left,
-                size as u64,
-            )?;
-            digest.update(&buffer[..size]);
-            left -= size as u64;
-        }
-        let after = checked_metadata(&self.path)?;
-        let actual: [u8; 32] = digest.finalize().into();
-        if actual != self.sha256
-            || before.len() != after.len()
-            || before.modified().ok() != after.modified().ok()
-        {
-            return Err(Error::FileChanged);
-        }
-        Ok(())
-    }
-}
-
 pub(super) fn sync_parent(path: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     {
@@ -149,24 +86,6 @@ fn directory_sync_result(result: io::Result<()>, path: &Path) -> Result<(), Erro
         }
         other => other.storage("sync_parent", path),
     }
-}
-
-/// 独占创建目标名。两端都存在的中断发布由恢复流程先按内容复核。
-pub(super) fn publish(source: &Path, destination: &Path) -> Result<(), Error> {
-    checked_metadata(source)?;
-    match fs::hard_link(source, destination) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(Error::Conflict),
-        other => other.storage("publish", destination)?,
-    }
-    finish_publish(source, destination)
-}
-
-pub(super) fn finish_publish(source: &Path, destination: &Path) -> Result<(), Error> {
-    sync_parent(destination)?;
-    checked_metadata(destination)?;
-    checked_metadata(source)?;
-    fs::remove_file(source).storage("remove", source)?;
-    sync_parent(source)
 }
 
 #[cfg(all(test, unix))]

@@ -60,7 +60,7 @@ struct Outcome {
     /// 本次网络许可允许保留的候选数量上限。
     limit: usize,
     /// 协议解析结果，尚未执行会话级候选筛选。
-    reply: Result<Reply>,
+    reply: Result<Response>,
 }
 
 /// 按完成顺序交付单站结果，慢站点不会阻塞已就绪的回复。
@@ -152,7 +152,7 @@ impl Session {
         }
         let options = plan.options.subscribe();
         if managed.is_some() {
-            urls = options.borrow().urls.clone();
+            urls = options.borrow().urls();
         }
         // 托管的公开任务允许空列表，后续可通过配置更新唤醒会话。
         if !(urls.is_empty() && managed.is_some() && !owner.private())
@@ -401,14 +401,13 @@ impl Session {
             let event = self.event(i);
             let message = self.message(event);
             let site = &mut self.sites[i];
-            let mut sample = site.sample.lock().unwrap();
-            sample.status.in_flight = true;
+            site.sample.lock().unwrap().status.in_flight = true;
             let request = scheduler::Request {
                 task: self.owner.id(),
                 index: i + 1,
                 url: site.url.clone(),
                 id: site.id.clone(),
-                meter: sample.meter.clone(),
+                sample: Arc::clone(&site.sample),
                 client: self.client.clone(),
                 handle: h.clone(),
             };
@@ -492,7 +491,7 @@ impl Session {
                 self.reset()?;
             }
             if self.options.has_changed().unwrap_or(false) {
-                let urls = self.options.borrow_and_update().urls.clone();
+                let urls = self.options.borrow_and_update().urls();
                 self.extend(urls);
             }
             self.update_mode(&task);
@@ -538,7 +537,12 @@ impl Session {
         let mut state = Reachability::Available;
         let mut peers = vec![];
         let mut failure = None;
-        match r.reply {
+        let (reply, retry) = match r.reply {
+            Ok(Response::Accepted(reply)) => (Ok(reply), None),
+            Ok(Response::Rejected(retry)) => (Err(Failure::Rejected), Some(retry)),
+            Err(error) => (Err(error), None),
+        };
+        match reply {
             Err(
                 Failure::Network(NetworkError::Capacity)
                 | Failure::Busy
@@ -565,8 +569,11 @@ impl Session {
                 state = Reachability::failure(e).unwrap_or(Reachability::Unreachable);
                 stats.failures += 1;
                 stats.timeouts += u64::from(e == Failure::Timeout);
-                site.next = now + TRACKER.failed(&mut stats.consecutive_failures);
-                if state == Reachability::Blocked {
+                // 失败只更新重试要求，保留最近一次成功通告的间隔和站点人数。
+                stats.retry_interval = retry.and_then(Retry::seconds);
+                let fallback = TRACKER.failed(&mut stats.consecutive_failures);
+                site.next = now + retry.and_then(Retry::delay).unwrap_or(fallback);
+                if state == Reachability::Blocked || retry == Some(Retry::Never) {
                     site.disabled = true;
                 }
                 failure = Some(e);
@@ -574,9 +581,14 @@ impl Session {
             Ok(reply) => {
                 stats.successes += 1;
                 stats.consecutive_failures = 0;
+                stats.retry_interval = None;
                 stats.peers_received += reply.peers.len() as u64;
                 if r.event != Event::Stopped {
-                    site.next = now + reply.delay;
+                    stats.interval = Some(reply.interval);
+                    stats.min_interval = reply.min_interval;
+                    stats.seeders = reply.seeders;
+                    stats.leechers = reply.leechers;
+                    site.next = now + reply.delay();
                     site.started = true;
                     site.completed |=
                         r.left == 0 && matches!(r.event, Event::Started | Event::Completed);
@@ -635,10 +647,10 @@ impl Session {
             }
         }
         stats.requests += 1;
-        stats.next_at_ms = Some(
+        stats.next_at_ms = (retry != Some(Retry::Never)).then(|| {
             health::wall_ms()
-                .saturating_add(site.next.saturating_duration_since(now).as_millis() as u64),
-        );
+                .saturating_add(site.next.saturating_duration_since(now).as_millis() as u64)
+        });
         stats.elapsed_ms = Some(r.elapsed.as_millis() as u64);
         if r.event != Event::Stopped || failure.is_some() {
             stats.state = state;

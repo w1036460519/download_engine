@@ -64,6 +64,14 @@ pub(crate) struct Manifest {
     pub bt_binding: Option<String>, // 磁力来源与种子的完整内容标识分别保存
     pub layout: Layout,
     pub parts: Vec<Part>,
+    /// 内存使用完整路径。数据库只保存子目录名，随当前应用沙盒定位。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "Manifest::serialize_parts_dir"
+    )]
+    pub parts_dir: Option<PathBuf>,
+    /// 旧布局的单体文件仍由原先的路径归属记录保护。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_file: Option<OwnedFile>,
     // 取消选择不会删除已有用户文件。再次选中同一路径沿用登记的路径和分享授权。
@@ -194,10 +202,11 @@ impl Manifest {
                 return Err(Error::InvalidStore);
             }
         }
-        // 取消最后一个跨界片时保留已创建的 .parts。只有选中跨界片时才要求它存在。
-        let valid = match &self.cross_file {
-            Some(file) => file.path.is_absolute() && self.crossings().next().is_some(),
-            None => !self.crossings().any(|(_, active)| active),
+        let valid = match (&self.parts_dir, &self.cross_file) {
+            (Some(dir), None) => Self::valid_parts_dir(dir) && self.crossings().next().is_some(),
+            (None, Some(file)) => file.path.is_absolute() && self.crossings().next().is_some(),
+            (None, None) => !self.crossings().any(|(_, active)| active),
+            (Some(_), Some(_)) => false,
         };
         if !valid {
             return Err(Error::InvalidStore);
@@ -217,14 +226,6 @@ impl Manifest {
         self.parts.first()?.file.as_ref()
     }
 
-    pub fn relocate(&mut self, path: PathBuf) -> Result<(), Error> {
-        if self.single().is_none() {
-            return Err(Error::Unsupported);
-        }
-        self.parts[0].file.as_mut().ok_or(Error::InvalidStore)?.path = path;
-        Ok(())
-    }
-
     pub fn stream(&self) -> bool {
         matches!(self.layout, Layout::Stream(_))
     }
@@ -233,6 +234,8 @@ impl Manifest {
         layout: Layout,
         protocol: Protocol,
         id: crate::TaskId,
+        parts_root: &Path,
+        infohash: Option<&str>,
         check_path: impl Fn(&std::path::Path) -> Result<(), Error>,
     ) -> Result<Self, Error> {
         let Plan {
@@ -255,6 +258,7 @@ impl Manifest {
                 layout,
                 parts: vec![part],
                 retained: Default::default(),
+                parts_dir: None,
                 cross_file: None,
                 selected,
                 length,
@@ -294,23 +298,12 @@ impl Manifest {
             layout,
             parts: created,
             retained: Default::default(),
+            parts_dir: None,
             cross_file: None,
             selected,
             length,
         };
-        if result.crossings().any(|(_, active)| active) {
-            match result.create_parts(id, check_path) {
-                Ok(file) => {
-                    result.cross_file = Some(file);
-                }
-                Err(error) => {
-                    for file in result.files() {
-                        let _ = file.unlink_empty();
-                    }
-                    return Err(error.into());
-                }
-            }
-        }
+        result.set_parts_dir(id, parts_root, infohash)?;
         Ok(result)
     }
 

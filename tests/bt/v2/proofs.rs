@@ -58,15 +58,82 @@ async fn bad_data_is_rejected_with_or_without_an_optional_leaf_proof() {
         };
         send(&mut s, &reply).await;
         assert_eq!(read(&mut s).await, request(6, 0, 0, LEAF as u32));
-        send(&mut s, &piece(0, 0, &vec![0; LEAF])).await;
-        if decline {
-            assert_eq!(read(&mut s).await, request(6, 0, LEAF as u32, LEAF as u32));
-            send(&mut s, &piece(0, LEAF as u32, &sample.data[LEAF..SIZE])).await;
-        }
+        assert_eq!(read(&mut s).await, request(6, 0, LEAF as u32, LEAF as u32));
+        // 倒序返回坏块。即使有叶证明，半片也只写盘，既不提前报错也不提交。
+        send(&mut s, &piece(0, LEAF as u32, &vec![0; LEAF])).await;
+        timeout(TIME, async {
+            while f.h.window_usage().bytes != LEAF {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let state = f.h.snapshot(t.id()).await.unwrap().task;
+        assert_eq!(state.written, LEAF as u64);
+        assert_eq!(
+            (state.verified, state.recoverable, state.shareable),
+            (0, 0, 0)
+        );
+        send(&mut s, &piece(0, 0, &sample.data[..LEAF])).await;
         assert_eq!(job.await.unwrap(), Err(BtError::Integrity(0)));
         let state = f.h.snapshot(t.id()).await.unwrap().task;
         assert_eq!((state.recoverable, state.shareable), (0, 0));
         assert!(f.h.units(t.id()).await.unwrap().is_empty());
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn handoff_repairs_only_a_bad_inherited_leaf_with_the_new_peers_proof() {
+    let sample = Sample::new();
+    let head = request(6, 0, 0, LEAF as u32);
+    let tail = request(6, 0, LEAF as u32, LEAF as u32);
+    for corrupt in [false, true] {
+        let f = Fixture::new().await;
+        let task = sample.add(&f).await;
+        let (mut first, job) = outbound(&task).await;
+        start(&mut first, 0x80, 0).await;
+        assert_eq!(read(&mut first).await, sample.query(21, 0));
+        send(&mut first, &sample.response(0)).await;
+        assert_eq!(read(&mut first).await, head);
+        assert_eq!(read(&mut first).await, tail);
+        let mut bytes = sample.data[..LEAF].to_vec();
+        if corrupt {
+            bytes[0] ^= 1;
+        }
+        send(&mut first, &piece(0, 0, &bytes)).await;
+        first.shutdown().await.unwrap();
+        assert_eq!(
+            job.await.unwrap(),
+            Err(BtError::Io(io::ErrorKind::UnexpectedEof))
+        );
+        assert_eq!(f.h.window_usage().bytes, 0);
+        assert!(f.h.units(task.id()).await.unwrap().is_empty());
+
+        // 新连接独立获取证明，第一次只补缺失的尾块。
+        let (mut next, job) = outbound(&task).await;
+        start(&mut next, 0x80, 0).await;
+        assert_eq!(read(&mut next).await, sample.query(21, 0));
+        send(&mut next, &sample.response(0)).await;
+        assert_eq!(read(&mut next).await, tail);
+        send(&mut next, &piece(0, LEAF as u32, &sample.data[LEAF..SIZE])).await;
+        if corrupt {
+            // 整片校验失败后复用本连接的证明组，只替换继承的首块。
+            assert_eq!(read(&mut next).await, head);
+            assert!(f.h.units(task.id()).await.unwrap().is_empty());
+            send(&mut next, &piece(0, 0, &sample.data[..LEAF])).await;
+        }
+        assert_eq!(read(&mut next).await, [4, 0, 0, 0, 0]);
+        assert_eq!(read(&mut next).await, [3]);
+        drop(next);
+        job.await.unwrap().unwrap();
+        let units = f.h.units(task.id()).await.unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].range, 0..SIZE as u64);
+        assert_eq!(
+            fs::read(f.dir.path().join("out")).unwrap(),
+            sample.data[..SIZE]
+        );
         f.close().await;
     }
 }

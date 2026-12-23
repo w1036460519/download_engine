@@ -114,6 +114,16 @@ impl Management {
         self.call(|tx| Message::FindImport(request, tx)).await
     }
 
+    /// 仅查当前库中有宿主输入、已关联元数据的 BT 任务。混合种子的任一哈希均可命中。
+    pub async fn find_bt_hash(
+        &self,
+        v1: Option<[u8; 20]>,
+        v2: Option<[u8; 32]>,
+    ) -> Result<Option<TaskId>, Error> {
+        self.call(|tx| Message::FindBtHash(Hashes { v1, v2 }, tx))
+            .await
+    }
+
     pub async fn restore_import(&self, id: TaskId, request: String) -> Result<Torrent, Error> {
         if !valid_digest(&request) {
             return Err(Error::InvalidInput);

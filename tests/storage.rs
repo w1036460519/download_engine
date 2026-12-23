@@ -4,7 +4,7 @@ use download_kernel::{
     Protocol::{self, *},
     Scope, Share, SharePolicy, TaskId, TaskKey,
     controller::{Command, Config, Lease, Outcome, Slots, UploadBuffer},
-    storage::{Checkpoint, Entry, Evidence, Layout, Unit},
+    storage::{Entry, Evidence, Layout, Unit},
     transfer::{DiskId, WindowConfig},
 };
 use sha2::{Digest, Sha256};
@@ -110,7 +110,6 @@ async fn write(h: &EngineHandle, d: &Lease, start: u64, data: &[u8]) -> Result<(
 fn v1(start: u64, data: &[u8]) -> Unit {
     Unit {
         range: start..start + data.len() as u64,
-        sha256: Sha256::digest(data).into(),
         evidence: Evidence::BtV1 {
             piece: sha1::Sha1::digest(data).into(),
         },
@@ -122,12 +121,16 @@ async fn buffer(h: &EngineHandle, id: TaskId, range: Range<u64>) -> UploadBuffer
     h.read_upload(r).await.unwrap()
 }
 
-// 快速恢复只信任本地进度，第一次实际预读须核对涉及的整片，不能把错误数据交给网络层。
-async fn reject_stale_upload(h: &EngineHandle, id: TaskId, range: Range<u64>) {
-    let up = h.upload_ready(id, range.clone()).await.unwrap();
-    let r = up.try_reserve(DiskId(1), range, deadline()).unwrap();
-    assert_eq!(h.read_upload(r).await.err(), Some(Error::FileChanged));
-    assert_eq!(h.snapshot(id).await.unwrap().task.uploaded, 0);
+async fn assert_buffer(mut data: UploadBuffer, expected: &[u8]) {
+    let sent = data
+        .send(|bytes| {
+            assert_eq!(bytes, expected);
+            Ok(bytes.len())
+        })
+        .await
+        .unwrap();
+    assert_eq!(sent, expected.len());
+    assert_eq!(data.remaining(), 0);
 }
 
 async fn single(f: &Store, h: &EngineHandle) -> TaskId {
@@ -172,30 +175,6 @@ async fn multi_file_claims_reject_the_same_path_and_hold_it_until_removed() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = pair(&f, &h).await;
-    let legacy = create(
-        &h,
-        Command::Add {
-            key: TaskKey {
-                protocol: Bt,
-                fingerprint: "legacy".into(),
-                destination: "legacy".into(),
-            },
-            size: 4,
-            paused: false,
-        },
-    )
-    .await;
-    let d = h.download_ready(legacy).await.unwrap();
-    let unit = v1(0, b"abcd");
-    let checkpoint = Checkpoint {
-        path: f.path("./left"),
-        range: unit.range,
-        sha256: unit.sha256,
-        evidence: unit.evidence,
-    };
-    assert_eq!(h.checkpoint(&d, checkpoint).await, Err(Error::Conflict));
-    assert!(h.checkpoints(legacy).await.unwrap().is_empty());
-    drop(d);
     fs::rename(f.path("left"), f.path("moved")).unwrap();
     let new = add(Bt, "new", Layout::Files(vec![f.selected("left", 8, true)]));
     assert_eq!(apply(&h, new.clone()).await, Err(Error::Conflict));
@@ -206,7 +185,7 @@ async fn multi_file_claims_reject_the_same_path_and_hold_it_until_removed() {
     close(h, w).await;
 }
 
-// 文件系统的修改时间精度可能比测试执行间隔粗，显式改动时间以稳定复现缓存失效。
+// 显式改变时间，避免文件系统时间精度掩盖代码对修改时间的依赖。
 fn write_with_changed_mtime(path: &std::path::Path, data: &[u8]) {
     fs::write(path, data).unwrap();
     fs::File::options()
@@ -218,17 +197,46 @@ fn write_with_changed_mtime(path: &std::path::Path, data: &[u8]) {
 }
 
 #[tokio::test]
-async fn cached_subrange_requires_both_files_of_the_verified_piece() {
+async fn cached_subrange_survives_changes_to_another_file_of_the_same_piece() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = pair(&f, &h).await;
-    let mut data = buffer(&h, id, 4..8).await;
+    let data = buffer(&h, id, 4..8).await;
     fs::rename(f.path("left"), f.path("moved")).unwrap();
     write_with_changed_mtime(&f.path("left"), b"abcX");
-    let err = data.send(|_| panic!("跨文件片已撤权")).await.unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
-    drop(data);
-    assert_eq!(h.snapshot(id).await.unwrap().task.shareable, 0);
+    assert_buffer(data, b"efgh").await;
+    assert_eq!(h.snapshot(id).await.unwrap().task.shareable, 8);
+    close(h, w).await;
+}
+
+#[tokio::test]
+async fn writes_ignore_mtime_changes_but_new_pieces_still_require_protocol_verification() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let id = create(
+        &h,
+        add(
+            Bt,
+            "partial",
+            Layout::Files(vec![f.selected("out", 8, true)]),
+        ),
+    )
+    .await;
+    let d = h.download_ready(id).await.unwrap();
+    write(&h, &d, 0, b"abcd").await.unwrap();
+    write_with_changed_mtime(&f.path("out"), b"abcX");
+    write(&h, &d, 4, b"efgh").await.unwrap();
+    let piece = v1(0, b"abcdefgh");
+    assert_eq!(
+        h.verify_unit(&d, piece.clone()).await,
+        Err(Error::NotVerified)
+    );
+    assert!(h.units(id).await.unwrap().is_empty());
+    write(&h, &d, 0, b"abcd").await.unwrap();
+    h.verify_unit(&d, piece).await.unwrap();
+    h.complete(&d).await.unwrap();
+    drop(d);
+    assert_eq!(fs::read(f.path("out")).unwrap(), b"abcdefgh");
     close(h, w).await;
 }
 
@@ -245,77 +253,6 @@ async fn purge_skips_an_unsafe_first_entry_and_still_cleans_the_rest() {
     assert_eq!(fs::read(f.path("left/child")).unwrap(), b"external");
     assert_eq!(fs::read(f.path("moved")).unwrap(), b"abcd");
     assert_eq!(h.snapshot(id).await.err(), Some(Error::Missing));
-    close(h, w).await;
-}
-
-fn inject_commit_failure(f: &Store, enabled: bool) {
-    let sql = if enabled {
-        "CREATE TRIGGER stop_commit BEFORE UPDATE ON operations
-         BEGIN SELECT RAISE(ABORT,'failed command commit'); END;"
-    } else {
-        "DROP TRIGGER stop_commit"
-    };
-    rusqlite::Connection::open(f.path("tasks.db"))
-        .unwrap()
-        .execute_batch(sql)
-        .unwrap();
-}
-
-#[tokio::test]
-async fn staged_files_and_interrupted_cleanup_replay_under_original_operation_ids() {
-    let f = Store::new();
-    let (h, w) = f.open().await;
-    close(h, w).await;
-    inject_commit_failure(&f, true);
-    let (h, w) = f.open().await;
-    let create = h
-        .submit(add(
-            Bt,
-            "pair",
-            Layout::Files(vec![
-                f.selected("left", 4, true),
-                f.selected("right", 4, true),
-            ]),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(create.wait().await, Err(Error::Storage));
-    w.await.unwrap();
-    assert!(f.path("left").exists() && f.path("right").exists());
-    inject_commit_failure(&f, false);
-    let (h, w) = f.open().await;
-    assert!(h.task_ids().await.unwrap().is_empty());
-    let Outcome::Added(id) = h
-        .operation(create.id())
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap()
-    else {
-        panic!("创建回执缺少任务编号");
-    };
-    assert_eq!(h.task_ids().await.unwrap(), vec![id]);
-    let d = h.download_ready(id).await.unwrap();
-    write(&h, &d, 0, b"abcdefgh").await.unwrap();
-    h.verify_unit(&d, v1(0, b"abcdefgh")).await.unwrap();
-    drop(d);
-    close(h, w).await;
-    inject_commit_failure(&f, true);
-    let (h, w) = f.open().await;
-    let purge = h.submit(Command::Purge(id)).await.unwrap();
-    assert_eq!(purge.wait().await, Err(Error::Storage));
-    w.await.unwrap();
-    assert!(!f.path("left").exists() && !f.path("right").exists());
-    inject_commit_failure(&f, false);
-    let (h, w) = f.open().await;
-    assert_eq!(h.task_ids().await.unwrap(), vec![id]);
-    assert!(h.snapshot(id).await.unwrap().task.deleting);
-    assert_eq!(
-        h.operation(purge.id()).await.unwrap().wait().await,
-        Ok(Outcome::Applied)
-    );
-    assert!(h.task_ids().await.unwrap().is_empty());
     close(h, w).await;
 }
 
@@ -343,7 +280,7 @@ async fn inconsistent_cached_permissions_or_missing_claims_fail_before_recovery(
     {
         let db = rusqlite::Connection::open(f.path("tasks.db")).unwrap();
         db.execute("UPDATE tasks SET state=?1", [original]).unwrap();
-        db.execute("DELETE FROM layout_claims", []).unwrap();
+        db.execute("DELETE FROM task_files", []).unwrap();
     }
     assert_eq!(f.try_open().await.err(), Some(Error::InvalidStore));
     assert_eq!(fs::read(f.path("left")).unwrap(), b"abcd");
@@ -548,7 +485,7 @@ async fn unknown_http_stream_has_no_recovery_until_eof_and_zero_is_a_known_size(
 }
 
 #[tokio::test]
-async fn changed_mtime_revokes_already_buffered_upload_before_callback() {
+async fn changed_mtime_preserves_remaining_bytes_of_an_already_buffered_upload() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = single(&f, &h).await;
@@ -563,25 +500,17 @@ async fn changed_mtime_revokes_already_buffered_upload_before_callback() {
         3
     );
     assert_eq!(data.remaining(), 5);
-    fs::rename(f.path("out"), f.path("old")).unwrap();
     write_with_changed_mtime(&f.path("out"), b"abcdefgh");
-    let err = data
-        .send(|_| panic!("已撤权缓存不能发出"))
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
-    data.cancelled().await;
-    drop(data);
+    assert_buffer(data, b"defgh").await;
     let t = h.snapshot(id).await.unwrap().task;
-    // 旧预读凭证失效，重新读取并校验通过后才允许新凭证上传同一内容。
-    assert_eq!((t.uploaded, t.verified, t.shareable), (3, 8, 8));
+    assert_eq!((t.uploaded, t.verified, t.shareable), (8, 8, 8));
     assert_eq!(h.units(id).await.unwrap(), vec![v1(0, b"abcdefgh")]);
     drop(h.upload_ready(id, 0..8).await.unwrap());
     close(h, w).await;
 }
 
 #[tokio::test]
-async fn upload_rechecks_contents_after_bandwidth_wait_and_returns_tokens() {
+async fn upload_uses_prefetched_bytes_after_bandwidth_wait_and_accounts_for_them_once() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = single(&f, &h).await;
@@ -589,7 +518,10 @@ async fn upload_rechecks_contents_after_bandwidth_wait_and_returns_tokens() {
     let bw = h.bandwidth();
     let scope = Scope::Direction(Direction::Upload);
     bw.set_limit(scope, Limit::Blocked);
-    let mut send = Box::pin(data.send(|_| panic!("限速等待期间文件已被替换")));
+    let mut send = Box::pin(data.send(|bytes| {
+        assert_eq!(bytes, b"abcdefgh");
+        Ok(bytes.len())
+    }));
     tokio::select! {
         biased;
         _ = &mut send => panic!("没有额度时应等待"),
@@ -598,12 +530,9 @@ async fn upload_rechecks_contents_after_bandwidth_wait_and_returns_tokens() {
     fs::rename(f.path("out"), f.path("other")).unwrap();
     write_with_changed_mtime(&f.path("out"), b"replaced");
     bw.set_limit(scope, Limit::Unlimited);
-    assert_eq!(
-        send.await.unwrap_err().kind(),
-        std::io::ErrorKind::Interrupted
-    );
-    assert_eq!((bw.usage(scope).held, bw.usage(scope).transferred), (0, 0));
-    assert_eq!(h.snapshot(id).await.unwrap().task.uploaded, 0);
+    assert_eq!(send.await.unwrap(), 8);
+    assert_eq!((bw.usage(scope).held, bw.usage(scope).transferred), (0, 8));
+    assert_eq!(h.snapshot(id).await.unwrap().task.uploaded, 8);
     drop(data);
     close(h, w).await;
 }
@@ -742,55 +671,6 @@ async fn purge_never_follows_a_symlink_replacing_the_registered_file() {
 }
 
 #[tokio::test]
-async fn publication_waits_for_the_last_prefetch_then_rebinds_reads_and_cleanup() {
-    let f = Store::new();
-    let (h, w) = f.open().await;
-    let id = create(
-        &h,
-        add(
-            Bt,
-            "rename",
-            Layout::Files(vec![f.selected("tmp", 5, true)]),
-        ),
-    )
-    .await;
-    let d = h.download_ready(id).await.unwrap();
-    write(&h, &d, 0, b"abcde").await.unwrap();
-    h.verify_unit(&d, v1(0, b"abcde")).await.unwrap();
-    drop(d);
-    let mut cache = buffer(&h, id, 0..5).await;
-    let receipt = h
-        .submit(Command::Finalize(id, f.path("dest")))
-        .await
-        .unwrap();
-    cache.cancelled().await;
-    assert!(f.path("tmp").exists());
-    assert!(!f.path("dest").exists());
-    assert!(cache.send(|_| panic!("已撤销")).await.is_err());
-    drop(cache);
-    receipt.wait().await.unwrap();
-    assert!(!f.path("tmp").exists());
-    assert_eq!(fs::read(f.path("dest")).unwrap(), b"abcde");
-    drop(buffer(&h, id, 0..5).await);
-    close(h, w).await;
-    let (h, w) = f.open().await;
-    let mut upload = buffer(&h, id, 2..5).await;
-    upload
-        .send(|data| {
-            assert_eq!(data, b"cde");
-            Ok(data.len())
-        })
-        .await
-        .unwrap();
-    drop(upload);
-    fs::write(f.path("tmp"), b"unrelated").unwrap();
-    apply(&h, Command::Purge(id)).await.unwrap();
-    assert_eq!(fs::read(f.path("tmp")).unwrap(), b"unrelated");
-    assert!(!f.path("dest").exists());
-    close(h, w).await;
-}
-
-#[tokio::test]
 async fn failed_add_does_not_truncate_files_and_reopen_keeps_task_identity() {
     let f = Store::new();
     let (h, w) = f.open().await;
@@ -864,5 +744,76 @@ async fn timed_sharing_resumes_from_saved_service_time_without_charging_downtime
         (view.share, view.served),
         (Share::TargetReached, Duration::from_secs(20))
     );
+    close(h, w).await;
+}
+
+#[tokio::test]
+async fn metrics_distinguish_transfer_from_committed_bytes_and_survive_restarts() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let id = create(
+        &h,
+        add(
+            Bt,
+            "measured",
+            Layout::Files(vec![f.selected("measured", 8, true)]),
+        ),
+    )
+    .await;
+    let lease = h.download_ready(id).await.unwrap();
+    write(&h, &lease, 0, b"abcd").await.unwrap();
+    write(&h, &lease, 4, b"efgh").await.unwrap();
+    h.verify_unit(&lease, v1(0, b"abcd")).await.unwrap();
+    let sample = h.management().task_metrics(id).await.unwrap();
+    assert_eq!(
+        (
+            sample.total_done,
+            sample.total_download,
+            sample.selected_size
+        ),
+        (4, 8, Some(8))
+    );
+    assert!(sample.completed_at_ms.is_none());
+    drop(lease);
+    close(h, w).await;
+    let (h, w) = f.open().await;
+    let sample = h.management().task_metrics(id).await.unwrap();
+    assert_eq!((sample.total_done, sample.total_download), (4, 8));
+    let lease = h.download_ready(id).await.unwrap();
+    write(&h, &lease, 4, b"efgh").await.unwrap();
+    h.verify_unit(&lease, v1(4, b"efgh")).await.unwrap();
+    h.complete(&lease).await.unwrap();
+    drop(lease);
+    close(h, w).await;
+    let (h, w) = f.open().await;
+    let sample = h.management().task_metrics(id).await.unwrap();
+    assert_eq!((sample.total_done, sample.total_download), (8, 12));
+    assert!(sample.completed_at_ms.is_some());
+    assert!(sample.started_at_ms <= sample.completed_at_ms);
+    apply(&h, Command::Remove(id)).await.unwrap();
+    assert!(matches!(
+        h.management().task_metrics(id).await,
+        Err(Error::Missing)
+    ));
+    close(h, w).await;
+    let db = rusqlite::Connection::open(f.path("tasks.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM task_resume", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn replace_is_only_valid_for_bt() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let id = create(&h, add(Http, "stream", Layout::Stream(f.path("out")))).await;
+    assert_eq!(
+        apply(&h, Command::ReplaceBt(id)).await,
+        Err(Error::InvalidInput)
+    );
+    assert!(h.snapshot(id).await.is_ok());
     close(h, w).await;
 }

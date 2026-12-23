@@ -36,12 +36,10 @@ async fn fixture() -> (
     };
     let (handle, mut worker, receiver) = EngineHandle::build(config).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let (store, recovery, _) = Store::open(
-        crate::storage::StorePath::Explicit(dir.path().join("db")),
-        8,
-    )
-    .await
-    .unwrap();
+    let (store, recovery, _) =
+        Store::open(crate::storage::StorePath::Explicit(dir.path().join("db")))
+            .await
+            .unwrap();
     worker.recover(store, recovery).await.unwrap();
     (handle, worker, receiver, dir)
 }
@@ -194,4 +192,53 @@ async fn controller_abort_wakes_observers_of_unconfirmed_protocol_change() {
     assert!(job.await.unwrap_err().is_cancelled());
     release.send(()).unwrap();
     assert_eq!(timeout(WAIT, read).await.unwrap(), Err(Error::Closed));
+}
+
+#[tokio::test]
+async fn final_upload_release_wakes_the_driver_that_observed_stopping() {
+    let (h, mut worker, receiver, _dir) = fixture().await;
+    let id = add(&mut worker, Protocol::Ed2k).await;
+    let running = tokio::spawn(worker.run(receiver));
+    let download = h.download_ready(id).await.unwrap();
+    h.verified(&download, 0..3).await.unwrap();
+    h.complete(&download).await.unwrap();
+    drop(download);
+    let manager = h.management();
+    manager
+        .submit(Command::Policy(
+            id,
+            crate::SharePolicy::Ratio(1.try_into().unwrap()),
+        ))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let upload = h.upload_ready(id, 0..3).await.unwrap();
+    let mut window = upload
+        .try_reserve(
+            crate::transfer::DiskId(1),
+            0..3,
+            tokio::time::Instant::now() + WAIT,
+        )
+        .unwrap();
+    assert_eq!(window.transfer(3, |_| Ok(3)).await.unwrap(), 3);
+    // 先消费已经达到倍率的通知。此时还有上传引用，驱动只能看到 Stopping。
+    let mut changes = h.updates.clone();
+    assert_eq!(
+        h.snapshot(id).await.unwrap().task.share,
+        crate::Share::Stopping
+    );
+    changes.borrow_and_update();
+    drop((window, upload));
+    timeout(WAIT, changes.changed())
+        .await
+        .expect("上传排空后必须再次通知驱动")
+        .unwrap();
+    assert_eq!(
+        h.snapshot(id).await.unwrap().task.share,
+        crate::Share::TargetReached
+    );
+    h.shutdown().await.unwrap();
+    running.await.unwrap();
 }

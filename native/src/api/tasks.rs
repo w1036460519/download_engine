@@ -1,6 +1,7 @@
 mod context;
 use context::TaskContext;
 mod display;
+mod duplicate;
 mod imports;
 mod input;
 mod selection;
@@ -67,11 +68,19 @@ impl Service {
         paused: bool,
         announce_after_complete: Option<bool>,
         input: Option<TaskInput>,
+        replace: Option<TaskId>,
     ) -> Result<TaskId, Error> {
         let id = match source {
             Source::ImportedTorrent(request) => {
                 return self
-                    .attach_import(request, existing, paused, announce_after_complete, input)
+                    .attach_import(
+                        request,
+                        existing,
+                        paused,
+                        announce_after_complete,
+                        input,
+                        replace,
+                    )
                     .await;
             }
             Source::Http { url, output } => {
@@ -143,6 +152,13 @@ impl Service {
                 };
                 let cfg = self.sources.public.clone().ok_or(Error::Unsupported)?;
                 let pending = matches!(source, BtSource::PublicMagnet { .. });
+                if let Some(old) = replace {
+                    let target = directory.clone();
+                    tokio::task::spawn_blocking(move || crate::outputs::checked_parent(target))
+                        .await
+                        .map_err(|_| Error::Closed)??;
+                    self.retire_bt(old).await?;
+                }
                 let t = match existing {
                     Some(id) => {
                         self.kernel
@@ -219,9 +235,22 @@ impl Service {
             body["upload"] = value(self.kernel.task_transferred(id, Direction::Upload))?;
         }
         data["session_body"] = body;
+        data["metrics"] = value(self.kernel.management().task_metrics(id).await?)?;
         match task.view.task.protocol {
             Protocol::Http => {
                 data["output"] = value(self.kernel.http_output(id).await?)?;
+                // written 仅用于实时展示，恢复库只会保存 next。
+                let pieces = self.kernel.http_pieces(id).await?;
+                data["pieces"] = Value::Array(
+                    pieces
+                        .into_iter()
+                        .map(|p| {
+                            serde_json::json!({
+                                "start": p.start, "end": p.end, "next": p.next, "written": p.written
+                            })
+                        })
+                        .collect(),
+                );
             }
             Protocol::Bt => {
                 data["announce_after_complete"] =

@@ -1,4 +1,4 @@
-//! 对端仅接受一条 TLS 连接。通过服务端流编号、发送额度和复位帧验证隔离。
+//! 真实 HTTP/2 服务端逐条接收 TLS 连接，确保每次 GET 独占一条连接。
 use super::*;
 use bytes::Bytes;
 use download_kernel::Limit;
@@ -14,7 +14,7 @@ mod framing;
 
 struct Server {
     base: String,                      // 唯一回环来源
-    streams: mpsc::Receiver<Incoming>, // 所有请求从同一条连接到达
+    streams: mpsc::Receiver<Incoming>, // 每条连接只接受一个请求
     job: JoinHandle<()>,               // 等待连接驱动关闭
 }
 
@@ -24,16 +24,26 @@ impl Server {
         let (tx, streams) = mpsc::channel(8);
         let tls = tls_server(vec![b"h2".to_vec()]);
         let job = tokio::spawn(async move {
-            let stream = tls
-                .accept(listener.accept().await.unwrap().0)
-                .await
-                .unwrap();
-            assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
-            let mut connection = h2::server::handshake(stream).await.unwrap();
-            while let Some(Ok(incoming)) = connection.accept().await {
-                if tx.send(incoming).await.is_err() {
-                    break;
-                }
+            let mut clients = tokio::task::JoinSet::new();
+            loop {
+                let socket = tokio::select! {
+                    _ = tx.closed() => break,
+                    accepted = listener.accept() => accepted.unwrap().0,
+                };
+                let tls = tls.clone();
+                let tx = tx.clone();
+                clients.spawn(async move {
+                    let stream = tls.accept(socket).await.unwrap();
+                    assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+                    let mut connection = h2::server::handshake(stream).await.unwrap();
+                    let incoming = connection.accept().await.unwrap().unwrap();
+                    tx.send(incoming).await.unwrap();
+                    // 持续驱动服务端发送数据。客户端必须关闭连接，不能在这里再发送 GET。
+                    assert!(!matches!(connection.accept().await, Some(Ok(_))));
+                });
+            }
+            while let Some(client) = clients.join_next().await {
+                client.unwrap();
             }
         });
         Self {
@@ -52,6 +62,7 @@ impl Server {
     }
 
     async fn close(self) {
+        drop(self.streams);
         timeout(TIME, self.job).await.unwrap().unwrap();
     }
 }
@@ -155,7 +166,8 @@ async fn window_credit_is_returned_only_after_shared_tokens_are_spent() {
     let (_, response) = server.next().await;
     let mut stream = reply(response, 8);
     hold_first(&f, id, &mut stream).await;
-    assert!(f.bytes().is_empty());
+    assert_eq!(f.bytes(), b"ab");
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 0);
     f.h.bandwidth()
         .set_limit(Scope::Task(id, Down), Limit::Unlimited);
     assert_eq!(capacity(&mut stream).await, 2);
@@ -168,7 +180,7 @@ async fn window_credit_is_returned_only_after_shared_tokens_are_spent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelling_initial_task_resets_only_its_stream_and_keeps_the_other_live() {
+async fn each_task_owns_its_connection_and_one_pause_leaves_the_other_live() {
     let f = Fixture::new().await;
     let mut server = Server::open().await;
     let c = trusted();
@@ -185,11 +197,11 @@ async fn cancelling_initial_task_resets_only_its_stream_and_keeps_the_other_live
     let (req, reply_b) = server.next().await;
     assert_eq!(req.uri().path(), "/b");
     let usage = f.h.network().usage();
-    assert_eq!((usage.connected, usage.streams), (1, 2));
+    assert_eq!((usage.connected, usage.streams), (2, 2));
     let mut other = reply(reply_b, 8);
     other.send_data(Bytes::from_static(b"1234"), false).unwrap();
     timeout(TIME, async {
-        while f.h.snapshot(second).await.unwrap().task.recoverable != 4 {
+        while f.h.bandwidth().usage(Scope::Task(second, Down)).transferred != 4 {
             tokio::task::yield_now().await;
         }
     })
@@ -202,16 +214,20 @@ async fn cancelling_initial_task_resets_only_its_stream_and_keeps_the_other_live
             .unwrap();
     timeout(TIME, op.wait()).await.unwrap().unwrap();
     assert_eq!(first_job.await.unwrap(), Err(HttpError::Cancelled));
-    let reason = timeout(TIME, poll_fn(|cx| stream.poll_reset(cx)))
+    // 独占连接被释放，可表现为流复位或直接断连。
+    let reset = timeout(TIME, poll_fn(|cx| stream.poll_reset(cx)))
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(reason, h2::Reason::CANCEL);
+    if let Ok(reason) = reset {
+        assert_eq!(reason, h2::Reason::CANCEL);
+    }
     let usage = f.h.network().usage();
     assert_eq!((usage.connected, usage.streams), (1, 1));
     other.send_data(Bytes::from_static(b"5678"), true).unwrap();
     second_job.await.unwrap().unwrap();
-    assert!(f.bytes().is_empty());
+    assert_eq!(f.bytes(), b"ab");
+    // 取消前写盘并提交实际已接收的两个字节，剩余未获令牌的正文不进入断点。
+    assert_eq!(f.h.snapshot(first).await.unwrap().task.recoverable, 2);
     assert_eq!(
         fs::read(f.h.http_output(second).await.unwrap()).unwrap(),
         b"12345678"
@@ -238,7 +254,7 @@ fn segment(mut stream: SendResponse<Bytes>, start: usize, total: usize, bytes: &
 }
 
 #[tokio::test]
-async fn parallel_ranges_reuse_one_negotiated_connection_and_accept_a_short_tail() {
+async fn next_range_uses_a_new_connection_and_accepts_a_short_tail() {
     let f = Fixture::new().await;
     let mut server = Server::open().await;
     let c = trusted().with_parallelism(2.try_into().unwrap());
@@ -249,35 +265,67 @@ async fn parallel_ranges_reuse_one_negotiated_connection_and_accept_a_short_tail
     assert_eq!(req.headers()["range"], "bytes=0-3");
     assert_eq!(req.uri().query(), Some("q=1"));
     assert!(!req.headers().contains_key("if-range"));
-    segment(s, 0, 11, b"abcd");
-    let mut pair = [server.next().await, server.next().await];
-    pair.sort_by_key(|(r, _)| r.headers()["range"].as_bytes()[6]);
-    let [(a, x), (b, y)] = pair;
-    assert_eq!(a.headers()["range"], "bytes=4-7");
-    assert_eq!(b.headers()["range"], "bytes=8-10");
-    for req in [a, b] {
-        assert_eq!(req.headers()["if-range"], "\"v1\"");
-    }
-    assert_eq!(f.h.network().usage().connected, 1);
-    segment(y, 8, 11, b"ijk");
-    segment(x, 4, 11, b"efgh");
+    segment(s, 0, 7, b"abcd");
+    let (tail, response) = server.next().await;
+    assert_eq!(tail.headers()["range"], "bytes=4-6");
+    assert_eq!(tail.headers()["if-range"], "\"v1\"");
+    segment(response, 4, 7, b"efg");
     job.await.unwrap().unwrap();
-    assert_eq!(f.bytes(), b"abcdefghijk");
-    assert_eq!(
-        f.h.bandwidth().usage(Scope::Direction(Down)).transferred,
-        11
-    );
+    assert_eq!(f.bytes(), b"abcdefg");
+    assert_eq!(f.h.bandwidth().usage(Scope::Direction(Down)).transferred, 7);
     server.close().await;
     f.close().await;
 }
 
 #[tokio::test]
-async fn four_blocked_streams_cannot_starve_a_fifth_on_the_same_connection() {
+async fn redirect_and_retry_each_open_a_new_tls_connection() {
+    let f = Fixture::new().await;
+    let mut server = Server::open().await;
+    let c = trusted();
+    let url = format!("{}/start", server.base);
+    let id = f.add(&c, &url).await;
+    let job = run_job(&f, &c, id, &url);
+    let (req, mut redirect) = server.next().await;
+    assert_eq!(req.uri().path(), "/start");
+    redirect
+        .send_response(
+            Response::builder()
+                .status(302)
+                .header("location", "/next")
+                .body(())
+                .unwrap(),
+            true,
+        )
+        .unwrap();
+    let (req, mut reject) = server.next().await;
+    assert_eq!(req.uri().path(), "/next");
+    reject
+        .send_response(Response::builder().status(503).body(()).unwrap(), true)
+        .unwrap();
+    assert_eq!(job.await.unwrap(), Err(HttpError::Status(503)));
+    let retry = run_job(&f, &c, id, &url);
+    let (req, response) = server.next().await;
+    assert_eq!(req.uri().path(), "/start");
+    reply(response, 3)
+        .send_data(Bytes::from_static(b"yes"), true)
+        .unwrap();
+    retry.await.unwrap().unwrap();
+    assert_eq!(f.bytes(), b"yes");
+    server.close().await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn four_parallel_pieces_use_independent_connections_and_leave_another_task_live() {
     const SIZE: usize = 16 * 1024;
-    const DATA: &[u8] = &[7; SIZE];
+    const PIECE: usize = 1024 * 1024;
+    const TOTAL: usize = PIECE * 4;
+    const DATA: &[u8] = &[7; PIECE];
     let dir = tempfile::tempdir().unwrap();
     let mut caps = limits();
-    caps.streams_per_connection = 5;
+    caps.per_task = 4;
+    // 即便网络层允许多个流，HTTP 也必须为每片独立建连。
+    caps.streams_per_connection = 8;
     let (h, w) = common::open(
         &dir,
         caps,
@@ -301,51 +349,56 @@ async fn four_blocked_streams_cannot_starve_a_fifth_on_the_same_connection() {
     let first = f.add(&parallel, &one).await;
     let large = run_job(&f, &parallel, first, &one);
     let (_, response) = server.next().await;
-    segment(response, 0, SIZE * 5, DATA);
+    segment(response, 0, TOTAL, &DATA[..SIZE]);
     let mut active = Vec::new();
     for _ in 0..4 {
         let (req, response) = server.next().await;
-        let (start, _) = req.headers()["range"]
+        let (start, end) = req.headers()["range"]
             .to_str()
             .unwrap()
             .strip_prefix("bytes=")
             .unwrap()
             .split_once('-')
             .unwrap();
-        active.push((start.parse::<usize>().unwrap(), response));
+        assert_eq!(req.headers()["if-range"], "\"v1\"");
+        active.push((
+            start.parse::<usize>().unwrap(),
+            end.parse::<usize>().unwrap() + 1,
+            response,
+        ));
     }
     let scope = Scope::Task(first, Down);
     let bw = f.h.bandwidth();
     bw.set_limit(scope, Limit::Blocked);
-    for (start, response) in active {
-        segment(response, start, SIZE * 5, DATA);
+    active.sort_by_key(|(start, _, _)| *start);
+    for (index, (start, end, response)) in active.into_iter().enumerate() {
+        assert_eq!(start, (index * PIECE).max(SIZE));
+        assert_eq!(end, (index + 1) * PIECE);
+        segment(response, start, TOTAL, &DATA[..end - start]);
     }
-    timeout(TIME, async {
-        while bw.waiting(scope) < 4 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     let two = format!("{}/small", server.base);
     let second = f.add(&c, &two).await;
     let small = run_job(&f, &c, second, &two);
     let (_, response) = server.next().await;
     let usage = f.h.network().usage();
-    assert_eq!((usage.connected, usage.streams), (1, 5));
+    assert_eq!((usage.connected, usage.streams), (5, 5));
     reply(response, SIZE)
-        .send_data(Bytes::from_static(DATA), true)
+        .send_data(Bytes::from_static(&DATA[..SIZE]), true)
         .unwrap();
     small.await.unwrap().unwrap();
     assert_eq!(
         fs::read(f.h.http_output(second).await.unwrap()).unwrap(),
-        DATA
+        &DATA[..SIZE]
     );
     assert_eq!(bw.usage(scope).transferred, SIZE as u128);
-    assert_eq!(f.bytes(), DATA);
+    let written = f.bytes();
+    assert_eq!(written.len(), SIZE);
+    assert!(written.iter().all(|&b| b == 7));
     bw.set_limit(scope, Limit::Unlimited);
     large.await.unwrap().unwrap();
-    assert_eq!(f.bytes(), DATA.repeat(5));
+    let written = f.bytes();
+    assert_eq!(written.len(), TOTAL);
+    assert!(written.iter().all(|&b| b == 7));
     server.close().await;
     f.close().await;
 }

@@ -36,7 +36,7 @@ async fn one_matching_hash_never_publishes_even_when_the_peer_declines_proofs() 
 }
 
 #[tokio::test]
-async fn offline_first_upload_checks_both_hybrid_digests_even_for_a_partial_task() {
+async fn hybrid_rebinding_rejects_stored_digest_conflicts_with_metadata() {
     let sample = Sample::new(true);
     for corrupt_v1 in [true, false] {
         let f = Fixture::new().await;
@@ -63,88 +63,94 @@ async fn offline_first_upload_checks_both_hybrid_digests_even_for_a_partial_task
             root[0] ^= 1;
         }
         let dir = f.close().await;
-        replace_unit(&dir, &unit);
+        legacy_progress(&dir, &[unit]);
         let f = Fixture::open(dir).await;
         assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 3);
-        f.reject_stale_upload(id, 0).await;
-        assert!(f.h.units(id).await.unwrap().is_empty());
-        assert_eq!(sample.add(&f).await.id(), id);
+        // 重绑时比较断点与种子里的两种摘要，不读取文件正文。
+        let result = sample
+            .parse()
+            .unwrap()
+            .add(
+                &f.h,
+                vec![
+                    f.selected("one", 3),
+                    f.selected("empty", 0),
+                    f.selected("two", sample.data.len() as u64),
+                ],
+                false,
+            )
+            .await;
+        assert_eq!(
+            result.err(),
+            Some(BtError::Kernel(download_kernel::Error::InvalidStore))
+        );
         assert_eq!(f.h.network().usage().recent_dials, 0);
         f.close().await;
     }
 }
 
 #[tokio::test]
-async fn first_upload_rechecks_each_independent_digest_and_revokes_only_the_failed_piece() {
-    for corrupt_v1 in [true, false] {
-        let f = Fixture::new().await;
-        let sample = Sample::new(true);
-        let t = sample.seed(&f).await;
-        let mut units = f.h.units(t.id()).await.unwrap();
-        assert_eq!(units.len(), 2);
-        assert_eq!(units[0].range, 0..3);
-        assert_eq!(
-            units[0].evidence,
-            Evidence::BtHybridPiece {
-                piece: sample.hashes[0],
-                root: digest(b"abc"),
-                height: 0,
-                padding: (SIZE - 3) as u32
-            }
-        );
-        let mut second = units.remove(1);
-        assert_eq!(second.range, SIZE as u64..(SIZE + sample.data.len()) as u64);
-        assert_eq!(second.sha256, digest(&sample.data));
-        let Evidence::BtHybridPiece {
-            piece,
-            root,
-            padding,
-            height,
-        } = &mut second.evidence
-        else {
-            panic!("未写入双重证据");
-        };
-        assert_eq!(
-            (*piece, *root, *padding, *height),
-            (
-                sample.hashes[1],
-                sample.root,
-                (SIZE - sample.data.len()) as u32,
-                1
-            )
-        );
-        if corrupt_v1 {
-            piece[0] ^= 1;
-        } else {
-            root[0] ^= 1;
+async fn missing_hybrid_file_clears_only_its_pieces_and_download_repairs_the_gap() {
+    let f = Fixture::new().await;
+    let sample = Sample::new(true);
+    let t = sample.seed(&f).await;
+    let units = f.h.units(t.id()).await.unwrap();
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0].range, 0..3);
+    assert_eq!(
+        units[0].evidence,
+        Evidence::BtHybridPiece {
+            piece: sample.hashes[0],
+            root: digest(b"abc"),
+            height: 0,
+            padding: (SIZE - 3) as u32
         }
-        let dir = f.close().await;
-        replace_unit(&dir, &second);
-        let f = Fixture::open(dir).await;
-        // 跳过协议重绑，直接检查磁盘层也不会向上传方交付单侧证据损坏的内容。
-        assert_eq!(
-            f.h.snapshot(t.id()).await.unwrap().task.recoverable,
-            3 + sample.data.len() as u64
-        );
-        f.reject_stale_upload(t.id(), SIZE as u64).await;
-        let recovered = sample.add(&f).await;
-        assert_eq!(recovered.id(), t.id());
-        let state = f.h.snapshot(t.id()).await.unwrap().task;
-        assert_eq!((state.shareable, state.recoverable), (3, 3));
-        assert_ne!(state.download, Download::Completed);
-        let (mut s, job) = open(&recovered, Swarm::V2, Swarm::V2).await;
-        start(&mut s, 0xc0, 0x80).await;
-        sample.second(&mut s, true).await;
-        assert_eq!(read(&mut s).await, [4, 0, 0, 0, 1]);
-        assert_eq!(read(&mut s).await, [3]);
-        drop(s);
-        job.await.unwrap().unwrap();
-        assert_eq!(
-            f.h.snapshot(t.id()).await.unwrap().task.download,
-            Download::Completed
-        );
-        f.close().await;
-    }
+    );
+    let second = &units[1];
+    assert_eq!(second.range, SIZE as u64..(SIZE + sample.data.len()) as u64);
+    let Evidence::BtHybridPiece {
+        piece,
+        root,
+        padding,
+        height,
+    } = &second.evidence
+    else {
+        panic!("未写入双重证据");
+    };
+    assert_eq!(
+        (*piece, *root, *padding, *height),
+        (
+            sample.hashes[1],
+            sample.root,
+            (SIZE - sample.data.len()) as u32,
+            1
+        )
+    );
+    let dir = f.close().await;
+    fs::remove_file(dir.path().join("two")).unwrap();
+    let f = Fixture::open(dir).await;
+    assert_eq!(
+        f.h.snapshot(t.id()).await.unwrap().task.recoverable,
+        3 + sample.data.len() as u64
+    );
+    let recovered = sample.add(&f).await;
+    assert_eq!(recovered.id(), t.id());
+    f.h.management().prepare_task(t.id()).await.unwrap();
+    let state = f.h.snapshot(t.id()).await.unwrap().task;
+    assert_eq!((state.shareable, state.recoverable), (3, 3));
+    assert_ne!(state.download, Download::Completed);
+    let (mut s, job) = open(&recovered, Swarm::V2, Swarm::V2).await;
+    start(&mut s, 0xc0, 0x80).await;
+    sample.second(&mut s, true).await;
+    assert_eq!(read(&mut s).await, [4, 0, 0, 0, 1]);
+    assert_eq!(read(&mut s).await, [3]);
+    drop(s);
+    job.await.unwrap().unwrap();
+    assert_eq!(
+        f.h.snapshot(t.id()).await.unwrap().task.download,
+        Download::Completed
+    );
+    f.close().await;
 }
 
 #[tokio::test]
@@ -230,9 +236,7 @@ async fn single_version_records_never_restore_hybrid_permissions_before_rebindin
     units[1].evidence = Evidence::BtV1 {
         piece: sample.hashes[1],
     };
-    for unit in &units {
-        replace_unit(&dir, unit);
-    }
+    legacy_progress(&dir, &units);
     let f = Fixture::open(dir).await;
     let state = f.h.snapshot(task.id()).await.unwrap().task;
     assert_eq!(

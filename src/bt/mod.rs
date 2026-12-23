@@ -20,6 +20,7 @@ mod pieces;
 mod proof;
 mod proof_upload;
 pub mod quality;
+pub(crate) mod resume;
 mod session;
 pub mod tracker;
 mod upload;

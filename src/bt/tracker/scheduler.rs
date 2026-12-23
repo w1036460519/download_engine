@@ -1,7 +1,7 @@
 //! 每次通告都持有网络层颁发的独立许可。没有许可时不启动 DNS 或计时。
 use super::*;
-use crate::{EngineHandle, bandwidth::Meter, bt::bt_log, network::Discovery};
-use std::sync::Arc;
+use crate::{EngineHandle, bt::bt_log, network::Discovery};
+use std::sync::{Arc, Mutex};
 use tokio::net::lookup_host;
 use url::{Host, Url};
 
@@ -15,8 +15,8 @@ pub(super) struct Request {
     pub url: Arc<Url>,
     /// 本站上次返回的 Tracker ID，仅用于 HTTP(S) 请求。
     pub id: Option<Vec<u8>>,
-    /// 该站点及寻址版本的计量器，记录失败或取消前已经收发的字节。
-    pub meter: Meter,
+    /// 该站点及寻址版本的请求时间和独立流量计量器。
+    pub sample: Arc<Mutex<health::Sample>>,
     /// 提供 Tracker 访问策略和 HTTPS 信任配置。
     pub client: Client,
     /// 从所属引擎获取共享的网络和带宽预算。
@@ -25,7 +25,7 @@ pub(super) struct Request {
 
 impl Request {
     /// 持有网络许可直到请求结束。暂停、删除或换网撤销许可时，立即放弃本轮交换。
-    pub async fn run(self, lease: Discovery, message: Announce) -> Result<Reply> {
+    pub async fn run(self, lease: Discovery, message: Announce) -> Result<Response> {
         // 撤销与回复同时就绪时优先处理撤销，避免接纳旧网络的候选。
         tokio::select! {biased;
         _=lease.cancel.cancelled()=>Err(Failure::Cancelled),
@@ -34,7 +34,7 @@ impl Request {
     }
     /// 先检查 URL，再检查 DNS 返回的每个地址。实际拨号前再次申请地址及速率额度。
     /// HTTP(S) 和 UDP 共享同一站点的统计口径，多个地址尝试仍属于一次通告。
-    async fn contact(&self, lease: &Discovery, message: &Announce) -> Result<Reply> {
+    async fn contact(&self, lease: &Discovery, message: &Announce) -> Result<Response> {
         let site = self;
         let url = &site.url;
         let policy = &self.client.settings.tracker;
@@ -65,6 +65,12 @@ impl Request {
             }
             // 前面的容量检查只用于提前退出。这里才为当前地址申请拨号额度。
             lease.dial(addr)?;
+            // 取得实际地址的拨号许可后才记时间。排队、策略拦截和 DNS 失败不会覆盖旧值。
+            let meter = {
+                let mut sample = self.sample.lock().unwrap();
+                sample.status.last_announce_at = Some(health::wall_ms());
+                sample.meter.clone()
+            };
             bt_log!(
                 "tracker.request task={} index={} scheme={} event={:?}",
                 self.task.1,
@@ -75,8 +81,9 @@ impl Request {
 
             let exchange = async {
                 if url.scheme() == "udp" {
-                    return udp::send(url, addr, message, &budget, &lease.cancel, &self.meter)
-                        .await;
+                    return udp::send(url, addr, message, &budget, &lease.cancel, &meter)
+                        .await
+                        .map(Response::Accepted);
                 }
                 let target = message.http(url, site.id.as_deref());
                 let response = http::control_get(
@@ -86,7 +93,7 @@ impl Request {
                     budget.clone(),
                     timeout,
                     wire::MAX_BODY,
-                    &self.meter,
+                    &meter,
                 )
                 .await
                 .map_err(|e| match e {

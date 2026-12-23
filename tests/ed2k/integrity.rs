@@ -5,7 +5,6 @@ pub(super) async fn commit_file(f: &Fixture, data: &[u8]) -> download_kernel::Ta
         storage::{Evidence, Unit},
         transfer::DiskId,
     };
-    use sha2::{Digest, Sha256};
 
     // 直接经写入窗口提交一份真实磁盘断点，不依赖 Peer 或协议握手。
     let id = f.small(data).await.id();
@@ -22,7 +21,6 @@ pub(super) async fn commit_file(f: &Fixture, data: &[u8]) -> download_kernel::Ta
         &lease,
         Unit {
             range,
-            sha256: Sha256::digest(data).into(),
             evidence: Evidence::Ed2k { part: digest(data) },
         },
     )
@@ -33,28 +31,14 @@ pub(super) async fn commit_file(f: &Fixture, data: &[u8]) -> download_kernel::Ta
 }
 
 #[tokio::test]
-async fn restored_part_is_checked_only_on_first_upload_and_wrong_md4_clears_the_bitmap() {
+async fn restored_part_upload_uses_the_committed_bitmap_without_rehashing_local_content() {
     use download_kernel::transfer::DiskId;
-    use sha2::{Digest, Sha256};
 
     let f = Fixture::new().await;
     let id = commit_file(&f, b"data").await;
-    let mut unit = f.h.units(id).await.unwrap().remove(0);
     let dir = f.close().await;
-    // 首字节保持不变，本地摘要与替换后的文件一致，只有整片 MD4 可以发现损坏。
+    // 只改动请求范围以外的内容。首次上传也只读取请求区间。
     fs::write(dir.path().join("out"), b"dart").unwrap();
-    unit.sha256 = Sha256::digest(b"dart").into();
-    {
-        let db = rusqlite::Connection::open(dir.path().join("kernel.db")).unwrap();
-        assert_eq!(
-            db.execute(
-                "UPDATE units SET proof=?1",
-                [serde_json::to_vec(&unit).unwrap()]
-            )
-            .unwrap(),
-            1
-        );
-    }
     let f = Fixture::open(dir).await;
     let task = f.small(b"data").await;
     assert_eq!(task.id(), id);
@@ -63,26 +47,30 @@ async fn restored_part_is_checked_only_on_first_upload_and_wrong_md4_clears_the_
     let request = upload
         .try_reserve(DiskId(1), 0..1, Instant::now() + TIME)
         .unwrap();
-    assert_eq!(
-        f.h.read_upload(request).await.err(),
-        Some(Error::FileChanged)
-    );
+    let mut data = f.h.read_upload(request).await.unwrap();
+    data.send(|bytes| {
+        assert_eq!(bytes, b"d");
+        Ok(bytes.len())
+    })
+    .await
+    .unwrap();
+    drop(data);
     drop(upload);
     let state = f.h.snapshot(id).await.unwrap().task;
     assert_eq!(
         (state.recoverable, state.shareable, state.uploaded),
-        (0, 0, 0)
+        (4, 4, 1)
     );
-    assert!(!task.finish_if_ready().await.unwrap());
-    assert!(f.h.units(id).await.unwrap().is_empty());
+    assert!(task.finish_if_ready().await.unwrap());
+    assert_eq!(f.h.units(id).await.unwrap().len(), 1);
     assert_eq!(f.h.network().usage().recent_dials, 0);
     let f = Fixture::open(f.close().await).await;
-    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 0);
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 4);
     f.close().await;
 }
 
 #[tokio::test]
-async fn v7_restart_preserves_verified_data_and_purge_removes_hashes() {
+async fn restart_preserves_verified_data_and_purge_removes_hashes() {
     let f = Fixture::new().await;
     let old = commit_file(&f, b"data").await;
     let dir = f.close().await;
@@ -106,10 +94,14 @@ async fn v7_restart_preserves_verified_data_and_purge_removes_hashes() {
     assert_eq!(
         sql.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        7
+        9
     );
     let raw: Vec<u8> = sql
-        .query_row("SELECT hashes FROM ed2k_sets", [], |r| r.get(0))
+        .query_row(
+            "SELECT hashes FROM task_metadata WHERE hashes IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(raw, hashes.as_flattened());
     drop(sql);
@@ -124,7 +116,11 @@ async fn v7_restart_preserves_verified_data_and_purge_removes_hashes() {
     let _dir = f.close().await;
     let sql = rusqlite::Connection::open(&path).unwrap();
     let count: i64 = sql
-        .query_row("SELECT count(*) FROM ed2k_sets", [], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM task_metadata WHERE hashes IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(count, 0);
 }
@@ -237,12 +233,11 @@ async fn ed2k_identity_isolates_source_hints_and_empty_files_need_no_peer() {
 }
 
 #[tokio::test]
-async fn ed2k_identity_live_recheck_refreshes_only_the_affected_bitmap() {
+async fn ed2k_resume_refreshes_only_the_affected_task_bitmap() {
     use download_kernel::{
         storage::{Evidence, Unit},
         transfer::DiskId,
     };
-    use sha2::{Digest, Sha256};
     let f = Fixture::new().await;
     let raw = url(4, digest(b"data"));
     let other = format!("{raw}|sources,127.0.0.1:1|/");
@@ -259,7 +254,6 @@ async fn ed2k_identity_live_recheck_refreshes_only_the_affected_bitmap() {
             &lease,
             Unit {
                 range: 0..4,
-                sha256: Sha256::digest(b"data").into(),
                 evidence: Evidence::Ed2k {
                     part: digest(b"data"),
                 },
@@ -277,9 +271,23 @@ async fn ed2k_identity_live_recheck_refreshes_only_the_affected_bitmap() {
     let request = upload
         .try_reserve(DiskId(1), 0..4, Instant::now() + TIME)
         .unwrap();
+    let mut data = f.h.read_upload(request).await.unwrap();
     fs::remove_file(f.dir.path().join("out")).unwrap();
-    assert!(f.h.read_upload(request).await.is_err());
+    data.send(|bytes| {
+        assert_eq!(bytes, b"data");
+        Ok(bytes.len())
+    })
+    .await
+    .unwrap();
+    drop(data);
     drop(upload);
+    assert!(first.finish_if_ready().await.unwrap());
+    assert_eq!(f.h.units(first.id()).await.unwrap().len(), 1);
+    let target = Target::Task(first.id());
+    for command in [Command::Pause(target), Command::Resume(target)] {
+        f.h.submit(command).await.unwrap().wait().await.unwrap();
+    }
+    f.h.management().prepare_task(first.id()).await.unwrap();
     assert!(!first.finish_if_ready().await.unwrap());
     assert!(second.finish_if_ready().await.unwrap());
     assert!(f.h.units(first.id()).await.unwrap().is_empty());

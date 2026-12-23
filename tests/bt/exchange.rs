@@ -3,16 +3,14 @@ use super::*;
 #[tokio::test]
 async fn sealed_piece_survives_failed_checkpoint_without_overwrite_or_second_download() {
     let dir = Fixture::new().await.close().await;
-    // 内核运行期间独占数据库。打开前安装一次性故障，保留触发标记但拒绝首次断点插入。
+    // 首次保存进度时注入故障，随后用任务优先级切换关闭故障。事务回滚不能清除注入条件。
     rusqlite::Connection::open(dir.path().join("kernel.db"))
         .unwrap()
         .execute_batch(
-            "CREATE TABLE injected (hit INTEGER);
-         CREATE TRIGGER fail_piece BEFORE INSERT ON units
-         WHEN NOT EXISTS (SELECT 1 FROM injected)
-         BEGIN INSERT INTO injected VALUES (1);
-               SELECT RAISE(FAIL, 'failed unit');
-         END;",
+            "CREATE TRIGGER fail_piece BEFORE INSERT ON task_resume
+             WHEN NEW.progress IS NOT NULL AND EXISTS(
+                SELECT 1 FROM tasks WHERE id=NEW.task AND json_extract(CAST(state AS TEXT),'$.priority')<>42)
+             BEGIN SELECT RAISE(FAIL, 'failed unit'); END;",
         )
         .unwrap();
     let f = Fixture::open(dir).await;
@@ -28,6 +26,12 @@ async fn sealed_piece_survives_failed_checkpoint_without_overwrite_or_second_dow
     assert_eq!(s.read(&mut [0; 1]).await.unwrap(), 0);
     let state = f.h.snapshot(t.id()).await.unwrap().task;
     assert_eq!((state.recoverable, state.shareable), (0, 0));
+    f.h.submit(Command::Priority(t.id(), 42))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
     let (mut s, job) = outbound(&t).await;
     start(&mut s, 0x80, 0).await;
     assert_eq!(read(&mut s).await, [4, 0, 0, 0, 0]);
@@ -77,6 +81,52 @@ async fn failed_piece_never_publishes_and_retry_splits_large_piece_at_block_limi
 }
 
 #[tokio::test]
+async fn out_of_order_cross_file_blocks_are_projected_only_after_the_missing_head_arrives() {
+    let f = Fixture::new().await;
+    let data = metainfo(
+        "5:filesld6:lengthi2e4:pathl1:aeed6:lengthi2e4:pathl1:beed6:lengthi2e4:pathl1:ceee",
+        b"XYabUV",
+        8,
+    );
+    let t = Torrent::parse(&data)
+        .unwrap()
+        .add(
+            &f.h,
+            vec![f.selected("a", 2), Entry::Skip(2), f.selected("c", 2)],
+            false,
+        )
+        .await
+        .unwrap();
+    let (mut s, job) = outbound(&t).await;
+    start(&mut s, 0x80, 0).await;
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 2));
+    assert_eq!(read(&mut s).await, request(6, 0, 2, 2));
+    send(&mut s, &piece(0, 2, b"ab")).await;
+    // 首块缺失时已经补发第三个请求，未选文件的数据也应落到片内的正确位置。
+    assert_eq!(read(&mut s).await, request(6, 0, 4, 2));
+    assert_eq!(&fs::read(parts_path(&f, 0)).unwrap()[2..4], b"ab");
+    send(&mut s, &piece(0, 4, b"UV")).await;
+    timeout(TIME, async {
+        while f.h.window_usage().bytes != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(&fs::read(parts_path(&f, 0)).unwrap()[2..], b"abUV");
+    assert!(fs::read(f.dir.path().join("c")).unwrap().is_empty());
+    assert!(f.h.units(t.id()).await.unwrap().is_empty());
+    send(&mut s, &piece(0, 0, b"XY")).await;
+    job.await.unwrap().unwrap();
+    assert_eq!(fs::read(parts_path(&f, 0)).unwrap(), b"XYabUV");
+    assert_eq!(fs::read(f.dir.path().join("a")).unwrap(), b"XY");
+    assert_eq!(fs::read(f.dir.path().join("c")).unwrap(), b"UV");
+    assert!(!f.dir.path().join("b").exists());
+    assert_eq!(f.h.snapshot(t.id()).await.unwrap().task.recoverable, 4);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn corrupt_unselected_tail_blocks_selected_output_until_the_whole_piece_is_valid() {
     let f = Fixture::new().await;
     let data = metainfo(
@@ -119,10 +169,7 @@ async fn corrupt_unselected_tail_blocks_selected_output_until_the_whole_piece_is
             job.await.unwrap().unwrap();
         }
     }
-    assert_eq!(
-        fs::read(parts_path(&f)).unwrap(),
-        b"\0\0\0\0\0\0\0\x06XYabUV"
-    );
+    assert_eq!(fs::read(parts_path(&f, 0)).unwrap(), b"XYabUV");
     assert_eq!(fs::read(output).unwrap(), b"ab");
     assert!(!f.dir.path().join("a").exists() && !f.dir.path().join("c").exists());
     let state = f.h.snapshot(t.id()).await.unwrap().task;
@@ -142,7 +189,9 @@ async fn private_boundary_bytes_are_hashed_but_entire_piece_is_hidden() {
         b"XYabcdef",
         4,
     );
-    let torrent = Torrent::parse(&data).unwrap();
+    let mut torrent = Torrent::preview(&data).unwrap();
+    let hash = hex::encode(torrent.info_hash_v1().unwrap());
+    torrent.confirm_preview("11".repeat(32)).unwrap();
     assert_eq!(torrent.files()[1].path, ["x", "b"]);
     let t = torrent
         .add(&f.h, vec![Entry::Skip(2), f.selected("out", 6)], false)
@@ -165,12 +214,158 @@ async fn private_boundary_bytes_are_hashed_but_entire_piece_is_hidden() {
     assert_eq!(job.await.unwrap(), Err(BtError::Wire));
     assert_eq!(s.read(&mut [0; 1]).await.unwrap(), 0);
     assert_eq!(fs::read(f.dir.path().join("out")).unwrap(), b"abcdef");
-    assert_eq!(fs::read(parts_path(&f)).unwrap(), b"\0\0\0\0\0\0\0\x04XYab");
+    assert_eq!(fs::read(parts_path(&f, 0)).unwrap(), b"XYab");
+    assert_eq!(
+        parts_path(&f, 0),
+        f.dir.path().join(".parts").join(hash).join("0")
+    );
     assert!(!f.dir.path().join("scratch").exists());
     assert_eq!(
         f.h.bandwidth().usage(Scope::Direction(Upload)).transferred,
         0
     );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn new_layout_reuses_only_verified_crossings_and_records_them_on_restart() {
+    let f = Fixture::new().await;
+    let raw = metainfo(
+        "5:filesld6:lengthi2e4:pathl1:aeed6:lengthi8e4:pathl1:beed6:lengthi2e4:pathl1:ceee",
+        b"XYabcdefghUV",
+        4,
+    );
+    let mut before = Torrent::preview(&raw).unwrap();
+    before.confirm_preview("22".repeat(32)).unwrap();
+    let dir = f
+        .dir
+        .path()
+        .join(".parts")
+        .join(hex::encode(before.info_hash_v1().unwrap()));
+    let old = before
+        .add(
+            &f.h,
+            vec![Entry::Skip(2), f.selected("old", 8), Entry::Skip(2)],
+            false,
+        )
+        .await
+        .unwrap();
+    for (start, bytes) in [(0, b"XYab"), (8, b"ghUV")] {
+        f.commit_piece(
+            old.id(),
+            start,
+            bytes,
+            download_kernel::storage::Evidence::BtV1 {
+                piece: Sha1::digest(bytes).into(),
+            },
+        )
+        .await;
+    }
+    f.h.submit(Command::ReplaceBt(old.id()))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    drop(old);
+    assert_eq!(fs::read(dir.join("0")).unwrap(), b"XYab");
+    // 片 0 正确，片 1 未跨文件，片 2 长度正确但内容错误。
+    fs::write(dir.join("1"), b"cdef").unwrap();
+    fs::write(dir.join("2"), b"BAD!").unwrap();
+    let mut torrent = Torrent::preview(&raw).unwrap();
+    torrent.confirm_preview("33".repeat(32)).unwrap();
+    let task = torrent
+        .add(
+            &f.h,
+            vec![f.selected("a", 2), f.selected("b", 8), f.selected("c", 2)],
+            false,
+        )
+        .await
+        .unwrap();
+    let id = task.id();
+    assert_eq!(fs::read(f.dir.path().join("a")).unwrap(), b"XY");
+    assert_eq!(fs::read(f.dir.path().join("b")).unwrap(), b"ab");
+    assert!(fs::read(f.dir.path().join("c")).unwrap().is_empty());
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.verified, 4);
+    let units = f.h.units(id).await.unwrap();
+    assert_eq!(units.len(), 1);
+    assert_eq!(units[0].range, 0..4);
+    drop(task);
+    let f = Fixture::open(f.close().await).await;
+    assert_eq!(f.h.units(id).await.unwrap(), units);
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.verified, 4);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn two_targets_of_one_torrent_use_isolated_private_pieces() {
+    let raw = metainfo(
+        "5:filesld6:lengthi2e4:pathl1:aeed6:lengthi2e4:pathl1:beee",
+        b"XYab",
+        4,
+    );
+    let root = tempfile::tempdir().unwrap();
+    let (h, worker) = EngineHandle::open_trial(
+        common::controller(WindowConfig {
+            requests: 4,
+            task_requests: 2,
+            bytes: 256,
+            disk_jobs: 2,
+            disk_high: 128,
+            disk_low: 32,
+        }),
+        root.path(),
+    )
+    .await
+    .unwrap();
+    let f = Fixture {
+        dir: root,
+        h,
+        worker,
+    };
+    let parts = f.dir.path().join("application/.parts");
+    let add = |name: &str, request: &str| {
+        let mut torrent = Torrent::preview(&raw).unwrap();
+        torrent.confirm_preview(request.repeat(32)).unwrap();
+        torrent.add(&f.h, vec![Entry::Skip(2), f.selected(name, 2)], false)
+    };
+    let first = add("a", "11").await.unwrap();
+    let second = add("b", "22").await.unwrap();
+    for task in [&first, &second] {
+        f.commit_piece(
+            task.id(),
+            0,
+            b"XYab",
+            download_kernel::storage::Evidence::BtV1 {
+                piece: Sha1::digest(b"XYab").into(),
+            },
+        )
+        .await;
+    }
+    assert_eq!(fs::read_dir(&parts).unwrap().count(), 2);
+    f.h.submit(Command::Remove(first.id()))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let remaining = fs::read_dir(&parts)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(remaining.join("0")).unwrap(), b"XYab");
+    assert_eq!(f.h.snapshot(second.id()).await.unwrap().task.verified, 2);
+    f.h.submit(Command::Purge(second.id()))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(fs::read_dir(parts).unwrap().count(), 0);
+    assert_eq!(fs::read(f.dir.path().join("a")).unwrap(), b"ab");
+    assert!(!f.dir.path().join("b").exists());
     f.close().await;
 }
 
@@ -263,8 +458,8 @@ async fn full_cross_file_piece_published_only_after_selection_and_served_across_
     // 还没有可发布片，下载方向完成后连接正常结束。
     job.await.unwrap().unwrap();
     assert_eq!(s.read(&mut [0; 1]).await.unwrap(), 0);
-    let side = parts_path(&f);
-    assert_eq!(fs::read(&side).unwrap(), b"\0\0\0\0\0\0\0\x04XYab");
+    let side = parts_path(&f, 0);
+    assert_eq!(fs::read(&side).unwrap(), b"XYab");
     let change = Command::SelectBt {
         expected: None,
         task: task.id(),
@@ -272,7 +467,7 @@ async fn full_cross_file_piece_published_only_after_selection_and_served_across_
     };
     f.h.submit(change).await.unwrap().wait().await.unwrap();
     assert_eq!(fs::read(f.dir.path().join("a")).unwrap(), b"XY");
-    assert_eq!(parts_path(&f), side);
+    assert_eq!(parts_path(&f, 0), side);
     let (mut s, job) = outbound(&task).await;
     assert_eq!(read(&mut s).await, [5, 0x80]);
     send(&mut s, &[2]).await;

@@ -253,6 +253,11 @@ impl Runtime {
         self.handle.http_output(task).await
     }
 
+    /// 文件中各片的实时位置和可安全恢复的位置。
+    pub async fn http_pieces(&self, task: TaskId) -> Result<Vec<crate::http::HttpPiece>, Error> {
+        self.handle.http_pieces(task).await
+    }
+
     /// 一次读取控制器全部任务，再按不可复用的实例号批量补齐驱动状态。
     /// 保持控制器的创建顺序。等待持久化事务时不占用驱动调度循环。
     pub async fn task_list(&self) -> Result<Vec<TaskStatus>, Error> {

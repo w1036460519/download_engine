@@ -72,8 +72,18 @@ impl Bits {
     pub fn clear(&mut self, i: u32) {
         self.0[Self::HEADER + i as usize / 8] &= !(0x80 >> (i % 8));
     }
-    pub fn has(&self, i: u32) -> bool {
-        self.0[Self::HEADER + i as usize / 8] & (0x80 >> (i % 8)) != 0
+    /// 按 64 片读取一个字。网络位图的首片在最高位，末字不足 8 字节时低位补零。
+    pub(super) fn word(&self, index: usize) -> u64 {
+        let (words, tail) = self.0[Self::HEADER..].as_chunks::<8>();
+        if let Some(&bytes) = words.get(index) {
+            return u64::from_be_bytes(bytes);
+        }
+        if index != words.len() {
+            return 0;
+        }
+        tail.iter().enumerate().fold(0, |word, (i, &byte)| {
+            word | (u64::from(byte) << (56 - 8 * i))
+        })
     }
     pub fn frame(self) -> Vec<u8> {
         self.0

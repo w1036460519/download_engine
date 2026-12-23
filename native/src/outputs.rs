@@ -96,6 +96,31 @@ fn valid(name: &str) -> bool {
         })
 }
 
+/// 导入种子和切换磁链目录使用相同的父目录检查，旧任务仍在时先拒绝非法路径。
+pub(crate) fn checked_parent(directory: PathBuf) -> Result<PathBuf, Error> {
+    if !directory.is_absolute() || directory.components().any(|c| c == Component::ParentDir) {
+        return Err(Error::InvalidInput);
+    }
+    // 从外到内核对，避免先穿过上级链接去访问更深的目录。
+    let ancestors: Vec<_> = directory
+        .ancestors()
+        .filter(|p| p.file_name().is_some())
+        .collect();
+    for path in ancestors.into_iter().rev() {
+        if !path
+            .symlink_metadata()
+            .storage("output_parent", path)?
+            .is_dir()
+        {
+            return Err(Error::InvalidInput);
+        }
+    }
+    let directory = directory
+        .canonicalize()
+        .storage("resolve_parent", &directory)?;
+    Ok(directory)
+}
+
 impl Plan {
     fn new(
         directory: PathBuf,
@@ -103,9 +128,7 @@ impl Plan {
         name: String,
         selected: Vec<bool>,
     ) -> Result<Self, Error> {
-        if !directory.is_absolute()
-            || directory.components().any(|c| c == Component::ParentDir)
-            || files.len() != selected.len()
+        if files.len() != selected.len()
             || !selected.contains(&true)
             || files
                 .iter()
@@ -129,23 +152,7 @@ impl Plan {
         } else {
             return Err(Error::InvalidInput);
         };
-        // 从外到内核对，避免先穿过上级链接去访问更深的目录。
-        let ancestors: Vec<_> = directory
-            .ancestors()
-            .filter(|p| p.file_name().is_some())
-            .collect();
-        for path in ancestors.into_iter().rev() {
-            if !path
-                .symlink_metadata()
-                .storage("output_parent", path)?
-                .is_dir()
-            {
-                return Err(Error::InvalidInput);
-            }
-        }
-        let directory = directory
-            .canonicalize()
-            .storage("resolve_parent", &directory)?;
+        let directory = checked_parent(directory)?;
         Ok(Self {
             directory,
             name,

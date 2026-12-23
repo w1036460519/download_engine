@@ -8,6 +8,8 @@ mod holepunch_relay;
 mod peer_lifecycle;
 #[path = "runtime/pex_priority.rs"]
 mod pex_priority;
+#[path = "runtime/tracker_resume.rs"]
+mod tracker_resume;
 #[path = "runtime/transfer.rs"]
 mod transfer;
 use download_kernel::{
@@ -508,15 +510,15 @@ async fn pending_magnet(
 }
 
 #[tokio::test]
-async fn committed_magnet_leaves_awaiting_layout_when_driver_cannot_load_units() {
+async fn committed_magnet_leaves_awaiting_layout_when_driver_cannot_load_progress() {
     let dir = tempfile::tempdir().unwrap();
     open(&dir).await.shutdown().await.unwrap();
-    // 仅在临时库发布文件归属时注入不可解码的分片凭证，使错误发生于布局提交之后。
+    // 仅在临时库登记文件时破坏该任务的进度，保留已提交的磁链绑定和发现快照。
     rusqlite::Connection::open(dir.path().join("application/db/tasks.sqlite3"))
         .unwrap()
         .execute_batch(
-            "CREATE TRIGGER bad_unit AFTER DELETE ON staged_layouts
-             BEGIN INSERT INTO units(task,start,proof) SELECT id,zeroblob(8),X'00' FROM tasks; END;",
+            "CREATE TRIGGER bad_progress AFTER INSERT ON task_files
+             BEGIN UPDATE task_resume SET progress=X'00' WHERE task=NEW.task; END;",
         )
         .unwrap();
     let app = open(&dir).await;
@@ -631,6 +633,11 @@ async fn magnet_waits_for_authorization_keeps_tracker_and_restores_a_seed_withou
     wait(&mut restored, BtState::Completed).await;
     quiet(&site).await;
     app.shutdown().await.unwrap();
+
+    // 恢复已绑定文件的磁链时会加载种子元数据，但 Tracker 仍来自原磁链。
+    let saved = tracker_resume::snapshot(&dir, id);
+    assert_eq!(saved["trackers"][0]["source"], "magnet");
+    assert!(saved["trackers"][0]["tier"].is_null());
 }
 
 #[tokio::test]

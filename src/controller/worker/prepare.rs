@@ -11,16 +11,6 @@ impl Worker {
         if snapshot.paused || self.scheduler.gates.blocked(snapshot.protocol) || !self.online {
             return Err(Error::Paused);
         }
-        if self.activate_deferred(|p| p.command.target() == Some(Target::Task(id))) {
-            self.advance_commands().await?;
-            if self
-                .pending
-                .iter()
-                .any(|p| p.command.target() == Some(Target::Task(id)))
-            {
-                return Err(Error::Draining);
-            }
-        }
         if self.engine.recovery_blocked(id)? {
             return Err(Error::Storage);
         }
@@ -37,17 +27,15 @@ impl Worker {
         if !self.engine.needs_prepare(id) {
             return Ok(());
         }
-        let mut saved = self.saved(id)?;
+        let saved = self.saved(id)?;
         let change = Change::State(Target::Task(id));
         if let Some(old) = self.engine.current_disk(id).cloned() {
             let recovered = self
                 .database(change, move |db| {
-                    // 同一会话内文件未变时保留在途写入收尾留下的账本。时间/长度变化只更新
-                    // 运行期基线，不据此清除进度，更不会触发全文件读取。
-                    if old.check_versions().is_ok() {
+                    // 存在性检查仅在调度准备时执行。冷启动或缺文件时从已提交进度重建。
+                    if matches!(old.files_present(), Ok(true)) {
                         return Ok(None);
                     }
-                    db.prepare_move(&mut saved)?;
                     db.resume_layout(saved).map(Some)
                 })
                 .await?;
@@ -58,21 +46,6 @@ impl Worker {
                         .recheck(id, recovered.state.size, &recovered.ranges);
                 }
                 self.engine.end_selection(id, Some(recovered))?;
-            }
-        } else {
-            let result = self
-                .database(change, move |db| {
-                    db.prepare_move(&mut saved)?;
-                    Ok(db.prepare_checkpoints(saved))
-                })
-                .await?;
-            match result {
-                Ok(true) => {}
-                Ok(false) => self.engine.invalidate_file(id)?,
-                Err(crate::storage::RecoveryError::Blocked(reason)) => {
-                    self.engine.block_checkpoints(id, reason)?
-                }
-                Err(crate::storage::RecoveryError::Fatal(error)) => return Err(error),
             }
         }
         self.engine.prepared(id)?;

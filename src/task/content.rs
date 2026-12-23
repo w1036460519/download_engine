@@ -129,27 +129,44 @@ impl Engine {
     pub(crate) fn begin_http_body(
         &mut self,
         run: &Run,
-        offset: u64,
+        restart: bool,
         length: Option<u64>,
     ) -> Result<(), Error> {
         let t = self.current_download(run)?;
-        if !t.managed.as_ref().is_some_and(|m| m.manifest.stream()) {
-            return Err(Error::InvalidInput);
-        }
-        if offset == 0 {
+        let disk = t
+            .managed
+            .as_ref()
+            .filter(|m| m.manifest.stream())
+            .ok_or(Error::InvalidInput)?;
+        if restart {
+            // 只有开始完整新表示时才清空。首片从零重试也可能已有其他片的断点。
+            disk.discard_http()?;
             t.durable = Ranges::default();
             t.verified = Ranges::default();
             t.http_length = length;
-        } else if length != t.http_length
-            || !length.is_some_and(|n| offset < n)
-            || t.durable.bytes != offset
-            || !t.durable.contains(&(0..offset))
-        {
+        } else if length != t.http_length || length.is_none() {
             return Err(Error::Conflict);
         }
         Ok(())
     }
-    // 通道准入仅检查方向和运行意图。上传正文仍须逐次通过区间授权及文件版本复核。
+
+    /// 暂停中旧凭证已撤销，但在最后一个作业释放下载名额前仍允许提交该文件的刷盘结果。
+    pub(crate) fn accept_http(
+        &mut self,
+        id: TaskId,
+        layout: &crate::http::HttpLayout,
+    ) -> Result<(), Error> {
+        let task = self.task_mut(id)?;
+        for p in &layout.pieces {
+            if p.next > p.start {
+                task.accept_unit(p.start..p.next);
+            }
+        }
+        self.events.publish();
+        Ok(())
+    }
+
+    // 通道准入仅检查方向和运行意图。上传正文仍须逐次通过区间授权。
     pub(crate) fn check_channel(
         &self,
         id: TaskId,
@@ -177,9 +194,6 @@ impl Engine {
             }
             if t.offline || t.sharing_stopped() || t.progress.lock().unwrap().reached() {
                 return Err(Error::SharingStopped);
-            }
-            if t.managed.as_ref().is_some_and(|d| d.revoked()) {
-                return Err(Error::FileChanged);
             }
             if t.authorized.bytes == 0 {
                 return Err(Error::NotVerified);
@@ -363,12 +377,20 @@ impl Engine {
         Ok(true)
     }
 
-    pub(crate) fn attach(&mut self, id: TaskId, disk: Managed) -> Result<(), Error> {
+    pub(crate) fn attach(
+        &mut self,
+        id: TaskId,
+        disk: Managed,
+    ) -> Result<Vec<crate::storage::Unit>, Error> {
+        let reused = disk.reused_units()?;
         let task = self.task_mut(id)?;
         task.size = disk.manifest.length;
         task.needs_prepare = task.paused;
         task.managed = Some(Arc::new(disk));
-        Ok(())
+        for unit in &reused {
+            task.accept_unit(unit.range.clone());
+        }
+        Ok(reused)
     }
 
     pub(crate) fn current_disk(&self, id: TaskId) -> Option<&Arc<Managed>> {
@@ -392,9 +414,6 @@ impl Engine {
     ) -> Result<(), Error> {
         let t = self.current_download(run)?;
         let disk = t.managed.as_ref().ok_or(Error::Unsupported)?;
-        if disk.revoked() {
-            return Err(Error::FileChanged);
-        }
         if disk.manifest.stream() != end.is_some() {
             return Err(Error::InvalidInput);
         }

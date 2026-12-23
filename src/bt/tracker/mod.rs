@@ -3,6 +3,7 @@
 //! 从 `Client` 创建 `Session`，再循环调用 `Session::next` 获取候选。
 //! `session` 负责选站和调度，`scheduler` 执行单站请求，`health` 管理配置、统计和恢复。
 //! `wire` 校验地址并处理 HTTP 报文及共享的回复解析，`udp` 负责 UDP 交换。
+pub use super::resume::TrackerAnnounce;
 mod health;
 mod scheduler;
 mod session;
@@ -161,10 +162,30 @@ struct Announce {
     /// 任务累计上传的正文字节数，不含 Tracker 通信。
     up: u64,
 }
+/// BEP 31 失败回复给出的重试要求，仅对当前站点和寻址版本生效。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    /// 等待指定分钟数。
+    Minutes(u64),
+    /// 当前会话不再向该站点发起此查询。
+    Never,
+}
+
+/// 携带重试要求的拒绝仍按 Failure::Rejected 对外报告。
+enum Response {
+    Accepted(Reply),
+    Rejected(Retry),
+}
+
 /// 协议解析后的单站回复。候选还需经过本机地址策略和来源数量限制。
 struct Reply {
-    /// 应用本地上下限后的常规通告间隔。
-    delay: Duration,
+    /// 站点返回的原始秒数，实际调度时再应用最小间隔和本地上下限。
+    interval: u64,
+    /// HTTP(S) 可附带最小间隔，UDP 没有此字段。
+    min_interval: Option<u64>,
+    /// 站点报告的完整和未完成节点数。缺失与明确返回 0 含义不同。
+    seeders: Option<u32>,
+    leechers: Option<u32>,
     /// 可选的 Tracker ID，仅回送给签发它的站点。
     id: Option<Vec<u8>>,
     /// 按端点去重的候选。紧凑格式不携带 Peer ID。

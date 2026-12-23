@@ -22,8 +22,8 @@ percent-encoding = "2"
 rc4 = { version = "0.2", features = ["zeroize"] }
 # 仅用于显式启用的 ED2K SecureIdent v1 专用身份。TLS 和账号不使用此接口。
 rsa = { version = "0.10", features = ["pkcs1v15", "sha1", "hazmat"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
+rusqlite = { version = "0.43", features = ["bundled", "blob"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.11"
 sha1 = "0.11"
@@ -31,7 +31,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["time", "sync", "macros", "rt", "net", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = "0.7"
-url = "2"
+url = { version = "2", features = ["serde"] }
 webpki-roots = "1"
 zeroize = "1"
 

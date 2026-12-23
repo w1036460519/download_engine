@@ -176,21 +176,31 @@ async fn paused_peer_releases_windows_and_resumes_on_the_same_connection() {
     for offset in [0, 16384] {
         assert_eq!(read(&mut s).await, request(6, 0, offset, 16384));
     }
-    // 后半块已到达但不能单独提交。暂停必须同时回收请求窗口和乱序缓冲。
+    // 第二块写完即归还缓冲，第一块仍在途。暂停只需取消第一块。
     send(&mut s, &piece(0, 16384, &payload[16384..])).await;
     timeout(TIME, async {
-        while app.management().session().await.unwrap().windows.requests != 1 {
+        loop {
+            let windows = app.management().session().await.unwrap().windows;
+            if (windows.requests, windows.bytes) == (1, 16384) {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
+    let partial = app.management().snapshot(id).await.unwrap().task;
+    assert_eq!(partial.written, 16384);
+    assert_eq!(
+        (partial.verified, partial.recoverable, partial.shareable),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        &fs::read(dir.path().join("out")).unwrap()[16384..],
+        &payload[16384..]
+    );
     let original = app.management().connections(id).await.unwrap()[0].id;
     advance_peer_clock(4).await;
-    assert_eq!(
-        app.management().session().await.unwrap().windows.bytes,
-        payload.len()
-    );
     command(&app, Command::Pause(Target::Task(id))).await;
     wait(&mut task, BtState::Paused).await;
     assert_eq!(read(&mut s).await, request(8, 0, 0, 16384));
@@ -229,11 +239,9 @@ async fn paused_peer_releases_windows_and_resumes_on_the_same_connection() {
         app.management().connections(id).await.unwrap()[0].id,
         original
     );
-    for (i, bytes) in payload.as_chunks::<16384>().0.iter().enumerate() {
-        let offset = (i * 16384) as u32;
-        assert_eq!(read(&mut s).await, request(6, 0, offset, 16384));
-        send(&mut s, &piece(0, offset, bytes)).await;
-    }
+    // 暂停保留已写完的第二块，恢复后只需要重发被取消的首块。
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 16384));
+    send(&mut s, &piece(0, 0, &payload[..16384])).await;
     tokio::join!(finished(&site), finished(&extra));
     wait(&mut task, BtState::Seeding).await;
     assert_eq!(fs::read(dir.path().join("out")).unwrap(), payload);
@@ -268,8 +276,8 @@ async fn assert_peer_released(app: &Runtime, s: &mut TcpStream) {
     .expect("Peer 退出后仍有资源未回收");
 }
 
-/// 每轮推进一分钟，实际经回环传输乱序正文和分享数据。1440 轮覆盖一天的协议时钟。
-/// 反复在同一条连接上撤销预取、归还窗口、复用上传方向，最后断网收回整个连接。
+/// 首轮写入尾块，后续每轮只撤销、重领首块。两阶段各推进 30 秒，1440 轮覆盖一天。
+/// 反复在同一条连接上归还窗口、复用上传方向，最后断网收回整个连接。
 #[tokio::test]
 async fn one_peer_recycles_windows_and_uploads_across_repeated_pauses() {
     let rounds = churn::rounds();
@@ -302,11 +310,21 @@ async fn one_peer_recycles_windows_and_uploads_across_repeated_pauses() {
     start(&mut s, 0x80, 0).await;
     let original = app.management().connections(id).await.unwrap()[0].id;
     for round in 1..=rounds {
-        for offset in [0, 16384] {
-            assert_eq!(read(&mut s).await, request(6, 0, offset, 16384));
+        assert_eq!(read(&mut s).await, request(6, 0, 0, 16384));
+        if round == 1 {
+            assert_eq!(read(&mut s).await, request(6, 0, 16384, 16384));
+            send(&mut s, &piece(0, 16384, &payload[16384..])).await;
+            timeout(TIME, async {
+                while app.management().session().await.unwrap().windows.bytes != 16384 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            // 尾块已经落盘，不再发送重复正文。模拟对端在长时间暂停期间发保活帧。
+            send(&mut s, &[]).await;
         }
-        send(&mut s, &piece(0, 16384, &payload[16384..])).await;
-        wait_body_bytes(&app, round as u128 * 16384).await;
         command(&app, Command::Pause(Target::Task(id))).await;
         wait(&mut task, BtState::Paused).await;
         assert_eq!(read(&mut s).await, request(8, 0, 0, 16384));
@@ -320,11 +338,9 @@ async fn one_peer_recycles_windows_and_uploads_across_repeated_pauses() {
         wait(&mut task, BtState::Downloading).await;
         assert_eq!(read(&mut s).await, [2]);
     }
-    for (i, bytes) in payload.as_chunks::<16384>().0.iter().enumerate() {
-        let offset = i as u32 * 16384;
-        assert_eq!(read(&mut s).await, request(6, 0, offset, 16384));
-        send(&mut s, &piece(0, offset, bytes)).await;
-    }
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 16384));
+    send(&mut s, &piece(0, 0, &payload[..16384])).await;
+    wait_body_bytes(&app, payload.len() as u128).await;
     assert!(
         reply(&site, &response(&[]))
             .await
@@ -626,10 +642,34 @@ async fn trickling_body_cannot_hold_the_window_indefinitely() {
     let body = piece(0, 0, b"data");
     s.write_u32(body.len() as u32).await.unwrap();
     s.write_all(&body[..body.len() - 3]).await.unwrap();
-    wait_body_bytes(&app, 1).await;
-    advance_peer_clock(6).await;
-    s.write_all(b"a").await.unwrap();
-    wait_body_bytes(&app, 2).await;
+    // 网络计数先于阻塞写盘更新。等实际数据写入后再推进对端时钟，避免把模拟的
+    // 6 秒算进本地写盘等待。半帧已经可以读到，但不能作为已完成的片提交。
+    for n in 1..=2 {
+        if n == 2 {
+            advance_peer_clock(6).await;
+            s.write_all(b"a").await.unwrap();
+        }
+        wait_body_bytes(&app, n).await;
+        timeout(TIME, async {
+            loop {
+                let state = app.management().snapshot(task.id()).await.unwrap().task;
+                if state.written == n as u64 {
+                    assert_eq!(
+                        (state.verified, state.recoverable, state.shareable),
+                        (0, 0, 0)
+                    );
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("out")).unwrap(),
+            &b"data"[..n as usize]
+        );
+    }
     assert_eq!(
         app.management().session().await.unwrap().windows.requests,
         1

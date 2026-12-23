@@ -1,13 +1,12 @@
 //! BEP 52 哈希消息。每个请求按文件内的层和下标寻址，响应必须和原请求逐字段匹配。
 use super::{
     BLOCK,
-    BtError::{self, Proof, Wire},
+    BtError::{Proof, Wire},
     Result, Torrent,
     merkle::{Hash, parent, reduce},
     v2::Tree,
     wire::{Block, frame},
 };
-use sha2::{Digest, Sha256};
 
 pub(super) const HEADER: usize = 48;
 pub(super) const MAX_COUNT: u32 = 512;
@@ -99,8 +98,6 @@ impl Query {
 pub(super) struct Check {
     declined: bool,       // 拒绝提供证明时仍由已验证的片层校验整片
     query: Option<Query>, // 已验证的叶块组，最多 512 个
-    hashes: Vec<Hash>,    // 不跨组或跨片复用
-    digest: Sha256,       // 请求窗口可能小于一个叶块
 }
 
 impl Check {
@@ -126,31 +123,14 @@ impl Check {
         Ok((self.query != Some(query)).then_some(query))
     }
 
+    /// 这里只验证对端发来的证明消息。正文乱序写入，收齐后从磁盘验证整片 Merkle 根。
     pub fn accept(&mut self, query: Query, response: Option<Vec<Hash>>) -> Result<()> {
-        if let Some(mut hashes) = response {
+        if let Some(hashes) = response {
             query.verify(&hashes)?;
-            hashes.truncate(query.count as usize);
-            self.hashes = hashes;
             self.query = Some(query);
         } else {
             self.declined = true;
             self.query = None;
-            self.hashes.clear();
-        }
-        Ok(())
-    }
-
-    pub fn received(&mut self, block: Block, data: &[u8], last: bool) -> Result<()> {
-        let Some(query) = self.query else {
-            return Ok(());
-        };
-        self.digest.update(data);
-        if last || (block.begin + block.length).is_multiple_of(BLOCK as u32) {
-            let offset = block.begin / BLOCK as u32 % query.count;
-            let actual: Hash = self.digest.finalize_reset().into();
-            if self.hashes.get(offset as usize) != Some(&actual) {
-                return Err(BtError::Integrity(block.index));
-            }
         }
         Ok(())
     }

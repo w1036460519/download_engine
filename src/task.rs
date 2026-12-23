@@ -371,9 +371,6 @@ impl Engine {
             return Err(Error::Draining);
         }
         task.require_recovery()?;
-        if task.managed.as_ref().is_some_and(|disk| disk.revoked()) {
-            return Err(Error::FileChanged);
-        }
         if task.paused {
             return Err(Error::Paused);
         }
@@ -416,7 +413,7 @@ impl Engine {
         Ok(())
     }
 
-    /// 删除沿用暂停的停机入口，保持手动分享与倍率设置不变。中断重放只接续原删除方式。
+    /// 删除沿用暂停的停机入口，保持手动分享与倍率设置不变。删除方式仅在排空本轮读写期间保留。
     pub(crate) fn begin_removal(&mut self, id: TaskId, purge: bool) -> Result<(), Error> {
         let task = self.tasks.get(&id).ok_or(Error::Missing)?;
         if task.deleting {

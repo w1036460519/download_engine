@@ -39,25 +39,14 @@ impl Worker {
                 }
                 self.pending.push_back(p);
             } else {
-                if result == Err(Error::Storage)
-                    && let Command::Finalize(id, _) = p.command
-                    && self.store.is_some()
-                    && self
-                        .database(Change::State(Target::Task(id)), move |db| {
-                            db.has_pending_move(id)
-                        })
-                        .await
-                        .unwrap_or(true)
-                {
-                    self.journal.unconfirmed(p.id, Error::Storage);
-                    return Err(Error::Storage);
-                }
-                if let Err(error) = self.persist(&p, result).await {
+                if let Err(error) = self.persist(&mut p, result).await {
                     self.journal.unconfirmed(p.id, error);
                     return Err(error);
                 }
                 if result.is_ok() {
-                    if let Command::Remove(id) | Command::Purge(id) = p.command {
+                    if let Command::ReplaceBt(id) | Command::Remove(id) | Command::Purge(id) =
+                        p.command
+                    {
                         // 事务提交前保留任务身份与路径归属。控制器等待提交时不签发新凭证。
                         self.engine.finish_removal(id);
                         self.network.forget(id);
@@ -90,12 +79,6 @@ impl Worker {
         if let Target::Task(id) = target {
             // 同一任务的命令串行执行，单任务只需核对最后的读写凭证。
             return self.engine.ensure_drained(id);
-        }
-        if self.pending.iter().any(|op| {
-            matches!(op.command, Command::Finalize(id,_) if op.started &&
-                self.engine.snapshot(id).is_ok_and(|s|target.matches(id,s.protocol)))
-        }) {
-            return Err(Error::Draining);
         }
         Ok(())
     }
@@ -140,7 +123,7 @@ impl Worker {
                         })
                     })
                     .await?;
-                self.engine.attach(task, disk)?;
+                pending.reused = self.engine.attach(task, disk)?;
                 self.network.forget(task);
                 return Ok(Outcome::Added(task));
             }
@@ -173,7 +156,7 @@ impl Worker {
                 let id = TaskId(pending.id.0, pending.id.1);
                 self.engine
                     .add_with_id(key.clone(), disk.manifest.length, paused, Some(id))?;
-                self.engine.attach(id, disk)?;
+                pending.reused = self.engine.attach(id, disk)?;
                 return Ok(Outcome::Added(id));
             }
             Command::Add {
@@ -209,10 +192,6 @@ impl Worker {
                         .ok_or(Error::Missing)?
                         .manifest
                         .layout_revision();
-                    // 改选事务已提交但操作回执尚未落库时，回放同一操作只补回执。
-                    if revision == Some(pending.id) {
-                        return Ok(Outcome::Applied);
-                    }
                     if revision != Some(expected) {
                         return Err(Error::Stale);
                     }
@@ -287,58 +266,11 @@ impl Worker {
                     self.engine.resume(id)?;
                 }
             },
-            Command::Finalize(id, ref path) => {
-                self.store.as_ref().ok_or(Error::Unsupported)?;
-                if !started {
-                    self.prepare_files(id).await?;
-                    self.engine.begin_finalize(id)?;
+            Command::ReplaceBt(id) | Command::Purge(id) | Command::Remove(id) => {
+                let replace = matches!(command, Command::ReplaceBt(_));
+                if replace && self.engine.snapshot(id)?.protocol != crate::Protocol::Bt {
+                    return Err(Error::InvalidInput);
                 }
-                if self.network.stop(Target::Task(id), false)
-                    || self.scheduler.active(Target::Task(id), false)
-                {
-                    return Err(Error::Draining);
-                }
-                let result = if let Some(rx) = pending.verification.as_mut() {
-                    match rx.try_recv() {
-                        Ok(Ok(checked)) => {
-                            let path = path.clone();
-                            self.database(Change::State(Target::Task(id)), move |db| {
-                                db.finalize(checked, path)
-                            })
-                            .await
-                        }
-                        Ok(Err(error)) => Err(error),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                            return Err(Error::Draining);
-                        }
-                        Err(_) => Err(Error::Storage),
-                    }
-                } else {
-                    let size = self.engine.snapshot(id)?.size;
-                    match self
-                        .database(Change::State(Target::Task(id)), move |db| {
-                            db.verification(id, size)
-                        })
-                        .await
-                    {
-                        Ok(plan) => {
-                            pending.verification = Some(self.in_background(move || {
-                                crate::storage::with_task(id, || plan.check())
-                            }));
-                            return Err(Error::Draining);
-                        }
-                        Err(error) => Err(error),
-                    }
-                };
-                self.engine
-                    .end_finalize(id, result.as_ref().ok().cloned())?;
-                self.changed.notify_one();
-                if result == Err(Error::FileChanged) {
-                    self.invalidate(id).await?;
-                }
-                result?;
-            }
-            Command::Purge(id) | Command::Remove(id) => {
                 let purge = matches!(command, Command::Purge(_));
                 if !started {
                     if purge && self.store.is_none() {
@@ -360,25 +292,28 @@ impl Worker {
                         }
                         Err(_) => return Err(Error::Storage),
                     }
-                } else if purge {
+                } else if self.store.is_some() && !replace {
                     let state = self.saved(id)?;
+                    // 只在本次操作中清理，重启后不会重放删除命令。
                     let plan = self
                         .database(Change::State(Target::Task(id)), move |db| {
-                            // 核对完整归属并保存已排空的清理意图，任一步失败均不启动文件清理。
-                            let plan = db.cleanup(&state)?;
-                            db.save(&[state])?;
+                            let plan = if purge {
+                                Some(db.cleanup(&state)?)
+                            } else {
+                                None
+                            };
+                            if let Some(manifest) = &state.manifest {
+                                db.remove_parts(manifest)?;
+                            }
                             Ok(plan)
                         })
                         .await;
                     let plan = match plan {
-                        Ok(plan) => plan,
+                        Ok(Some(plan)) => plan,
+                        Ok(None) => return Ok(Outcome::Applied),
                         Err(error) => {
-                            // 新命令还没有触碰文件，保留暂停并允许用户重试。中断的清除可能已删除部分文件。
-                            if !pending.recovered {
-                                self.engine.cancel_unstarted_removal(id)?;
-                                // 命令返回错误，但任务已从删除中退回暂停，仍须刷新宿主视图。
-                                self.engine.events.publish();
-                            }
+                            self.engine.cancel_unstarted_removal(id)?;
+                            self.engine.events.publish();
                             return Err(error);
                         }
                     };

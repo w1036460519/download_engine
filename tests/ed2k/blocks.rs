@@ -1,5 +1,101 @@
 use super::*;
 
+// 第一块已落盘，第二块只给两个字节就断开。后续 Peer 只能继承第一块。
+async fn leave_first_block(t: &Task, root: Hash, value: u8) {
+    let (mut s, job) = start(t, root).await;
+    let block = BLOCK_SIZE as u32;
+    assert_eq!(read(&mut s).await.2, ranges(root, 0, block));
+    s.write_all(&response(root, 0, &vec![value; BLOCK_SIZE]))
+        .await
+        .unwrap();
+    assert_eq!(read(&mut s).await.2, ranges(root, block, block + 4));
+    s.write_all(&response(root, block, b"xx")).await.unwrap();
+    drop(s);
+    assert_eq!(
+        job.await.unwrap(),
+        Err(Ed2kError::Io(io::ErrorKind::UnexpectedEof))
+    );
+}
+
+#[tokio::test]
+async fn next_peer_keeps_whole_blocks_and_retries_only_bad_inherited_bytes() {
+    for value in [1, 2] {
+        let f = Fixture::new().await;
+        let bytes = vec![1; BLOCK_SIZE + 4];
+        let root = digest(&bytes);
+        let t = f.small(&bytes).await;
+        leave_first_block(&t, root, value).await;
+        assert_eq!(f.h.snapshot(t.id()).await.unwrap().task.shareable, 0);
+        assert!(f.h.units(t.id()).await.unwrap().is_empty());
+        let block = BLOCK_SIZE as u32;
+        let (mut s, job) = start(&t, root).await;
+        assert_eq!(read(&mut s).await.2, ranges(root, block, block + 4));
+        s.write_all(&response(root, block, &[1; 4])).await.unwrap();
+        if value != 1 {
+            assert_eq!(read(&mut s).await.2, ranges(root, 0, block));
+            s.write_all(&response(root, 0, &bytes[..BLOCK_SIZE]))
+                .await
+                .unwrap();
+        }
+        assert_eq!(read(&mut s).await.1, 0x56);
+        job.await.unwrap().unwrap();
+        assert_eq!(f.bytes(), bytes);
+        assert_eq!(
+            f.h.snapshot(t.id()).await.unwrap().task.shareable,
+            bytes.len() as u64
+        );
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_second_check_releases_the_entire_part_for_a_fresh_peer() {
+    let f = Fixture::new().await;
+    let bytes = vec![1; BLOCK_SIZE + 4];
+    let root = digest(&bytes);
+    let t = f.small(&bytes).await;
+    leave_first_block(&t, root, 1).await;
+    let block = BLOCK_SIZE as u32;
+    let (mut s, job) = start(&t, root).await;
+    assert_eq!(read(&mut s).await.2, ranges(root, block, block + 4));
+    s.write_all(&response(root, block, b"bad!")).await.unwrap();
+    assert_eq!(read(&mut s).await.2, ranges(root, 0, block));
+    s.write_all(&response(root, 0, &bytes[..BLOCK_SIZE]))
+        .await
+        .unwrap();
+    assert_eq!(job.await.unwrap(), Err(Ed2kError::Integrity(0)));
+    assert_eq!(f.h.snapshot(t.id()).await.unwrap().task.shareable, 0);
+    leave_first_block(&t, root, 1).await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn missing_output_on_resume_discards_unverified_block_prefix() {
+    let f = Fixture::new().await;
+    let bytes = vec![1; BLOCK_SIZE + 4];
+    let root = digest(&bytes);
+    let t = f.small(&bytes).await;
+    leave_first_block(&t, root, 1).await;
+    let target = Target::Task(t.id());
+    f.h.submit(Command::Pause(target))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    fs::remove_file(f.dir.path().join("out")).unwrap();
+    f.h.submit(Command::Resume(target))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    f.h.management().prepare_task(t.id()).await.unwrap();
+    assert!(f.bytes().is_empty());
+    leave_first_block(&t, root, 1).await;
+    f.close().await;
+}
+
 // 内容收发需至少三秒，超过两秒的对端空闲上限。等待本地令牌不应判为对端超时。
 #[tokio::test]
 async fn token_wait_is_not_peer_idle_in_either_direction() {

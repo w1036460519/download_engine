@@ -2,7 +2,7 @@
 use super::*;
 
 #[tokio::test]
-async fn verifies_leaf_proofs_and_rechecks_padded_tail_after_restart() {
+async fn verifies_leaf_proofs_and_serves_padded_tail_after_restart() {
     let f = Fixture::new().await;
     let sample = Sample::new();
     let t = sample.complete(&f).await;
@@ -92,7 +92,7 @@ async fn pause_during_hash_request_drops_claim_and_reopens_the_same_task() {
 }
 
 #[tokio::test]
-async fn offline_first_upload_checks_the_full_v2_piece_against_the_piece_root() {
+async fn restored_v2_upload_reads_the_requested_range_without_rehashing_the_piece() {
     let f = Fixture::new().await;
     let sample = Sample::new();
     let id = sample.add(&f).await.id();
@@ -106,13 +106,10 @@ async fn offline_first_upload_checks_the_full_v2_piece_against_the_piece_root() 
         },
     )
     .await;
-    let mut unit = f.h.units(id).await.unwrap().remove(0);
     let dir = f.close().await;
     let mut changed = sample.data[..SIZE].to_vec();
     changed[SIZE - 1] ^= 1;
     fs::write(dir.path().join("out"), &changed).unwrap();
-    unit.sha256 = digest(&changed);
-    replace_unit(&dir, &unit);
     let f = Fixture::open(dir).await;
     let restored = sample.add(&f).await;
     assert_eq!(restored.id(), id);
@@ -120,26 +117,38 @@ async fn offline_first_upload_checks_the_full_v2_piece_against_the_piece_root() 
         f.h.snapshot(id).await.unwrap().task.recoverable,
         SIZE as u64
     );
-    f.reject_stale_upload(id, 0).await;
-    assert!(f.h.units(id).await.unwrap().is_empty());
-    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 0);
+    let end = SIZE as u64;
+    let range = end - 1..end;
+    let upload = f.h.upload_ready(id, range.clone()).await.unwrap();
+    let request = upload
+        .try_reserve(
+            download_kernel::transfer::DiskId(1),
+            range,
+            Instant::now() + TIME,
+        )
+        .unwrap();
+    let mut data = f.h.read_upload(request).await.unwrap();
+    data.send(|bytes| {
+        assert_eq!(bytes, &changed[SIZE - 1..]);
+        Ok(bytes.len())
+    })
+    .await
+    .unwrap();
+    drop(data);
+    drop(upload);
+    assert_eq!(f.h.units(id).await.unwrap().len(), 1);
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, end);
     assert_eq!(f.h.network().usage().recent_dials, 0);
     f.close().await;
 }
 
 #[tokio::test]
-async fn first_upload_revokes_only_the_damaged_piece_and_download_repairs_the_gap() {
+async fn missing_v2_file_loses_all_its_pieces_at_dispatch_then_downloads_again() {
     let sample = Sample::new();
     let f = Fixture::new().await;
     let t = sample.complete(&f).await;
-    let mut unit = f.h.units(t.id()).await.unwrap().remove(1);
     let dir = f.close().await;
-    let mut damaged = sample.data.clone();
-    damaged[SIZE + 3] ^= 1;
-    // 同时改写本地校验和，排除只对比平铺 SHA-256 就能通过测试的可能。
-    unit.sha256 = digest(&damaged[SIZE..2 * SIZE]);
-    replace_unit(&dir, &unit);
-    fs::write(dir.path().join("out"), damaged).unwrap();
+    fs::remove_file(dir.path().join("out")).unwrap();
     let f = Fixture::open(dir).await;
     let next = sample.add(&f).await;
     assert_eq!(next.id(), t.id());
@@ -147,14 +156,13 @@ async fn first_upload_revokes_only_the_damaged_piece_and_download_repairs_the_ga
         f.h.snapshot(next.id()).await.unwrap().task.recoverable,
         sample.data.len() as u64
     );
-    f.reject_stale_upload(next.id(), SIZE as u64).await;
-    assert_eq!(
-        f.h.snapshot(next.id()).await.unwrap().task.recoverable,
-        (SIZE + 3) as u64
-    );
+    f.h.management().prepare_task(next.id()).await.unwrap();
+    assert_eq!(f.h.snapshot(next.id()).await.unwrap().task.recoverable, 0);
     let (mut s, job) = outbound(&next).await;
-    start(&mut s, 0xe0, 0xa0).await;
-    sample.serve(&mut s, 1, false).await;
+    start(&mut s, 0xe0, 0).await;
+    for i in 0..3 {
+        sample.serve(&mut s, i, false).await;
+    }
     assert_eq!(read(&mut s).await, [3]);
     drop(s);
     job.await.unwrap().unwrap();

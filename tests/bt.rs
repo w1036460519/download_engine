@@ -21,6 +21,8 @@ mod discovery;
 mod encoding;
 #[path = "bt/exchange.rs"]
 mod exchange;
+#[path = "bt/handoff.rs"]
+mod handoff;
 #[path = "bt/hybrid.rs"]
 mod hybrid;
 #[path = "bt/magnet.rs"]
@@ -58,14 +60,11 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-fn parts_path(f: &Fixture) -> std::path::PathBuf {
-    let paths: Vec<_> = fs::read_dir(f.dir.path())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|v| v == "parts"))
-        .collect();
-    assert_eq!(paths.len(), 1);
-    paths[0].clone()
+fn parts_path(f: &Fixture, index: u32) -> std::path::PathBuf {
+    let mut dirs = fs::read_dir(f.dir.path().join(".parts")).unwrap();
+    let task = dirs.next().unwrap().unwrap().path();
+    assert!(dirs.next().is_none());
+    task.join(index.to_string())
 }
 
 struct Fixture {
@@ -138,34 +137,9 @@ impl Fixture {
         }
         self.h.write(request, data.to_vec()).await.unwrap();
         self.h
-            .verify_unit(
-                &lease,
-                download_kernel::storage::Unit {
-                    range,
-                    sha256: encoding::digest(data),
-                    evidence,
-                },
-            )
+            .verify_unit(&lease, download_kernel::storage::Unit { range, evidence })
             .await
             .unwrap();
-    }
-    /// 只请求一个字节，也必须核对恢复记录对应的整片，失败不能交付任何正文。
-    async fn reject_stale_upload(&self, id: download_kernel::TaskId, start: u64) {
-        let range = start..start + 1;
-        let upload = self.h.upload_ready(id, range.clone()).await.unwrap();
-        let request = upload
-            .try_reserve(
-                download_kernel::transfer::DiskId(1),
-                range,
-                Instant::now() + TIME,
-            )
-            .unwrap();
-        assert_eq!(
-            self.h.read_upload(request).await.err(),
-            Some(download_kernel::Error::FileChanged)
-        );
-        drop(upload);
-        assert_eq!(self.h.snapshot(id).await.unwrap().task.uploaded, 0);
     }
     async fn close(self) -> TempDir {
         assert_eq!(self.h.window_usage().bytes, 0);
@@ -271,16 +245,14 @@ async fn transfer_with(
     incoming.unwrap();
 }
 
-// 只向单任务测试专用的临时库注入损坏断点。调用前必须关闭原来的内核。
-fn replace_unit(dir: &TempDir, unit: &download_kernel::storage::Unit) {
+// 模拟尚无最小种子的旧格式任务，确保迁入的独立协议证据同样能拦截单侧损坏。
+fn legacy_progress(dir: &TempDir, units: &[download_kernel::storage::Unit]) {
     let db = rusqlite::Connection::open(dir.path().join("kernel.db")).unwrap();
+    db.execute("UPDATE tasks SET metadata_id=NULL", []).unwrap();
     assert_eq!(
         db.execute(
-            "UPDATE units SET proof=?1 WHERE start=?2",
-            rusqlite::params![
-                serde_json::to_vec(unit).unwrap(),
-                unit.range.start.to_be_bytes()
-            ]
+            "UPDATE task_resume SET progress=?1 WHERE progress IS NOT NULL",
+            [serde_json::to_vec(units).unwrap()]
         )
         .unwrap(),
         1

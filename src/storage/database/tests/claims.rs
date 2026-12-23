@@ -27,22 +27,22 @@ fn claims_use_paths_even_for_same_creation_time_and_hard_links() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let [output, parts, alias] = create_files(&root);
-    let db = Database::open(&root.join("tasks.db"), 8).unwrap();
+    let db = Database::open(&root.join("tasks.db")).unwrap();
     db.conn
         .execute("INSERT INTO tasks(id,state) VALUES(1,x'')", [])
         .unwrap();
-    let claim = |path: &Path| {
+    let claim = |index: i64, path: &Path| {
         db.conn.execute(
-            "INSERT INTO layout_claims(task,path) VALUES(1,?1)",
-            [path.to_str().unwrap()],
+            "INSERT INTO task_files(task,file_index,path,offset,selected) VALUES(1,?1,?2,zeroblob(8),1)",
+            params![index, path.to_str().unwrap()],
         )
     };
-    claim(&output).unwrap();
-    claim(&parts).unwrap();
-    claim(&alias).unwrap();
+    claim(0, &output).unwrap();
+    claim(-1, &parts).unwrap();
+    claim(1, &alias).unwrap();
     let log = crate::storage::StorageLog::default();
     log.attach_worker();
-    assert_eq!(Error::from(claim(&output).unwrap_err()), Error::Storage);
+    assert_eq!(Error::from(claim(2, &output).unwrap_err()), Error::Storage);
     let events = serde_json::to_value(log.drain()).unwrap();
     assert_eq!(events[0]["op"], "sqlite");
     assert_eq!(events[0]["kind"], "ConstraintViolation");

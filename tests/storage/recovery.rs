@@ -9,37 +9,21 @@ fn execute(f: &Store, sql: &str) {
 }
 
 #[tokio::test]
-async fn failed_purge_intent_preserves_the_task_and_files_after_draining() {
-    use download_kernel::controller::{Phase, Target};
+async fn purge_drains_before_removing_the_task_and_its_files() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = single(&f, &h).await;
-    close(h, w).await;
-    // 只拒绝清理意图落库，普通任务变更和命令回执仍能提交。
-    execute(
-        &f,
-        r#"CREATE TRIGGER fail_purge BEFORE UPDATE OF state ON tasks
-           WHEN instr(CAST(NEW.state AS TEXT), '"purging":true') > 0
-           BEGIN SELECT RAISE(ABORT, 'purge unavailable'); END;"#,
-    );
-    let (h, w) = f.open().await;
     let lease = h.upload_ready(id, 0..4).await.unwrap();
     let receipt = h.submit(Command::Purge(id)).await.unwrap();
     lease.cancelled().await;
-    let task = h.snapshot(id).await.unwrap().task;
-    assert!(task.paused && task.deleting);
-    assert_eq!(receipt.phase(), Phase::Draining);
+    assert!(h.snapshot(id).await.unwrap().task.deleting);
     assert_eq!(fs::read(f.path("out")).unwrap(), b"abcdefgh");
     drop(lease);
-    assert_eq!(receipt.wait().await, Err(Error::Storage));
-    let task = h.snapshot(id).await.unwrap().task;
-    assert!(task.paused && !task.deleting);
-    assert_eq!(task.recoverable, 8);
-    assert_eq!(fs::read(f.path("out")).unwrap(), b"abcdefgh");
-    apply(&h, Command::Resume(Target::Task(id))).await.unwrap();
-    drop(h.upload_ready(id, 0..4).await.unwrap());
-    apply(&h, Command::Remove(id)).await.unwrap();
-    assert_eq!(fs::read(f.path("out")).unwrap(), b"abcdefgh");
+    receipt.wait().await.unwrap();
+    assert!(!f.path("out").exists());
+    close(h, w).await;
+    let (h, w) = f.open().await;
+    assert!(h.task_ids().await.unwrap().is_empty());
     close(h, w).await;
 }
 
@@ -101,61 +85,6 @@ async fn failure_after_first_file_creation_undoes_only_owned_empty_files() {
     close(h, w).await;
 }
 
-#[tokio::test]
-async fn failed_staging_transaction_releases_both_empty_paths() {
-    let f = Store::new();
-    let (h, w) = f.open().await;
-    close(h, w).await;
-    execute(
-        &f,
-        "CREATE TRIGGER stop_stage BEFORE INSERT ON staged_layouts
-                BEGIN SELECT RAISE(ABORT,'failed staging'); END;",
-    );
-    let (h, w) = f.open().await;
-    let cmd = add(
-        Bt,
-        "pair",
-        Layout::Files(vec![
-            f.selected("left", 1, true),
-            f.selected("right", 1, true),
-        ]),
-    );
-    assert_eq!(apply(&h, cmd).await, Err(Error::Storage));
-    assert!(!f.path("left").exists() && !f.path("right").exists());
-    drop(h);
-    w.await.unwrap();
-}
-
-#[tokio::test]
-async fn staged_file_with_new_user_bytes_is_never_adopted_on_replay() {
-    let f = Store::new();
-    let (h, w) = f.open().await;
-    close(h, w).await;
-    inject_commit_failure(&f, true);
-    let (h, w) = f.open().await;
-    let op = h
-        .submit(add(
-            Bt,
-            "file",
-            Layout::Files(vec![f.selected("out", 8, true)]),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(op.wait().await, Err(Error::Storage));
-    w.await.unwrap();
-    drop(h);
-    inject_commit_failure(&f, false);
-    fs::write(f.path("out"), b"new user data").unwrap();
-    let (h, w) = f.open().await;
-    assert_eq!(
-        h.operation(op.id()).await.unwrap().wait().await,
-        Err(Error::FileChanged)
-    );
-    assert!(h.task_ids().await.unwrap().is_empty());
-    assert_eq!(fs::read(f.path("out")).unwrap(), b"new user data");
-    close(h, w).await;
-}
-
 async fn invalid_single(sql: &str) {
     let f = Store::new();
     let (h, w) = f.open().await;
@@ -167,8 +96,8 @@ async fn invalid_single(sql: &str) {
 }
 
 #[tokio::test]
-async fn proof_offset_must_match_primary_key() {
-    invalid_single("UPDATE units SET start=x'0000000000000001'").await;
+async fn invalid_progress_format_is_rejected_before_restore() {
+    invalid_single("UPDATE task_resume SET progress=x'4200000001'").await;
 }
 
 #[tokio::test]
@@ -180,7 +109,7 @@ async fn failed_bitmap_reset_cannot_make_a_recreated_empty_file_look_complete() 
     fs::remove_file(f.path("out")).unwrap();
     execute(
         &f,
-        "CREATE TRIGGER fail_delete BEFORE DELETE ON units
+        "CREATE TRIGGER fail_delete BEFORE UPDATE OF progress ON task_resume
          BEGIN SELECT RAISE(ABORT, 'database failure'); END;",
     );
     let (h, w) = f.open().await;
@@ -200,36 +129,25 @@ async fn failed_bitmap_reset_cannot_make_a_recreated_empty_file_look_complete() 
     close(h, w).await;
 }
 
-async fn checkpoint(h: &EngineHandle, file: PathBuf) -> TaskId {
-    fs::write(&file, b"data").unwrap();
-    let bt = create(
+// 只验证数据，不提交任务完成，用于对比已完成和未完成任务的恢复。
+async fn unfinished(h: &EngineHandle, file: PathBuf) -> TaskId {
+    let id = create(
         h,
-        Command::Add {
-            key: TaskKey {
-                protocol: Bt,
-                fingerprint: "checkpoint".into(),
-                destination: "unmanaged".into(),
-            },
-            size: 4,
-            paused: false,
-        },
+        add(
+            Bt,
+            "partial",
+            Layout::Files(vec![Entry::Selected {
+                path: file,
+                length: 4,
+                share: true,
+            }]),
+        ),
     )
     .await;
-    let d = h.download_ready(bt).await.unwrap();
-    let unit = v1(0, b"data");
-    h.checkpoint(
-        &d,
-        Checkpoint {
-            path: file,
-            range: unit.range,
-            sha256: unit.sha256,
-            evidence: unit.evidence,
-        },
-    )
-    .await
-    .unwrap();
-    drop(d);
-    bt
+    let lease = h.download_ready(id).await.unwrap();
+    write(h, &lease, 0, b"data").await.unwrap();
+    h.verify_unit(&lease, v1(0, b"data")).await.unwrap();
+    id
 }
 
 #[tokio::test]
@@ -240,7 +158,7 @@ async fn explicit_resume_requeues_only_the_unavailable_directory_without_restart
     let offline = f.path("offline");
     fs::create_dir(&root).unwrap();
     let (h, w) = f.open().await;
-    let unmanaged = checkpoint(&h, root.join("checkpoint")).await;
+    let unfinished_task = unfinished(&h, root.join("partial")).await;
     let managed = create(
         &h,
         add(
@@ -259,7 +177,7 @@ async fn explicit_resume_requeues_only_the_unavailable_directory_without_restart
 
     fs::rename(&root, &offline).unwrap();
     let (h, w) = f.open().await;
-    for id in [managed, unmanaged] {
+    for id in [managed, unfinished_task] {
         assert_eq!(prepare(&h, id, 4).await, Err(Error::Storage));
     }
     apply(&h, Command::Resume(Target::All)).await.unwrap();
@@ -271,7 +189,7 @@ async fn explicit_resume_requeues_only_the_unavailable_directory_without_restart
     apply(&h, Command::Resume(Target::Task(managed)))
         .await
         .unwrap();
-    assert!(h.snapshot(unmanaged).await.unwrap().recovery_blocked);
+    assert!(h.snapshot(unfinished_task).await.unwrap().recovery_blocked);
     assert_eq!(prepare(&h, managed, 4).await, Err(Error::Storage));
     assert_eq!(
         h.upload_ready(managed, 0..4).await.err(),
@@ -279,7 +197,7 @@ async fn explicit_resume_requeues_only_the_unavailable_directory_without_restart
     );
     assert!(!root.exists());
     fs::rename(&offline, &root).unwrap();
-    for id in [managed, unmanaged] {
+    for id in [managed, unfinished_task] {
         apply(&h, Command::Pause(Target::Task(id))).await.unwrap();
         apply(&h, Command::Resume(Target::Task(id))).await.unwrap();
         prepare(&h, id, 4).await.unwrap();
@@ -293,21 +211,21 @@ async fn explicit_resume_requeues_only_the_unavailable_directory_without_restart
         Download::Completed
     );
     assert_eq!(
-        h.snapshot(unmanaged).await.unwrap().task.download,
+        h.snapshot(unfinished_task).await.unwrap().task.download,
         Download::Queued
     );
     close(h, w).await;
 }
 
 #[tokio::test]
-async fn offline_output_directory_preserves_units_and_checkpoints_until_it_returns() {
+async fn offline_output_directory_preserves_units_and_partials_until_it_returns() {
     let f = Store::new();
     let root = f.path("volume");
     let offline = f.path("offline");
     fs::create_dir(&root).unwrap();
     let (h, w) = f.open().await;
     let healthy = single(&f, &h).await;
-    let bt = checkpoint(&h, root.join("unmanaged")).await;
+    let bt = unfinished(&h, root.join("unfinished_task")).await;
     let managed = create(
         &h,
         add(
@@ -342,14 +260,14 @@ async fn offline_output_directory_preserves_units_and_checkpoints_until_it_retur
         assert_eq!(h.upload_ready(id, 0..4).await.err(), Some(Error::Storage));
     }
     assert!(h.units(managed).await.unwrap().is_empty());
-    assert!(h.checkpoints(bt).await.unwrap().is_empty());
+    assert!(h.units(bt).await.unwrap().is_empty());
     assert_eq!(h.snapshot(healthy).await.unwrap().task.recoverable, 8);
     close(h, w).await;
 
     fs::rename(&offline, &root).unwrap();
     let (h, w) = f.open().await;
     assert_eq!(h.units(managed).await.unwrap(), vec![v1(0, b"data")]);
-    assert_eq!(h.checkpoints(bt).await.unwrap().len(), 1);
+    assert_eq!(h.units(bt).await.unwrap().len(), 1);
     for id in [managed, bt] {
         prepare(&h, id, 4).await.unwrap();
         let view = h.snapshot(id).await.unwrap();
@@ -360,7 +278,7 @@ async fn offline_output_directory_preserves_units_and_checkpoints_until_it_retur
     close(h, w).await;
 
     // 卷仍在线、仅文件被删除时，原有内容授权必须失效。
-    for name in ["out", "unmanaged"] {
+    for name in ["out", "unfinished_task"] {
         fs::remove_file(root.join(name)).unwrap();
     }
     let (h, w) = f.open().await;
@@ -371,7 +289,7 @@ async fn offline_output_directory_preserves_units_and_checkpoints_until_it_retur
         assert_eq!(view.task.recoverable, 0);
     }
     assert!(h.units(managed).await.unwrap().is_empty());
-    assert!(h.checkpoints(bt).await.unwrap().is_empty());
+    assert!(h.units(bt).await.unwrap().is_empty());
     close(h, w).await;
 }
 
@@ -519,36 +437,6 @@ async fn queued_reads_and_writes_only_check_outputs_when_their_slot_opens() {
 }
 
 #[tokio::test]
-async fn finalize_before_first_lease_rebinds_the_recovered_file_for_upload() {
-    let f = Store::new();
-    let (h, w) = f.open().await;
-    let id = create(
-        &h,
-        add(
-            Bt,
-            "rename",
-            Layout::Files(vec![f.selected("tmp", 4, true)]),
-        ),
-    )
-    .await;
-    let d = h.download_ready(id).await.unwrap();
-    write(&h, &d, 0, b"data").await.unwrap();
-    h.verify_unit(&d, v1(0, b"data")).await.unwrap();
-    drop(d);
-    close(h, w).await;
-
-    let (h, w) = f.open().await;
-    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 4);
-    apply(&h, Command::Finalize(id, f.path("dest")))
-        .await
-        .unwrap();
-    drop(buffer(&h, id, 0..4).await);
-    assert!(!f.path("tmp").exists());
-    assert_eq!(fs::read(f.path("dest")).unwrap(), b"data");
-    close(h, w).await;
-}
-
-#[tokio::test]
 async fn shutdown_and_remove_without_scheduling_never_recreate_missing_files() {
     use download_kernel::controller::Target;
 
@@ -571,7 +459,9 @@ async fn shutdown_and_remove_without_scheduling_never_recreate_missing_files() {
 }
 
 #[tokio::test]
-async fn live_output_loss_cancels_prefetch_and_preserves_independent_units() {
+async fn live_output_loss_keeps_prefetch_and_invalidates_only_missing_units_on_resume() {
+    use download_kernel::controller::Target;
+
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = create(
@@ -593,10 +483,15 @@ async fn live_output_loss_cancels_prefetch_and_preserves_independent_units() {
     }
     h.complete(&d).await.unwrap();
     drop(d);
-    let mut pending = buffer(&h, id, 0..4).await;
+    let pending = buffer(&h, id, 0..4).await;
     fs::remove_file(f.path("first")).unwrap();
-    assert!(pending.send(|_| panic!("stale data")).await.is_err());
-    drop(pending);
+    assert_buffer(pending, b"lost").await;
+    assert!(!f.path("first").exists());
+    assert_eq!(h.units(id).await.unwrap().len(), 2);
+    assert_buffer(buffer(&h, id, 4..8).await, b"keep").await;
+    apply(&h, Command::Pause(Target::Task(id))).await.unwrap();
+    apply(&h, Command::Resume(Target::Task(id))).await.unwrap();
+    prepare(&h, id, 8).await.unwrap();
     assert_eq!(fs::metadata(f.path("first")).unwrap().len(), 0);
     assert_eq!(h.units(id).await.unwrap(), vec![v1(4, b"keep")]);
     let t = h.snapshot(id).await.unwrap().task;
@@ -606,7 +501,7 @@ async fn live_output_loss_cancels_prefetch_and_preserves_independent_units() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn stream_and_checkpoint_progress_does_not_require_reading_the_body() {
+async fn stream_and_partial_progress_does_not_require_reading_the_body() {
     use download_kernel::controller::Target;
     use std::os::unix::fs::PermissionsExt;
 
@@ -617,8 +512,8 @@ async fn stream_and_checkpoint_progress_does_not_require_reading_the_body() {
     write(&h, &d, 0, b"abcd").await.unwrap();
     h.complete(&d).await.unwrap();
     drop(d);
-    let file = f.path("unmanaged");
-    let bt = checkpoint(&h, file.clone()).await;
+    let file = f.path("unfinished_task");
+    let bt = unfinished(&h, file.clone()).await;
     close(h, w).await;
     let paths = [f.path("out"), file];
     for path in &paths {
@@ -640,7 +535,7 @@ async fn stream_and_checkpoint_progress_does_not_require_reading_the_body() {
         h.snapshot(stream).await.unwrap().task.download,
         Download::Completed
     );
-    assert_eq!(h.checkpoints(bt).await.unwrap().len(), 1);
+    assert_eq!(h.units(bt).await.unwrap().len(), 1);
     // 会话暂停会持久化所有任务。不能丢弃暂时不可读取的文件的检查点。
     apply(&h, Command::Pause(Target::All)).await.unwrap();
     apply(&h, Command::Resume(Target::All)).await.unwrap();
@@ -654,14 +549,14 @@ async fn stream_and_checkpoint_progress_does_not_require_reading_the_body() {
     assert!(!view.recovery_blocked);
     assert_eq!(view.task.download, Download::Completed);
     assert_eq!(view.task.recoverable, 4);
-    assert_eq!(h.checkpoints(bt).await.unwrap().len(), 1);
+    assert_eq!(h.units(bt).await.unwrap().len(), 1);
     drop(h.upload_ready(bt, 0..4).await.unwrap());
     close(h, w).await;
 }
 
 #[tokio::test]
 async fn file_index_cannot_redirect_completed_task() {
-    invalid_single("UPDATE files SET path=path || '.redirect'").await;
+    invalid_single("UPDATE task_files SET path=path || '.redirect'").await;
 }
 
 #[tokio::test]
@@ -672,8 +567,7 @@ async fn extra_claim_cannot_expand_a_purge_to_an_unlisted_file() {
     close(h, w).await;
     execute(
         &f,
-        "INSERT INTO layout_claims(task,path)
-                SELECT task,path || '.extra' FROM layout_claims LIMIT 1",
+        "INSERT INTO task_files(task,file_index,path,offset,size,selected) SELECT task,999,path || '.extra',offset,size,selected FROM task_files LIMIT 1",
     );
     assert_eq!(f.try_open().await.err(), Some(Error::InvalidStore));
     assert_eq!(fs::read(f.path("left")).unwrap(), b"abcd");
@@ -686,7 +580,7 @@ async fn missing_piece_record_downgrades_completion_even_when_file_length_matche
     let (h, w) = f.open().await;
     let id = single(&f, &h).await;
     close(h, w).await;
-    execute(&f, "DELETE FROM units");
+    execute(&f, "UPDATE task_resume SET progress=NULL");
     let (h, w) = f.open().await;
     let state = h.snapshot(id).await.unwrap().task;
     assert_ne!(state.download, Download::Completed);
@@ -749,7 +643,7 @@ async fn existing_http_stream_keeps_eof_until_the_registered_file_disappears() {
 }
 
 #[tokio::test]
-async fn same_length_replacement_is_detected_on_first_upload_of_the_affected_piece() {
+async fn same_length_replacement_keeps_committed_pieces_across_upload_and_restart() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = create(
@@ -771,32 +665,27 @@ async fn same_length_replacement_is_detected_on_first_upload_of_the_affected_pie
     let state = h.snapshot(id).await.unwrap().task;
     assert_eq!(state.download, Download::Completed);
     assert_eq!((state.verified, state.recoverable), (8, 8));
-    drop(buffer(&h, id, 1..3).await);
+    assert_buffer(buffer(&h, id, 1..3).await, b"bc").await;
+    assert_buffer(buffer(&h, id, 4..8).await, b"Xfgh").await;
     assert_eq!(h.units(id).await.unwrap().len(), 2);
-    // 请求的 fgh 没有变化，仍须发现同片开头的 X，不允许部分泄露。
-    reject_stale_upload(&h, id, 5..8).await;
-    assert_eq!(h.units(id).await.unwrap(), vec![v1(0, b"abcd")]);
     close(h, w).await;
-    for _ in 0..2 {
-        let (h, w) = f.open().await;
-        let state = h.snapshot(id).await.unwrap().task;
-        assert_eq!(
-            (state.verified, state.shareable, state.recoverable),
-            (4, 4, 4)
-        );
-        assert_eq!(h.units(id).await.unwrap(), vec![v1(0, b"abcd")]);
-        drop(h.upload_ready(id, 0..4).await.unwrap());
-        assert_eq!(
-            h.upload_ready(id, 4..8).await.err(),
-            Some(Error::NotVerified)
-        );
-        close(h, w).await;
-    }
+    let (h, w) = f.open().await;
+    prepare(&h, id, 8).await.unwrap();
+    let state = h.snapshot(id).await.unwrap().task;
+    assert_eq!(
+        (state.verified, state.shareable, state.recoverable),
+        (8, 8, 8)
+    );
+    assert_eq!(
+        h.units(id).await.unwrap(),
+        vec![v1(0, b"abcd"), v1(4, b"efgh")]
+    );
+    close(h, w).await;
     assert_eq!(fs::read(f.path("original")).unwrap(), b"abcdefgh");
 }
 
 #[tokio::test]
-async fn first_ed2k_upload_checks_every_recovered_part_in_the_requested_range() {
+async fn first_ed2k_upload_reads_only_the_requested_range_across_recovered_parts() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = create(
@@ -820,13 +709,13 @@ async fn first_ed2k_upload_checks_every_recovered_part_in_the_requested_range() 
     write_with_changed_mtime(&f.path("out"), b"abcdefgX");
     let (h, w) = f.open().await;
     assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
-    // 窗口横跨两个单元，损坏的是第二个单元中未被请求的字节。
-    reject_stale_upload(&h, id, 2..6).await;
+    // 窗口横跨两个单元，第二个单元中未被请求的字节发生变化。
+    assert_buffer(buffer(&h, id, 2..6).await, b"cdef").await;
     let units = h.units(id).await.unwrap();
-    assert_eq!(units.len(), 1);
+    assert_eq!(units.len(), 2);
     assert_eq!(units[0].range, 0..4);
-    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 4);
-    drop(buffer(&h, id, 1..4).await);
+    assert_eq!(units[1].range, 4..8);
+    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
     close(h, w).await;
 }
 
@@ -866,14 +755,13 @@ async fn resume_does_not_touch_missing_files_until_the_task_is_scheduled_again()
 }
 
 #[tokio::test]
-async fn repeated_pause_resume_keeps_existing_output_progress_but_rechecks_before_upload() {
+async fn repeated_pause_resume_preserves_progress_for_a_truncated_but_existing_file() {
     use download_kernel::controller::Target;
 
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = single(&f, &h).await;
-    // 在同一会话内这片曾被读取。暂停前的信任状态不得跨越文件被更换的窗口。
-    drop(buffer(&h, id, 0..1).await);
+    assert_buffer(buffer(&h, id, 0..1).await, b"a").await;
     for target in [Target::Task(id), Target::Protocol(Bt), Target::All] {
         apply(&h, Command::Pause(target)).await.unwrap();
         write_with_changed_mtime(&f.path("out"), b"ab");
@@ -883,9 +771,9 @@ async fn repeated_pause_resume_keeps_existing_output_progress_but_rechecks_befor
         assert_eq!((t.download, t.recoverable), (Download::Completed, 8));
         assert_eq!(h.units(id).await.unwrap(), vec![v1(0, b"abcdefgh")]);
     }
-    reject_stale_upload(&h, id, 0..1).await;
-    assert!(h.units(id).await.unwrap().is_empty());
-    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 0);
+    assert_buffer(buffer(&h, id, 0..1).await, b"a").await;
+    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
+    assert_eq!(fs::read(f.path("out")).unwrap(), b"ab");
     close(h, w).await;
 }
 

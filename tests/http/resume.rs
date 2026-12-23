@@ -23,10 +23,10 @@ async fn resume(f: &Fixture, id: TaskId) {
         .await
         .unwrap();
 }
-async fn prefix(f: &Fixture, id: TaskId, expected: u64) {
+async fn wait_written(f: &Fixture, id: TaskId, expected: u64) {
     timeout(TIME, async {
         loop {
-            if f.h.snapshot(id).await.unwrap().task.recoverable == expected {
+            if f.h.snapshot(id).await.unwrap().task.written == expected {
                 break;
             }
             tokio::task::yield_now().await;
@@ -56,7 +56,7 @@ async fn pause_drains_socket_and_restart_resumes_from_verified_prefix() {
     let addr = url.clone();
     let transfer =
         tokio::spawn(async move { client.run(&h, id, &addr, DISK, Instant::now() + TIME).await });
-    prefix(&f, id, 8).await;
+    wait_written(&f, id, 8).await;
     assert_eq!(
         run(&c, &f, id, &url).await,
         Err(HttpError::Kernel(Error::Busy))
@@ -85,6 +85,40 @@ async fn pause_drains_socket_and_restart_resumes_from_verified_prefix() {
 }
 
 #[tokio::test]
+async fn pause_syncs_short_writes_even_in_the_middle_of_a_window() {
+    let f = Fixture::new().await;
+    let c = client();
+    let (listener, addr) = listen().await;
+    let url = format!("http://{addr}/data");
+    let id = f.add(&c, &url).await;
+    let transfer = run_job(&f, &c, id, &url);
+    let (mut socket, _) = timeout(TIME, listener.accept()).await.unwrap().unwrap();
+    exchange(
+        &mut socket,
+        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"v1\"\r\n\r\nabcdef",
+    )
+    .await;
+
+    // 进度已包含最后两字节，未达到刷盘阈值，暂停前仍不能作为断点。
+    wait_written(&f, id, 6).await;
+    assert_eq!(f.bytes(), b"abcdef");
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 0);
+    pause(&f, id).await;
+    assert_eq!(transfer.await.unwrap(), Err(HttpError::Cancelled));
+    assert_eq!(f.h.snapshot(id).await.unwrap().task.recoverable, 6);
+    drop(socket);
+
+    resume(&f, id).await;
+    let transfer = run_job(&f, &c, id, &url);
+    let (socket, _) = timeout(TIME, listener.accept()).await.unwrap().unwrap();
+    let head = exchange(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-7/8\r\nContent-Length: 2\r\nETag: \"v1\"\r\n\r\ngh").await;
+    assert!(head.contains("Range: bytes=6-\r\nIf-Range: \"v1\""));
+    transfer.await.unwrap().unwrap();
+    assert_eq!(f.bytes(), b"abcdefgh");
+    f.close().await;
+}
+
+#[tokio::test]
 async fn ignored_range_commits_revocation_before_replacing_shorter_representation() {
     let f = Fixture::new().await;
     let (url, job) = server(vec![
@@ -95,7 +129,7 @@ async fn ignored_range_commits_revocation_before_replacing_shorter_representatio
     let c = client();
     let id = f.add(&c, &url).await;
     assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
-    assert_eq!(f.h.units(id).await.unwrap().len(), 2);
+    assert_eq!(f.h.units(id).await.unwrap()[0].range, 0..8);
     run(&c, &f, id, &url).await.unwrap();
     assert!(job.await.unwrap()[1].contains("Range: bytes=8-"));
     assert_eq!(f.bytes(), b"12345");
@@ -174,6 +208,32 @@ async fn unsatisfied_range_retries_once_without_conditions() {
     assert!(requests[1].contains("If-Range:"));
     assert!(!requests[2].contains("Range:"));
     assert_eq!(f.bytes(), b"new");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn previous_single_prefix_layout_can_still_finish_without_restarting_from_zero() {
+    let (url, job) = server(vec![PARTIAL, REST]).await;
+    let f = Fixture::new().await;
+    let c = client();
+    let id = f.add(&c, &url).await;
+    assert_eq!(run(&c, &f, id, &url).await, Err(HttpError::Incomplete));
+    // 早期任务只把连续 Unit 数组写入 task_resume.progress，没有固定的分片信息。
+    let legacy = serde_json::to_vec(&f.h.units(id).await.unwrap()).unwrap();
+    let dir = f.close().await;
+    let db = rusqlite::Connection::open(dir.path().join("kernel.db")).unwrap();
+    db.execute("UPDATE task_resume SET progress = ?1", [legacy])
+        .unwrap();
+    drop(db);
+
+    let f = Fixture::open(dir).await;
+    let pieces = f.h.http_pieces(id).await.unwrap();
+    assert_eq!(pieces.len(), 1);
+    let p = &pieces[0];
+    assert_eq!((p.start, p.end, p.next, p.written), (0, 12, 8, 8));
+    run(&c, &f, id, &url).await.unwrap();
+    assert!(job.await.unwrap()[1].contains("Range: bytes=8-\r\nIf-Range: \"v1\""));
+    assert_eq!(f.bytes(), b"abcdefghijkl");
     f.close().await;
 }
 
@@ -322,7 +382,7 @@ async fn reset_transaction_failure_preserves_verified_data_and_old_checkpoint() 
     let dir = f.close().await;
     let path = dir.path().join("kernel.db");
     rusqlite::Connection::open(&path).unwrap().execute_batch(
-        "CREATE TRIGGER fail_reset BEFORE DELETE ON units BEGIN SELECT RAISE(ABORT, 'failed reset'); END;"
+        "CREATE TRIGGER fail_reset BEFORE UPDATE OF progress ON task_resume WHEN NEW.progress IS NULL BEGIN SELECT RAISE(ABORT, 'failed reset'); END;"
     ).unwrap();
     let f = Fixture::open(dir).await;
     assert_eq!(

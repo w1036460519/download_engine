@@ -44,6 +44,8 @@ impl Registry {
         let mut book = shared.book.lock().unwrap();
         book.revision = book.revision.wrapping_add(1);
         book.done.fill(false);
+        // 文件缺失导致布局重新准备时，旧文件里的半片也不能再接力。
+        book.prefixes.clear();
         for range in ranges {
             if range.start.is_multiple_of(PART_SIZE)
                 && range.end == range.start.saturating_add(PART_SIZE).min(size)
@@ -73,11 +75,12 @@ struct Shared {
 }
 
 struct Book {
-    revision: u64, // 磁盘复核换代后，旧连接尚未处理的提交回执不能重新置位。
+    revision: u64, // 恢复时修正了进度，旧连接的提交回执不能重新置位。
     sources: Vec<SocketAddr>,
     parts: Option<Arc<[Hash]>>,
     done: Vec<bool>,
     busy: HashSet<usize>,
+    prefixes: HashMap<usize, u64>, // 未完成片中已写完的连续 Block 末尾，仅在本次运行中交接
     peers: HashMap<Source, (PeerState, IdentState)>,
 }
 
@@ -169,10 +172,11 @@ impl Link {
                 parts: None,
                 done: vec![false; file.parts()],
                 busy: HashSet::new(),
+                prefixes: HashMap::new(),
                 peers: HashMap::new(),
             }),
         });
-        // 复核引起代次变化时，不能让较早的断点快照覆盖最新位图。
+        // 恢复引起代次变化时，不能让较早的断点快照覆盖最新位图。
         let revision = shared.book.lock().unwrap().revision;
         let units = h.units(id).await?;
         let mut recovered = Vec::new();
@@ -351,6 +355,7 @@ impl Task {
             revision: b.revision,
             shared: self.shared.clone(),
             index: i,
+            offset: b.prefixes.remove(&i).unwrap_or(self.file.span(i).start),
             expected,
         })
     }
@@ -410,11 +415,23 @@ impl Drop for Peer {
 pub(super) struct Part {
     revision: u64,
     pub index: usize,
+    pub offset: u64,
     pub expected: Hash,
     shared: Arc<Registered<Shared>>,
 }
 impl Part {
-    pub fn verified(self) -> bool {
+    /// 网络中断时先交还完整 Block 的位置。最后一个磁盘作业释放本片后才允许重新领取。
+    pub fn remember(&self, end: u64) {
+        if end <= self.index as u64 * PART_SIZE {
+            return;
+        }
+        let mut b = self.shared.book.lock().unwrap();
+        if self.revision == b.revision && !b.done[self.index] {
+            b.prefixes.insert(self.index, end);
+        }
+    }
+
+    pub fn verified(&self) -> bool {
         let mut b = self.shared.book.lock().unwrap();
         if b.revision != self.revision {
             return false;

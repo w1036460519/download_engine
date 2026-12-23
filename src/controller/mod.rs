@@ -7,7 +7,9 @@ pub use catalog::BtOutputs;
 mod diagnostics;
 mod lookup;
 mod management;
+pub(crate) mod metrics;
 pub use diagnostics::{LimitView, SavedLimit, SessionView, TrafficView};
+pub use metrics::{SpeedSample, TaskMetrics};
 mod operation;
 pub use disk::UploadBuffer;
 pub use management::Management;
@@ -16,7 +18,6 @@ mod scheduler;
 mod worker;
 
 use crate::network::{ChannelLease, Network, NetworkError, Source, SourceSpec};
-use crate::storage::{Checkpoint, Synced};
 pub use operation::{OperationId, Phase, Receipt};
 pub use scheduler::Lease;
 pub(crate) use scheduler::Probe;
@@ -68,6 +69,11 @@ pub struct TaskInput {
     pub policy: Option<SharePolicy>,
 }
 
+impl TaskInput {
+    /// 宿主在替换旧任务前也要检查序列化后的大小，避免删除之后才被存储层拒绝。
+    pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+}
+
 /// 所有变更命令按目标串行。命令内使用永不复用的任务实例号。
 #[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Command {
@@ -103,11 +109,11 @@ pub enum Command {
     },
     Pause(Target),
     Resume(Target),
+    /// 更改 BT 输出位置时移除旧实例，保留整片，供新实例按元数据复核。
+    ReplaceBt(TaskId),
     Remove(TaskId), // 移除任务及断点，保留用户文件
     /// 移除任务并尽力清理登记的普通文件。文件删除失败只写日志，不阻止移除任务。
     Purge(TaskId),
-    /// 等待所有读写退出，将已同步完整的单文件发布到未占用的绝对路径。
-    Finalize(TaskId, std::path::PathBuf),
     /// 全局分享许可，关闭时撤销所有上传，不改变单任务手动停止和分享策略。
     GlobalSharing(bool),
     Sharing(TaskId, bool),
@@ -177,7 +183,7 @@ pub(crate) trait PublicationIndex: Send + Sync {
 
 enum Message {
     PrepareTask(TaskId, Reply<()>),
-    TrackerResume(TaskId, Option<Vec<u8>>, Reply<Option<Vec<u8>>>),
+    TaskResume(TaskId, Option<Vec<u8>>, Reply<Option<Vec<u8>>>),
     ServerLease(
         std::sync::Weak<dyn PublicationIndex>,
         Reply<Result<crate::network::ServerLease, NetworkError>>,
@@ -207,7 +213,9 @@ enum Message {
     ),
     Ed2kHashes(TaskId, Option<Vec<u8>>, Reply<Option<Vec<u8>>>),
     HttpProbe(TaskId, String, Reply<Probe>),
-    HttpBody(Lease, u64, Option<u64>, Reply<()>),
+    HttpBody(Lease, bool, Option<u64>, Reply<()>),
+    HttpLayout(TaskId, Reply<Option<crate::http::HttpLayout>>),
+    HttpCheckpoint(Lease, Reply<()>),
     Register(
         TaskId,
         SourcePhase,
@@ -222,12 +230,12 @@ enum Message {
         Reply<Result<ChannelLease, NetworkError>>,
     ),
     Unit(Lease, Box<crate::storage::Unit>, Reply<()>),
-    Units(TaskId, Reply<Vec<crate::storage::Unit>>),
-    Changed(Lease, Reply<()>),
+    Units(TaskId, Reply<crate::storage::RestoredUnits>),
     End(Lease, Option<crate::storage::StreamEnd>, Reply<()>),
     Online(bool, Reply<()>),
+    GetConfig(String, Reply<Option<Vec<u8>>>),
+    SetConfig(String, Option<Vec<u8>>, Reply<()>),
     TaskInputs(Option<TaskId>, Reply<Vec<(TaskId, Vec<u8>)>>),
-    ResumePending(Reply<Vec<Receipt>>),
     Submit(
         Command,
         Option<Box<crate::bt::catalog::Import>>,
@@ -238,23 +246,17 @@ enum Message {
     RememberMetadata(TaskId, Arc<[u8]>, Reply<()>),
     RegisterDirectories(TaskId, Vec<std::path::PathBuf>, Reply<()>),
     FindImport(String, Reply<Option<TaskId>>),
+    FindBtHash(crate::bt::catalog::Hashes, Reply<Option<TaskId>>),
     BtOutputs(TaskId, Reply<BtOutputs>),
     RestoreImport(
         TaskId,
         String,
         Reply<(crate::bt::catalog::Exchange, Vec<u8>)>,
     ),
-    Checkpoint(Lease, Box<Synced>, Reply<()>),
-    Checkpoints(TaskId, Reply<Vec<Checkpoint>>),
     Shutdown(Reply<()>),
     Ready(Request),
     Verified(Lease, Range<u64>, Reply<()>),
-    Prepare(Lease, Reply<crate::storage::Verification>),
-    Complete(
-        Lease,
-        Option<Result<crate::storage::CheckedFile, Error>>,
-        Reply<()>,
-    ),
+    Complete(Lease, Reply<()>),
     Close,
 }
 
@@ -323,12 +325,13 @@ impl EngineHandle {
     pub(crate) async fn dht_lease(&self) -> Result<crate::network::DhtLease, NetworkError> {
         self.call(Message::DhtLease).await?
     }
-    pub(crate) async fn tracker_resume(
+    /// 传入 None 读取任务恢复快照，传入 Some 整体替换。当前仅 BT 驱动使用。
+    pub(crate) async fn task_resume(
         &self,
         id: TaskId,
         data: Option<Vec<u8>>,
     ) -> Result<Option<Vec<u8>>, Error> {
-        self.call(|tx| Message::TrackerResume(id, data, tx)).await
+        self.call(|tx| Message::TaskResume(id, data, tx)).await
     }
 
     pub(crate) async fn discover(
@@ -400,6 +403,22 @@ impl EngineHandle {
     pub async fn http_output(&self, id: TaskId) -> Result<std::path::PathBuf, Error> {
         self.call(|tx| Message::SingleOutput(id, Protocol::Http, tx))
             .await
+    }
+
+    pub(crate) async fn http_layout(
+        &self,
+        id: TaskId,
+    ) -> Result<Option<crate::http::HttpLayout>, Error> {
+        self.call(|tx| Message::HttpLayout(id, tx)).await
+    }
+
+    /// 仅复制 HTTP 各片的游标，不读取文件或查询数据库。
+    pub async fn http_pieces(&self, id: TaskId) -> Result<Vec<crate::http::HttpPiece>, Error> {
+        Ok(self
+            .http_layout(id)
+            .await?
+            .map(|l| l.pieces)
+            .unwrap_or_default())
     }
 
     /// 取得共享限速器，原地更新速率不会中断其他任务。
@@ -482,79 +501,12 @@ impl EngineHandle {
             .await
     }
 
-    /// 同步一段经过协议验证的数据，并原子提交文件路径、摘要和恢复证据。
-    /// 只接受本引擎的下载句柄。内存模式返回 Unsupported，内容变化返回 FileChanged。
-    /// 在阻塞线程中持有运行句柄，即使调用方取消，暂停回执仍会等待文件使用结束。
-    pub async fn checkpoint(&self, lease: &Lease, block: Checkpoint) -> Result<(), Error> {
-        if lease.run.managed.is_some() {
-            return Err(Error::Unsupported);
-        }
-        let (slots, database) = self.sync.clone().ok_or(Error::Unsupported)?;
-        if !lease.belongs_to(&self.pool) {
-            return Err(Error::Stale);
-        }
-        let (_, direction) = lease.run.validate_range(&block.range)?;
-        if direction != crate::Direction::Download || lease.is_cancelled() {
-            return Err(Error::Stale);
-        }
-        block.evidence.protocol()?;
-        let permit = tokio::select! {
-            p = slots.acquire_owned()=>p.map_err(|_|Error::Closed)?,
-            _ = lease.cancelled()=>return Err(Error::Stale),
-        };
-        let guard = lease.clone();
-        let synced = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            if guard.is_cancelled() {
-                return Err(Error::Stale);
-            }
-            let result = crate::storage::with_task(guard.run.task_id(), || block.sync(&database));
-            drop(guard);
-            result
-        })
-        .await
-        .map_err(|_| Error::Storage)??;
-        self.call(|tx| Message::Checkpoint(lease.clone(), Box::new(synced), tx))
-            .await
-    }
-
-    /// 读取按偏移排序的可靠断点。HTTP 恢复前仍须检查远端表示和强 ETag。
-    pub async fn checkpoints(&self, id: TaskId) -> Result<Vec<Checkpoint>, Error> {
-        self.call(|tx| Message::Checkpoints(id, tx)).await
-    }
-
     /// 校验层确认全部内容后结束下载，保留符合策略的分享。缺片返回 NotVerified。
     pub async fn complete(&self, lease: &Lease) -> Result<(), Error> {
         if lease.run.managed.is_some() {
             return self.finish_layout(lease).await;
         }
-        let checked = if let Some((slots, _)) = &self.sync {
-            let permit = slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| Error::Closed)?;
-            let plan = self
-                .call(|reply| Message::Prepare(lease.clone(), reply))
-                .await?;
-            let guard = lease.clone();
-            let file = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if guard.is_cancelled() {
-                    return Err(Error::Stale);
-                }
-                let result = plan.check();
-                drop(guard);
-                result
-            })
-            .await
-            .map_err(|_| Error::Storage)?;
-            Some(file)
-        } else {
-            None
-        };
-        self.call(|tx| Message::Complete(lease.clone(), checked, tx))
-            .await
+        self.call(|tx| Message::Complete(lease.clone(), tx)).await
     }
 
     /// 等待所有作业退出并补存统计。调用前须让驱动响应取消并释放句柄。

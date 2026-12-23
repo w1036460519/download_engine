@@ -1,8 +1,13 @@
 //! 仅将策略已批准的解析结果登记给 N1。拨号使用固定地址，TLS 仍校验 URL 中的主机名。
 use super::*;
-use crate::network::{
-    Dial, DriverFuture, Endpoint, Failure, Handshake, Path, Route, SourceSpec, Transport,
+use crate::{
+    Bandwidth,
+    network::{
+        ConnectionId, Dial, DriverFuture, Endpoint, Failure, Handshake, Path, Route, SourceSpec,
+        Transport,
+    },
 };
+use std::sync::Mutex;
 
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -18,14 +23,16 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Socket for T {}
 struct Connector {
     tls: Option<(TlsConnector, ServerName<'static>)>,
     approved: Vec<SocketAddr>,
-    pool: Arc<mux::Pool>,
+    // 每个请求新建一个 Connector。握手通过后，当前请求只领取一次自己的连接。
+    connected: Mutex<Option<(ConnectionId, Wire)>>,
     block: usize,
-    streams: usize, // 由同一网络版本确定连接窗口和逻辑流上限
+    budget: Bandwidth,
+    idle: Duration,
 }
 impl Transport for Connector {
-    // HTTPS 在 ALPN 协商后确定实际流数，明文只使用 HTTP/1.1。
+    // HTTP/1.1 和 HTTP/2 均独占连接，网络层也不合并同一站点的在途握手。
     fn exclusive(&self) -> bool {
-        self.tls.is_none()
+        true
     }
 
     fn connect(&self, plan: Dial) -> DriverFuture<'_, Handshake> {
@@ -55,14 +62,19 @@ impl Transport for Connector {
                 }
                 None => (Box::new(stream), false),
             };
-            let streams = self
-                .pool
-                .register(&plan, socket, h2, self.block, self.streams)
-                .await?;
+            let wire = if h2 {
+                mux::open(socket, self.block, self.budget.clone(), self.idle).await?
+            } else {
+                Wire::Http1(wire::Http1::new(socket, self.budget.clone(), self.idle))
+            };
+            if plan.cancel.is_cancelled() {
+                return Err(Failure::Revoked);
+            }
+            *self.connected.lock().unwrap() = Some((plan.connection, wire));
             Ok(Handshake {
                 endpoint: plan.endpoint,
                 node: None,
-                streams,
+                streams: NonZeroUsize::MIN,
             })
         })
     }
@@ -115,7 +127,7 @@ impl Client {
         };
         let endpoint = Endpoint::Http {
             authority: format!("{}:{port}", &url[Position::BeforeHost..Position::AfterHost]),
-            tls: tls.as_ref().map(|_| self.pool.profile),
+            tls: tls.as_ref().map(|_| self.profile),
             credentials: 0,
         };
         let spec = SourceSpec {
@@ -138,20 +150,22 @@ impl Client {
         let connector = Arc::new(Connector {
             tls,
             approved,
-            pool: self.pool.clone(),
+            connected: Mutex::new(None),
             block: self.config.block_size.get(),
-            streams: limits.streams_per_connection,
+            budget: job.h.bandwidth(),
+            idle: self.config.idle_timeout,
         });
         let id = channel.connect(connector.clone(), None).await?;
         if channel.is_cancelled() {
             return Err(HttpError::Cancelled);
         }
-        let wire = self.pool.take(
-            id,
-            &connector.approved,
-            job.h.bandwidth(),
-            self.config.idle_timeout,
-        )?;
+        let (_, wire) = connector
+            .connected
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|(connection, _)| *connection == id)
+            .ok_or(HttpError::Cancelled)?;
         Ok((channel, wire))
     }
 }

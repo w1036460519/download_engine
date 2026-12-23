@@ -191,7 +191,6 @@ impl Bandwidth {
         peer: Option<PeerId>,
         cancel: &Arc<CancellationToken>,
         max: usize,
-        before_io: impl Future<Output = io::Result<()>>,
         operation: impl FnOnce(usize) -> io::Result<TransferReport>,
     ) -> io::Result<usize> {
         let mut ticket = Ticket {
@@ -214,8 +213,6 @@ impl Bandwidth {
             }
             wait_for_turn(ticket.queued.as_ref().unwrap(), cancel, delay).await?;
         }
-        // 排队期间文件可能变动。复核期间不持调度锁，失败、超时和取消均归还预扣量。
-        before_io.await?;
         if cancel.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }

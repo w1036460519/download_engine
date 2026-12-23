@@ -1,21 +1,20 @@
 //! 使用真实的临时 SQLite 库和普通文件，模拟正常退出、突然丢失执行者以及文件替换。
 #[path = "persistence/management.rs"]
 mod management;
+#[path = "persistence/migration.rs"]
+mod migration;
 #[path = "common/pending.rs"]
 mod pending;
-#[path = "persistence/publication.rs"]
-mod publication;
 use download_kernel::{
     Download, EngineHandle, Error, Protocol, Share, SharePolicy, TaskId, TaskKey,
     controller::{Command, Config, OperationId, Outcome, Slots, Target},
-    storage::{Checkpoint, Evidence},
+    storage::{Entry, Evidence, Layout, Unit},
     transfer::{DiskId, WindowConfig},
 };
 use rusqlite::Connection;
-use sha2::{Digest, Sha256};
+use sha1::{Digest, Sha1};
 use std::{
     fs,
-    ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -82,14 +81,44 @@ impl Fixture {
         };
         id
     }
-    fn block(&self, range: Range<u64>) -> Checkpoint {
-        let data = &b"abcdefgh"[range.start as usize..range.end as usize];
-        Checkpoint {
-            path: self.file.clone(),
-            range,
-            sha256: Sha256::digest(data).into(),
-            evidence: Evidence::BtV2 { root: [9; 32] },
-        }
+    /// 走真实文件、校验和恢复流程，普通 Add 只保留任务配置。
+    async fn seed(&self, h: &EngineHandle) -> TaskId {
+        let command = Command::AddLayout {
+            key: TaskKey {
+                protocol: Protocol::Bt,
+                fingerprint: "seed".into(),
+                destination: self.dest.to_str().unwrap().into(),
+            },
+            layout: Layout::Files(vec![Entry::Selected {
+                path: self.dest.clone(),
+                length: 8,
+                share: true,
+            }]),
+            paused: false,
+        };
+        let Outcome::Added(id) = h.submit(command).await.unwrap().wait().await.unwrap() else {
+            panic!("未返回任务编号");
+        };
+        let down = h.download_ready(id).await.unwrap();
+        let data = b"abcdefgh";
+        let mut window = down
+            .try_reserve(DiskId(1), 0..8, Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        window.transfer(data.len(), Ok).await.unwrap();
+        h.write(window, data.to_vec()).await.unwrap();
+        h.verify_unit(
+            &down,
+            Unit {
+                range: 0..8,
+                evidence: Evidence::BtV1 {
+                    piece: Sha1::digest(data).into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        h.complete(&down).await.unwrap();
+        id
     }
 }
 
@@ -110,7 +139,7 @@ async fn crash(w: JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn durable_identity_intent_receipts_and_scopes_survive_restart() {
+async fn restart_retains_task_identity_and_intent_but_not_old_receipts() {
     let f = Fixture::new();
     let (h, w) = f.open().await;
     let bt = f.create(&h, Protocol::Bt).await;
@@ -131,20 +160,16 @@ async fn durable_identity_intent_receipts_and_scopes_survive_restart() {
     let (h, w) = f.open().await;
     assert_eq!(h.task_ids().await.unwrap().len(), 3);
     assert_eq!(
-        h.operation(failed.id()).await.unwrap().wait().await,
-        Err(Error::Unsupported)
+        h.operation(failed.id()).await.err(),
+        Some(Error::UnknownOperation)
     );
     assert_eq!(
         h.retry(pause, Command::Resume(Target::All)).await.err(),
-        Some(Error::Conflict)
+        Some(Error::UnknownOperation)
     );
     assert_eq!(
-        h.retry(pause, Command::Pause(Target::All))
-            .await
-            .unwrap()
-            .wait()
-            .await,
-        Ok(Outcome::Applied)
+        h.retry(pause, Command::Pause(Target::All)).await.err(),
+        Some(Error::UnknownOperation)
     );
     assert_eq!(bt, f.create(&h, Protocol::Bt).await);
     let view = h.snapshot(bt).await.unwrap();
@@ -163,237 +188,82 @@ async fn durable_identity_intent_receipts_and_scopes_survive_restart() {
 }
 
 #[tokio::test]
-async fn unexpected_exit_recovers_only_synced_verified_ranges() {
-    let f = Fixture::new();
-    let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Bt).await;
-    let d = h.download_ready(id).await.unwrap();
-    h.verified(&d, 0..8).await.unwrap();
-    let block = f.block(4..8);
-    h.checkpoint(&d, block.clone()).await.unwrap();
-    h.checkpoint(&d, block.clone()).await.unwrap();
-    assert_eq!(h.checkpoint(&d, f.block(1..7)).await, Err(Error::Conflict));
-    assert_eq!(h.complete(&d).await, Err(Error::NotVerified));
-    let view = h.snapshot(id).await.unwrap().task;
-    assert_eq!((view.verified, view.recoverable), (8, 4));
-    crash(w).await;
-    assert!(d.is_cancelled());
-    let (h, w) = f.open().await;
-    assert_eq!(h.checkpoint(&d, f.block(0..4)).await, Err(Error::Stale));
-    let view = h.snapshot(id).await.unwrap().task;
-    assert_eq!((view.verified, view.recoverable), (4, 4));
-    assert_eq!(h.checkpoints(id).await.unwrap(), vec![block]);
-    assert_eq!(
-        h.upload_ready(id, 0..4).await.err(),
-        Some(Error::NotVerified)
-    );
-    drop(h.upload_ready(id, 4..8).await.unwrap());
-    shutdown(h, w).await;
-}
-
-#[tokio::test]
-async fn existing_checkpoint_file_keeps_the_saved_ranges_without_reading_contents() {
-    let f = Fixture::new();
-    let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Bt).await;
-    let d = h.download_ready(id).await.unwrap();
-    h.checkpoint(&d, f.block(0..4)).await.unwrap();
-    h.checkpoint(&d, f.block(4..8)).await.unwrap();
-    h.complete(&d).await.unwrap();
-    drop(d);
-    shutdown(h, w).await;
-    // 同路径内容变化、截短或变长均不作为恢复阶段撤销进度的依据。
-    for changed in [b"ABCDefgh".as_slice(), b"ab", b"abcdefgh_extra"] {
-        fs::write(&f.file, changed).unwrap();
-        let (h, w) = f.open().await;
-        let view = h.snapshot(id).await.unwrap().task;
-        assert_eq!((view.download, view.recoverable), (Download::Completed, 8));
-        h.management().prepare_task(id).await.unwrap();
-        let prepared = h.snapshot(id).await.unwrap().task;
-        assert_eq!(
-            (prepared.download, prepared.recoverable),
-            (Download::Completed, 8)
-        );
-        assert_eq!(
-            h.checkpoints(id).await.unwrap(),
-            vec![f.block(0..4), f.block(4..8)]
-        );
-        assert_eq!(fs::read(&f.file).unwrap(), changed);
-        shutdown(h, w).await;
-    }
-}
-
-#[tokio::test]
-async fn missing_checkpoint_file_is_forgotten_only_if_still_missing_at_dispatch() {
-    let f = Fixture::new();
-    let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Bt).await;
-    let d = h.download_ready(id).await.unwrap();
-    h.checkpoint(&d, f.block(0..8)).await.unwrap();
-    h.complete(&d).await.unwrap();
-    drop(d);
-    shutdown(h, w).await;
-    fs::rename(&f.file, &f.dest).unwrap();
-
-    // 启动与读取任务列表不得清除断点，也不应创建占位文件。
-    let (h, w) = f.open().await;
-    assert_eq!(h.management().list().await.unwrap().len(), 1);
-    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
-    assert!(!f.file.exists());
-    shutdown(h, w).await;
-
-    // 文件在调度前重新出现时应按调度时的状态处理。
-    let (h, w) = f.open().await;
-    fs::rename(&f.dest, &f.file).unwrap();
-    h.management().prepare_task(id).await.unwrap();
-    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
-    assert_eq!(h.checkpoints(id).await.unwrap(), vec![f.block(0..8)]);
-    shutdown(h, w).await;
-
-    // 在启动后才移走文件，请求上传时也必须经过调度准备并撤销所有关联区间。
-    let (h, w) = f.open().await;
-    fs::rename(&f.file, &f.dest).unwrap();
-    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
-    assert_eq!(
-        h.upload_ready(id, 0..4).await.err(),
-        Some(Error::NotVerified)
-    );
-    assert!(h.checkpoints(id).await.unwrap().is_empty());
-    let view = h.snapshot(id).await.unwrap().task;
-    assert_eq!(
-        (view.download, view.recoverable, view.shareable),
-        (Download::Queued, 0, 0)
-    );
-    shutdown(h, w).await;
-
-    // 已撤销的位图不能因文件重新出现而自动恢复。
-    fs::rename(&f.dest, &f.file).unwrap();
-    let (h, w) = f.open().await;
-    h.management().prepare_task(id).await.unwrap();
-    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 0);
-    assert!(h.checkpoints(id).await.unwrap().is_empty());
-    shutdown(h, w).await;
-}
-
-#[tokio::test]
-async fn accepted_delete_is_replayed_before_admission_and_never_removes_user_files() {
-    let f = Fixture::new();
-    let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Bt).await;
-    let d = h.download_ready(id).await.unwrap();
-    h.checkpoint(&d, f.block(0..8)).await.unwrap();
-    let delete = h.submit(Command::Remove(id)).await.unwrap();
-    d.cancelled().await;
-    assert!(h.snapshot(id).await.unwrap().task.deleting);
-    crash(w).await;
-    drop(d);
-    let (h, w) = f.open().await;
-    assert!(h.task_ids().await.unwrap().is_empty());
-    let fresh = f.create(&h, Protocol::Bt).await;
-    assert_ne!(id, fresh);
-    h.retry(delete.id(), Command::Remove(id))
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    assert_eq!(h.task_ids().await.unwrap(), vec![fresh]);
-    assert_eq!(h.snapshot(fresh).await.unwrap().task.recoverable, 0);
-    assert_eq!(fs::read(&f.file).unwrap(), b"abcdefgh");
-    shutdown(h, w).await;
-    let db = Connection::open(&f.db).unwrap();
-    for table in ["files", "checkpoints", "pending_fs"] {
-        assert_eq!(
-            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
-    }
-}
-
-#[tokio::test]
-async fn interrupted_purge_waits_for_scheduling_and_finishes_without_an_operation_lookup() {
+async fn restart_never_turns_memory_only_verification_into_upload_permission() {
     let f = Fixture::new();
     let (h, w) = f.open().await;
     let id = f.create(&h, Protocol::Bt).await;
     let lease = h.download_ready(id).await.unwrap();
-    h.checkpoint(&lease, f.block(0..8)).await.unwrap();
-    let purge = h.submit(Command::Purge(id)).await.unwrap();
-    lease.cancelled().await;
-    // 等待清理意图的事务提交。持有 lease 阻止清理真正开始。
-    assert!(h.snapshot(id).await.unwrap().task.deleting);
-    crash(w).await;
+    h.verified(&lease, 0..8).await.unwrap();
+    assert_eq!(h.snapshot(id).await.unwrap().task.shareable, 8);
     drop(lease);
-    let (h, w) = f.open().await;
-    assert!(h.snapshot(id).await.unwrap().task.deleting);
-    assert_eq!(h.task_ids().await.unwrap(), vec![id]);
     shutdown(h, w).await;
-    assert_eq!(fs::read(&f.file).unwrap(), b"abcdefgh");
     let (h, w) = f.open().await;
-    assert_eq!(fs::read(&f.file).unwrap(), b"abcdefgh");
-    h.management().resume_pending().await.unwrap();
-    assert!(!f.file.exists());
-    h.operation(purge.id()).await.unwrap().wait().await.unwrap();
-    assert!(h.task_ids().await.unwrap().is_empty());
+    let state = h.snapshot(id).await.unwrap().task;
+    assert_eq!(
+        (state.verified, state.recoverable, state.shareable),
+        (0, 0, 0)
+    );
     shutdown(h, w).await;
 }
 
 #[tokio::test]
-async fn finalization_drains_readers_and_never_overwrites_an_existing_file() {
-    let f = Fixture::new();
-    let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Bt).await;
-    let d = h.download_ready(id).await.unwrap();
-    h.checkpoint(&d, f.block(0..8)).await.unwrap();
-    let u = h.upload_ready(id, 0..4).await.unwrap();
-    fs::write(&f.dest, b"other").unwrap();
-    let rename = Command::Finalize(id, f.dest.clone());
-    let r = h.submit(rename.clone()).await.unwrap();
-    d.cancelled().await;
-    u.cancelled().await;
-    assert!(f.file.exists());
-    drop((d, u));
-    assert_eq!(r.wait().await, Err(Error::Conflict));
-    assert_eq!(fs::read(&f.dest).unwrap(), b"other");
-    fs::rename(&f.dest, f.dest.with_extension("bak")).unwrap();
-    let op = apply(&h, rename.clone()).await;
-    assert!(!f.file.exists());
-    assert_eq!(fs::read(&f.dest).unwrap(), b"abcdefgh");
-    shutdown(h, w).await;
-    let (h, w) = f.open().await;
-    h.retry(op, rename).await.unwrap().wait().await.unwrap();
-    assert_eq!(
-        h.snapshot(id).await.unwrap().task.download,
-        Download::Completed
-    );
-    assert_eq!(h.checkpoints(id).await.unwrap()[0].path, f.dest);
-    drop(h.upload_ready(id, 0..8).await.unwrap());
-    shutdown(h, w).await;
+async fn interrupted_removal_is_not_replayed_on_reopen() {
+    for purge in [false, true] {
+        let f = Fixture::new();
+        let (h, w) = f.open().await;
+        let id = f.seed(&h).await;
+        let lease = h.upload_ready(id, 0..4).await.unwrap();
+        let cmd = if purge {
+            Command::Purge(id)
+        } else {
+            Command::Remove(id)
+        };
+        let receipt = h.submit(cmd.clone()).await.unwrap();
+        lease.cancelled().await;
+        // 阻止删除越过等待凭证释放的阶段，模拟操作已受理但尚未提交时退出。
+        assert!(h.snapshot(id).await.unwrap().task.deleting);
+        crash(w).await;
+        drop((h, lease));
+        let (h, w) = f.open().await;
+        let state = h.snapshot(id).await.unwrap().task;
+        assert!(!state.deleting);
+        assert_eq!(state.recoverable, 8);
+        assert_eq!(
+            h.retry(receipt.id(), cmd.clone()).await.err(),
+            Some(Error::UnknownOperation)
+        );
+        assert_eq!(fs::read(&f.dest).unwrap(), b"abcdefgh");
+        apply(&h, cmd).await;
+        shutdown(h, w).await;
+        assert_eq!(f.dest.exists(), !purge);
+        assert_eq!(fs::read(&f.file).unwrap(), b"abcdefgh");
+        let db = Connection::open(&f.db).unwrap();
+        for table in ["tasks", "task_files", "task_resume"] {
+            let count: i64 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+    }
 }
 
 #[tokio::test]
 async fn completed_share_ratio_and_uploaded_bytes_are_not_reset() {
     let f = Fixture::new();
     let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Ed2k).await;
-    let d = h.download_ready(id).await.unwrap();
-    let mut block = f.block(0..8);
-    block.evidence = Evidence::Ed2k { part: [3; 16] };
-    h.checkpoint(&d, block).await.unwrap();
-    h.complete(&d).await.unwrap();
-    drop(d);
+    let id = f.seed(&h).await;
     apply(
         &h,
         Command::Policy(id, SharePolicy::Ratio(1.try_into().unwrap())),
     )
     .await;
     let up = h.upload_ready(id, 0..8).await.unwrap();
-    let mut req = up
+    let req = up
         .try_reserve(DiskId(1), 0..8, Instant::now() + Duration::from_secs(10))
         .unwrap();
-    req.transfer(8, Ok).await.unwrap();
-    drop((up, req));
+    let mut buffer = h.read_upload(req).await.unwrap();
+    buffer.send(|bytes| Ok(bytes.len())).await.unwrap();
+    drop((up, buffer));
     shutdown(h, w).await;
     let (h, w) = f.open().await;
     let view = h.snapshot(id).await.unwrap().task;
@@ -436,160 +306,31 @@ async fn database_ownership_and_format_are_checked_before_use() {
 }
 
 #[tokio::test]
-async fn rejected_checkpoint_keeps_prior_transaction_and_does_not_publish_progress() {
+async fn completed_task_recovers_only_while_the_output_is_present() {
     let f = Fixture::new();
     let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Bt).await;
-    let d = h.download_ready(id).await.unwrap();
-    h.checkpoint(&d, f.block(0..4)).await.unwrap();
-    drop(d);
-    shutdown(h, w).await;
-    Connection::open(&f.db)
-        .unwrap()
-        .execute_batch(
-            "CREATE TRIGGER fail_sync BEFORE INSERT ON checkpoints
-         BEGIN SELECT RAISE(ABORT,'simulate full disk'); END;",
-        )
-        .unwrap();
-    let (h, w) = f.open().await;
-    let d = h.download_ready(id).await.unwrap();
-    assert_eq!(h.checkpoint(&d, f.block(4..8)).await, Err(Error::Storage));
-    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 4);
-    drop(d);
+    let id = f.seed(&h).await;
     shutdown(h, w).await;
     let (h, w) = f.open().await;
-    assert_eq!(h.checkpoints(id).await.unwrap(), vec![f.block(0..4)]);
-    shutdown(h, w).await;
-}
-
-#[tokio::test]
-async fn unfinished_result_transaction_is_recovered_with_same_operation_id() {
-    let f = Fixture::new();
-    let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Bt).await;
-    shutdown(h, w).await;
-    Connection::open(&f.db)
-        .unwrap()
-        .execute_batch(
-            "CREATE TRIGGER fail_result BEFORE UPDATE ON operations
-         BEGIN SELECT RAISE(ABORT,'simulate failed commit'); END;",
-        )
-        .unwrap();
-    let (h, w) = f.open().await;
-    let cmd = Command::Pause(Target::Task(id));
-    let r = h.submit(cmd.clone()).await.unwrap();
-    assert_eq!(r.wait().await, Err(Error::Storage));
-    w.await.unwrap();
+    let state = h.snapshot(id).await.unwrap().task;
     assert_eq!(
-        r.phase(),
-        download_kernel::controller::Phase::Unconfirmed(Error::Storage)
+        (state.download, state.recoverable),
+        (Download::Completed, 8)
     );
-    {
-        let db = Connection::open(&f.db).unwrap();
-        let saved: Vec<u8> = db
-            .query_row("SELECT state FROM tasks", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&saved).unwrap()["paused"],
-            false
-        );
-        db.execute_batch("DROP TRIGGER fail_result").unwrap();
-    }
-    let (h, w) = f.open().await;
-    assert!(h.snapshot(id).await.unwrap().task.paused);
-    assert_eq!(
-        h.retry(r.id(), cmd).await.unwrap().wait().await,
-        Ok(Outcome::Applied)
-    );
+    h.management().prepare_task(id).await.unwrap();
+    assert_eq!(h.snapshot(id).await.unwrap().task.shareable, 8);
     shutdown(h, w).await;
-}
-
-#[tokio::test]
-async fn publishing_before_manifest_commit_recovers_without_download_or_overwrite() {
-    let f = Fixture::new();
+    fs::remove_file(&f.dest).unwrap();
     let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Bt).await;
-    let d = h.download_ready(id).await.unwrap();
-    h.checkpoint(&d, f.block(0..8)).await.unwrap();
-    drop(d);
+    // 列表查询不读盘。只有实际调度才发现输出丢失并撤销原有进度。
+    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
+    h.management().prepare_task(id).await.unwrap();
+    let state = h.snapshot(id).await.unwrap().task;
+    assert_eq!((state.recoverable, state.shareable), (0, 0));
+    assert_ne!(state.download, Download::Completed);
     shutdown(h, w).await;
-    Connection::open(&f.db)
-        .unwrap()
-        .execute_batch(
-            "CREATE TRIGGER fail_publish BEFORE UPDATE ON files
-         BEGIN SELECT RAISE(ABORT,'simulate failed manifest update'); END;",
-        )
-        .unwrap();
     let (h, w) = f.open().await;
-    let command = Command::Finalize(id, f.dest.clone());
-    let r = h.submit(command.clone()).await.unwrap();
-    assert_eq!(r.wait().await, Err(Error::Storage));
-    w.await.unwrap();
-    assert_eq!(
-        r.phase(),
-        download_kernel::controller::Phase::Unconfirmed(Error::Storage)
-    );
-    assert!(!f.file.exists());
-    assert_eq!(fs::read(&f.dest).unwrap(), b"abcdefgh");
-    Connection::open(&f.db)
-        .unwrap()
-        .execute_batch("DROP TRIGGER fail_publish")
-        .unwrap();
-    let (h, w) = f.open().await;
-    h.retry(r.id(), command)
-        .await
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-    assert_eq!(
-        h.snapshot(id).await.unwrap().task.download,
-        Download::Completed
-    );
-    assert_eq!(h.checkpoints(id).await.unwrap()[0].path, f.dest);
-    shutdown(h, w).await;
-}
-
-#[tokio::test]
-async fn http_checkpoint_requires_strong_consistent_representation_and_matching_bytes() {
-    let f = Fixture::new();
-    let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Http).await;
-    let d = h.download_ready(id).await.unwrap();
-    assert_eq!(
-        h.checkpoint(&d, f.block(0..4)).await,
-        Err(Error::InvalidInput)
-    );
-    let block = |range, etag: &str| {
-        let mut b = f.block(range);
-        b.evidence = Evidence::Http {
-            representation: "identity".into(),
-            strong_etag: etag.into(),
-        };
-        b
-    };
-    for tag in ["", "W/\"etag\"", "plain", "\"invalid\nvalue\""] {
-        assert_eq!(
-            h.checkpoint(&d, block(0..4, tag)).await,
-            Err(Error::InvalidInput)
-        );
-    }
-    let mut bad = block(0..4, "\"v1\"");
-    bad.sha256[0] ^= 1;
-    assert_eq!(h.checkpoint(&d, bad).await, Err(Error::FileChanged));
     assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 0);
-    h.checkpoint(&d, block(0..4, "\"v1\"")).await.unwrap();
-    assert_eq!(
-        h.checkpoint(&d, block(4..8, "\"v2\"")).await,
-        Err(Error::Conflict)
-    );
-    drop(d);
-    shutdown(h, w).await;
-    let (h, w) = f.open().await;
-    assert_eq!(
-        h.checkpoints(id).await.unwrap(),
-        vec![block(0..4, "\"v1\"")]
-    );
     shutdown(h, w).await;
 }
 
@@ -601,6 +342,10 @@ async fn operations_are_scoped_to_the_database_and_eviction_never_replays_a_comm
     let id = a.create(&h, Protocol::Bt).await;
     let old = apply(&h, Command::Pause(Target::Task(id))).await;
     let new = apply(&h, Command::Resume(Target::Task(id))).await;
+    assert_eq!(
+        h.operation(new).await.unwrap().wait().await,
+        Ok(Outcome::Applied)
+    );
     shutdown(h, w).await;
     let (h, w) = b.open().await;
     let other = b.create(&h, Protocol::Bt).await;
@@ -615,154 +360,13 @@ async fn operations_are_scoped_to_the_database_and_eviction_never_replays_a_comm
         h.retry(old, Command::Pause(Target::Task(id))).await.err(),
         Some(Error::UnknownOperation)
     );
-    assert_eq!(
-        h.operation(new).await.unwrap().wait().await,
-        Ok(Outcome::Applied)
-    );
+    assert_eq!(h.operation(new).await.err(), Some(Error::UnknownOperation));
+    let fresh = apply(&h, Command::Resume(Target::Task(id))).await;
+    assert_ne!(fresh, new);
     assert!(!h.snapshot(id).await.unwrap().task.paused);
     shutdown(h, w).await;
 }
 
-#[tokio::test]
-async fn changed_content_before_completion_withdraws_all_upload_permissions() {
-    let f = Fixture::new();
-    let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Bt).await;
-    let d = h.download_ready(id).await.unwrap();
-    h.checkpoint(&d, f.block(0..8)).await.unwrap();
-    let u = h.upload_ready(id, 0..4).await.unwrap();
-    fs::write(&f.file, b"modified").unwrap();
-    assert_eq!(h.complete(&d).await, Err(Error::FileChanged));
-    assert!(d.is_cancelled() && u.is_cancelled());
-    drop((d, u));
-    assert!(h.checkpoints(id).await.unwrap().is_empty());
-    assert_eq!(
-        h.upload_ready(id, 0..1).await.err(),
-        Some(Error::NotVerified)
-    );
-    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 0);
-    shutdown(h, w).await;
-}
-
-#[tokio::test]
-async fn unavailable_destination_does_not_block_reopening_other_tasks() {
-    let f = Fixture::new();
-    let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Bt).await;
-    let d = h.download_ready(id).await.unwrap();
-    h.checkpoint(&d, f.block(0..8)).await.unwrap();
-    drop(d);
-    let receipt = h
-        .submit(Command::Finalize(id, f.dest.join("missing").join("file")))
-        .await
-        .unwrap();
-    assert_eq!(receipt.wait().await, Err(Error::Storage));
-    assert_eq!(fs::read(&f.file).unwrap(), b"abcdefgh");
-    let other = f.create(&h, Protocol::Http).await;
-    shutdown(h, w).await;
-    let (h, w) = f.open().await;
-    assert_eq!(h.task_ids().await.unwrap(), vec![id, other]);
-    apply(&h, Command::Finalize(id, f.dest.clone())).await;
-    shutdown(h, w).await;
-}
-
-#[tokio::test]
-async fn abrupt_process_exit_restores_committed_ranges_only() {
-    // 子进程直接退出，故意不执行析构、补存和正常关机。父进程仍持有临时目录的清理权。
-    const CHILD: &str = "DOWNLOAD_KERNEL_CRASH_TEST_CHILD_DIRECTORY";
-    if let Some(dir) = std::env::var_os(CHILD) {
-        let dir = PathBuf::from(dir);
-        let (h, _worker) = EngineHandle::open(config(), dir.join("kernel.sqlite"))
-            .await
-            .unwrap();
-        let r = h
-            .submit(Command::Add {
-                key: TaskKey {
-                    protocol: Protocol::Ed2k,
-                    fingerprint: "child".into(),
-                    destination: "file".into(),
-                },
-                size: 8,
-                paused: false,
-            })
-            .await
-            .unwrap();
-        let Outcome::Added(id) = r.wait().await.unwrap() else {
-            panic!()
-        };
-        let d = h.download_ready(id).await.unwrap();
-        h.checkpoint(
-            &d,
-            Checkpoint {
-                path: dir.join("片段.part"),
-                range: 0..4,
-                sha256: Sha256::digest(b"abcd").into(),
-                evidence: Evidence::Ed2k { part: [4; 16] },
-            },
-        )
-        .await
-        .unwrap();
-        h.verified(&d, 4..8).await.unwrap();
-        apply(&h, Command::Sharing(id, false)).await;
-        std::process::exit(23);
-    }
-    let f = Fixture::new();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "abrupt_process_exit_restores_committed_ranges_only",
-            "--nocapture",
-        ])
-        .env(CHILD, f.db.parent().unwrap())
-        .output()
-        .unwrap();
-    assert_eq!(
-        child.status.code(),
-        Some(23),
-        "{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
-    let (h, w) = f.open().await;
-    let ids = h.task_ids().await.unwrap();
-    assert_eq!(ids.len(), 1);
-    let snapshot = h.snapshot(ids[0]).await.unwrap().task;
-    assert_eq!(
-        (snapshot.verified, snapshot.recoverable, snapshot.share),
-        (4, 4, Share::Stopped)
-    );
-    assert_eq!(h.active().await.unwrap().downloads, 0);
-    assert_eq!(h.window_usage().bytes, 0);
-    shutdown(h, w).await;
-}
-
-#[tokio::test]
-async fn manifest_rejects_the_database_path_and_overlapping_checkpoints() {
-    let f = Fixture::new();
-    let (h, w) = f.open().await;
-    let id = f.create(&h, Protocol::Bt).await;
-    let d = h.download_ready(id).await.unwrap();
-    let mut database = f.block(0..8);
-    database.path = f.db.clone();
-    assert_eq!(h.checkpoint(&d, database).await, Err(Error::Conflict));
-    for range in [6..8, 0..2, 4..6, 2..4] {
-        h.checkpoint(&d, f.block(range)).await.unwrap();
-    }
-    assert_eq!(h.checkpoint(&d, f.block(1..7)).await, Err(Error::Conflict));
-    h.complete(&d).await.unwrap();
-    drop(d);
-    shutdown(h, w).await;
-    let (h, w) = f.open().await;
-    h.management().prepare_task(id).await.unwrap();
-    let task = h.snapshot(id).await.unwrap().task;
-    assert_eq!((task.download, task.recoverable), (Download::Completed, 8));
-    assert_eq!(
-        h.checkpoints(id).await.unwrap(),
-        vec![f.block(0..2), f.block(2..4), f.block(4..6), f.block(6..8)]
-    );
-    shutdown(h, w).await;
-}
-
-// 用独立运行时控制阻塞线程池。模拟存储工作排队，不能用 SQLite 写锁代替，库的 busy_timeout 为零。
 #[test]
 fn delayed_storage_pause_waits_for_storage_and_survives_restart() {
     tokio::runtime::Builder::new_current_thread()
@@ -816,8 +420,8 @@ fn delayed_storage_pause_waits_for_storage_and_survives_restart() {
             assert!(h.snapshot(a).await.unwrap().task.paused);
             assert!(!h.snapshot(b).await.unwrap().task.paused);
             assert_eq!(
-                h.operation(op).await.unwrap().wait().await,
-                Ok(Outcome::Applied)
+                h.operation(op).await.err(),
+                Some(Error::UnknownOperation)
             );
             shutdown(h, w).await;
         });

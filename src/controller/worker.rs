@@ -16,28 +16,15 @@ mod queries;
 use queries::Change;
 
 struct Pending {
+    reused: Vec<crate::storage::Unit>,
     cleanup: Option<tokio::sync::oneshot::Receiver<Result<(), Error>>>,
-    verification:
-        Option<tokio::sync::oneshot::Receiver<Result<crate::storage::CheckedFile, Error>>>,
     id: OperationId,
     command: Command,
     initial_policy: Option<crate::SharePolicy>,
-    recovered: bool,
     started: bool,
 }
 
 impl Command {
-    fn touches_outputs(&self) -> bool {
-        matches!(
-            self,
-            Self::AddLayout { .. }
-                | Self::BindMagnet { .. }
-                | Self::SelectBt { .. }
-                | Self::Finalize(..)
-                | Self::Purge(_)
-        )
-    }
-
     fn target(&self) -> Option<Target> {
         match self {
             Self::Add { .. }
@@ -52,7 +39,7 @@ impl Command {
             Self::Pause(scope) | Self::Resume(scope) => Some(*scope),
             Self::BindMagnet { task, .. }
             | Self::SelectBt { task, .. }
-            | Self::Finalize(task, _)
+            | Self::ReplaceBt(task)
             | Self::Remove(task)
             | Self::Purge(task)
             | Self::Sharing(task, _)
@@ -63,6 +50,7 @@ impl Command {
 }
 
 pub(super) struct Worker {
+    metrics: super::metrics::Samples,
     updates: tokio::sync::watch::Sender<()>,
     server: Option<std::sync::Weak<dyn super::PublicationIndex>>, // 引擎退出不依赖 Server 句柄释放
     network: crate::network::Network,
@@ -76,7 +64,6 @@ pub(super) struct Worker {
     scheduler: Scheduler,
     journal: Journal,
     pending: VecDeque<Pending>,
-    deferred: VecDeque<Pending>, // 上次退出前未完成的文件操作，普通查询和关闭不触发
     queries: mpsc::Receiver<Query>, // 独立于命令队列的有界读请求
 
     bound: usize,
@@ -102,6 +89,7 @@ impl Worker {
     ) -> Self {
         let bound = config.queue_capacity.get();
         Self {
+            metrics: Default::default(),
             updates,
             server: None,
             network,
@@ -117,7 +105,6 @@ impl Worker {
             scheduler: Scheduler::new(config.slots, bound, changed.clone(), pool),
             journal: Journal::new(config.completed_history.get()),
             pending: VecDeque::new(),
-            deferred: VecDeque::new(),
             queries,
             bound,
             changed,
@@ -189,7 +176,7 @@ impl Worker {
         self.refresh_service();
         let mut shutdown = None;
         let mut flush = self.store.as_ref().map(|_| {
-            let period = Duration::from_secs(30);
+            let period = Duration::from_secs(5);
             let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             timer
@@ -222,7 +209,17 @@ impl Worker {
                     }
                 },
             }
-            if self.scheduler.reap() {
+            if self.scheduler.reap(|id| {
+                // 最后一次写入达到分享倍率时，驱动可能先看到 Stopping。
+                // 上传凭证释放后再通知一次，普通上传结束仍只发布进度变化。
+                if self
+                    .engine
+                    .snapshot(id)
+                    .is_ok_and(|s| s.share == crate::Share::TargetReached)
+                {
+                    self.updates.send_replace(());
+                }
+            }) {
                 self.engine.events.publish();
             }
             if let Err(error) = self.advance_commands().await {
@@ -344,10 +341,46 @@ impl Worker {
                 }
                 let _ = reply.send(result);
             }
-            Message::HttpBody(lease, offset, length, reply) => {
+            Message::HttpLayout(id, reply) => {
+                let layout = self
+                    .engine
+                    .current_disk(id)
+                    .ok_or(Error::Missing)
+                    .and_then(|disk| disk.http_layout());
+                let _ = reply.send(layout);
+            }
+            Message::HttpCheckpoint(lease, reply) => {
+                let id = lease.run.task_id();
                 let result = async {
-                    self.engine.begin_http_body(&lease.run, offset, length)?;
-                    if offset == 0 {
+                    let disk = self.engine.current_disk(id).ok_or(Error::Stale)?;
+                    if !lease
+                        .run
+                        .managed
+                        .as_ref()
+                        .is_some_and(|d| Arc::ptr_eq(d, disk))
+                    {
+                        return Err(Error::Stale);
+                    }
+                    if !self.engine.snapshot(id)?.deleting
+                        && let Some(layout) = disk.http_layout()?
+                    {
+                        let saved = self
+                            .database(Change::Stable, move |db| {
+                                db.save_http(id, &layout)?;
+                                Ok(layout)
+                            })
+                            .await?;
+                        self.engine.accept_http(id, &saved)?;
+                    }
+                    Ok(())
+                }
+                .await;
+                let _ = reply.send(result);
+            }
+            Message::HttpBody(lease, restart, length, reply) => {
+                let result = async {
+                    self.engine.begin_http_body(&lease.run, restart, length)?;
+                    if restart {
                         let task = self.saved(lease.run.task_id())?;
                         self.database(Change::State(Target::Task(task.id)), move |db| {
                             db.revoke(&task)
@@ -389,14 +422,14 @@ impl Worker {
             Message::DhtLease(reply) => {
                 let _ = reply.send(Ok(self.network.dht_lease()));
             }
-            Message::TrackerResume(id, data, reply) => {
+            Message::TaskResume(id, data, reply) => {
                 let writing = data.is_some();
                 let result = async {
                     let task = self.engine.snapshot(id)?;
                     if task.protocol != crate::Protocol::Bt || task.deleting {
                         return Err(Error::Conflict);
                     }
-                    self.database(Change::Stable, move |db| db.tracker_resume(id, data))
+                    self.database(Change::Stable, move |db| db.task_resume(id, data))
                         .await
                 }
                 .await;
@@ -473,7 +506,7 @@ impl Worker {
                 let result = async {
                     let id = lease.run.task_id();
                     let range = unit.range.clone();
-                    let protocol = self.engine.check_checkpoint(&lease.run, &range)?;
+                    let protocol = self.engine.check_unit_range(&lease.run, &range)?;
                     self.database(Change::Stable, move |db| {
                         crate::storage::with_task(id, || db.store_unit(id, *unit))
                     })
@@ -493,7 +526,15 @@ impl Worker {
                 let result = async {
                     // 数据库中保留的待复核证据不能作为协议位图提供给其他节点。
                     if self.engine.recovery_blocked(id)? {
-                        return Ok(Vec::new());
+                        return Ok(Box::new(std::iter::empty()) as crate::storage::RestoredUnits);
+                    }
+                    if let Some(disk) = self.engine.current_disk(id)
+                        && let Some(layout) = disk.http_layout()?
+                    {
+                        let units: Vec<_> = layout.units().collect();
+                        return Ok(
+                            Box::new(units.into_iter().map(Ok)) as crate::storage::RestoredUnits
+                        );
                     }
                     let snapshot = if self.engine.needs_prepare(id) {
                         self.engine.current_disk(id).cloned()
@@ -506,46 +547,11 @@ impl Worker {
                         {
                             return Ok(units);
                         }
-                        db.units(id)
+                        db.restored_units(id, None)
                     })
                     .await
                 }
                 .await;
-                let _ = reply.send(result);
-            }
-            Message::Changed(lease, reply) => {
-                let id = lease.run.task_id();
-                let result = async {
-                    let old = lease.run.managed.as_ref().ok_or(Error::Stale)?;
-                    if !old.revoked()
-                        || !self
-                            .engine
-                            .current_disk(id)
-                            .is_some_and(|d| std::sync::Arc::ptr_eq(d, old))
-                    {
-                        return Err(Error::Stale);
-                    }
-                    // 同一旧磁盘上可能同时有多个延迟回执。只让第一个触发重建，保留独立片证据。
-                    let saved = self.saved(id)?;
-                    self.engine.invalidate_file(id)?;
-                    self.network.stop(Target::Task(id), false);
-                    let recovered = self
-                        .database(Change::State(Target::Task(id)), move |db| {
-                            crate::storage::with_task(id, || db.repair_layout(saved))
-                        })
-                        .await?;
-                    if recovered.state.key.protocol == crate::Protocol::Ed2k {
-                        self.engine
-                            .ed2k
-                            .recheck(id, recovered.state.size, &recovered.ranges);
-                    }
-                    self.engine.end_selection(id, Some(recovered))
-                }
-                .await;
-                self.refresh_service();
-                if result.is_ok() {
-                    self.engine.events.publish();
-                }
                 let _ = reply.send(result);
             }
             Message::End(lease, end, reply) => {
@@ -553,6 +559,7 @@ impl Worker {
                     self.engine.finish_managed(&lease.run, end)?;
                     self.refresh_service();
                     let state = self.saved(lease.run.task_id())?;
+                    self.metrics.sample(&self.engine, state.id)?;
                     self.database(Change::State(Target::Task(state.id)), move |db| {
                         db.save(&[state])
                     })
@@ -629,9 +636,27 @@ impl Worker {
                     .await;
                 let _ = reply.send(result);
             }
+            Message::FindBtHash(hashes, reply) => {
+                let result = self
+                    .database(Change::Stable, move |db| db.find_bt_hash(hashes))
+                    .await;
+                let _ = reply.send(result);
+            }
             Message::RestoreImport(id, request, reply) => {
                 let result = self
                     .database(Change::Stable, move |db| db.restore_import(id, &request))
+                    .await;
+                let _ = reply.send(result);
+            }
+            Message::GetConfig(key, reply) => {
+                let result = self
+                    .database(Change::Stable, move |db| db.get_config(&key))
+                    .await;
+                let _ = reply.send(result);
+            }
+            Message::SetConfig(key, value, reply) => {
+                let result = self
+                    .database(Change::Stable, move |db| db.set_config(&key, value))
                     .await;
                 let _ = reply.send(result);
             }
@@ -641,18 +666,8 @@ impl Worker {
                     .await;
                 let _ = reply.send(result);
             }
-            Message::ResumePending(reply) => {
-                self.activate_deferred(|_| true);
-                let receipts = self
-                    .pending
-                    .iter()
-                    .filter(|op| op.recovered)
-                    .map(|op| self.journal.lookup(op.id, None))
-                    .collect();
-                let _ = reply.send(receipts);
-            }
             Message::Submit(command, import, input, reply) => {
-                // Peer 编号只属于本次运行，不得写进可重放的操作日志。
+                // Peer 编号只属于本次运行，不保存对应的限速参数。
                 if matches!(
                     command,
                     Command::SetLimit {
@@ -662,13 +677,6 @@ impl Worker {
                 ) {
                     let _ = reply.send(Err(Error::Unsupported));
                     return Ok(());
-                }
-                if command.touches_outputs() || matches!(command, Command::Remove(_)) {
-                    self.activate_deferred(|p| match command.target() {
-                        Some(target) => p.command.target() == Some(target),
-                        None => matches!((&p.command, &command),
-                            (Command::AddLayout { key: a, .. }, Command::AddLayout { key: b, .. }) if a == b),
-                    });
                 }
                 if self.pending.len() >= self.bound {
                     let _ = reply.send(Err(Error::Busy));
@@ -699,12 +707,11 @@ impl Worker {
                 let receipt = self.journal.begin(command.clone(), assigned);
                 if let Ok(r) = &receipt {
                     self.pending.push_back(Pending {
+                        reused: Vec::new(),
                         id: r.id(),
                         command,
                         initial_policy,
-                        recovered: false,
                         started: false,
-                        verification: None,
                         cleanup: None,
                     });
                 }
@@ -714,61 +721,11 @@ impl Worker {
             Message::Verified(lease, range, reply) => {
                 let _ = reply.send(self.engine.verified(&lease.run, range));
             }
-            Message::Checkpoint(lease, synced, reply) => {
-                let result = async {
-                    let id = lease.run.task_id();
-                    let range = synced.block.range.clone();
-                    if self.engine.check_checkpoint(&lease.run, &range)?
-                        != synced.block.evidence.protocol()?
-                    {
-                        return Err(Error::InvalidInput);
-                    }
-                    self.database(Change::Stable, move |db| db.checkpoint(id, *synced))
-                        .await?;
-                    self.engine.synced(&lease.run, range).map(|_| ())
-                }
-                .await;
-                let _ = reply.send(result);
-            }
-            Message::Checkpoints(id, reply) => {
-                let result = async {
-                    if self.engine.recovery_blocked(id)? {
-                        return Ok(Vec::new());
-                    }
-                    self.database(Change::Stable, move |db| db.checkpoints(id))
-                        .await
-                }
-                .await;
-                let _ = reply.send(result);
-            }
-            Message::Prepare(lease, reply) => {
+            Message::Complete(lease, reply) => {
                 let id = lease.run.task_id();
                 let result = async {
-                    let snapshot = self.engine.snapshot(id).map_err(|_| Error::Stale)?;
-                    self.engine
-                        .check_checkpoint(&lease.run, &(0..snapshot.size))?;
-                    if snapshot.recoverable != snapshot.size {
-                        return Err(Error::NotVerified);
-                    }
-                    self.database(Change::Stable, move |db| db.verification(id, snapshot.size))
-                        .await
-                }
-                .await;
-                let _ = reply.send(result);
-            }
-            Message::Complete(lease, checked, reply) => {
-                let id = lease.run.task_id();
-                let result = async {
-                    if let Some(file) = checked {
-                        let size = self.engine.snapshot(id).map_err(|_| Error::Stale)?.size;
-                        self.engine.check_checkpoint(&lease.run, &(0..size))?;
-                        let verification = file.and_then(|file| file.validate());
-                        if verification == Err(Error::FileChanged) {
-                            self.invalidate(id).await?;
-                        }
-                        verification?;
-                    }
                     self.engine.complete(&lease.run)?;
+                    self.metrics.sample(&self.engine, id)?;
                     self.refresh_service();
                     if self.store.is_some() {
                         let task = self.saved(id)?;

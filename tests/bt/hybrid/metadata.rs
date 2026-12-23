@@ -89,7 +89,7 @@ fn single_file_layout_requires_identical_name_and_complete_piece_layers() {
 }
 
 #[tokio::test]
-async fn file_over_32_gib_reopens_with_one_small_checkpoint_instead_of_leaf_masks() {
+async fn file_over_32_gib_reopens_with_one_bit_per_piece() {
     // libtorrent #9113、#8012。模拟 64 GiB 的相同片，只写入 4 MiB 的首片再重启。
     let size = 4 * 1024 * 1024;
     let count = 16_384;
@@ -153,12 +153,14 @@ async fn file_over_32_gib_reopens_with_one_small_checkpoint_instead_of_leaf_mask
     );
     let db = rusqlite::Connection::open(dir.path().join("kernel.db")).unwrap();
     let (rows, bytes): (i64, i64) = db
-        .query_row("SELECT COUNT(*),SUM(length(proof)) FROM units", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+        .query_row(
+            "SELECT COUNT(*),SUM(length(progress)) FROM task_resume WHERE progress IS NOT NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .unwrap();
     assert_eq!(rows, 1);
-    assert!(bytes < 1024);
+    assert_eq!(bytes, 5 + count.div_ceil(8) as i64);
     drop(db);
     let f = Fixture::open(dir).await;
     let restored = Torrent::parse(&metadata)

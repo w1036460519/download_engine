@@ -220,6 +220,11 @@ impl Peer {
             .any(|g| matches!(g.source, Source::Explicit(_)) && g.available(Instant::now()))
     }
 
+    /// 仅记录候选来自哪些发现渠道。不要从来源历史重新创建授权或重放打洞邀请。
+    pub(crate) fn origins(&self) -> impl Iterator<Item = Source> + '_ {
+        self.grants.iter().map(|grant| grant.source)
+    }
+
     pub(crate) fn invited(&self) -> bool {
         let now = Instant::now();
         self.grants

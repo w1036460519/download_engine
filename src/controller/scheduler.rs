@@ -1,12 +1,13 @@
 //! 只对已就绪的正文操作分配名额。远端排队和后台发现不进入本队列。
 use super::{Slots, Target};
+use crate::storage::TaskWriters;
 use crate::{Direction, Engine, Error, Protocol, Run, TaskId};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     sync::{Arc, Weak},
 };
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, oneshot};
 
 /// 一次就绪工作的使用权。克隆可用于同一下载的多个连接或同一上传请求的分段发送。
 /// 不再就绪时释放所有副本，最后一个副本退出才会归还名额。
@@ -15,10 +16,33 @@ pub struct Lease {
     // Rust 依照字段声明顺序释放。控制器被唤醒时 Run 对旧一轮的引用必须已经释放。
     pub(crate) run: Run,
     pub(crate) pool: crate::transfer::Pool,
-    _slot: Arc<Release>,
+    slot: Arc<TransferSlot>,
 }
 
 impl Lease {
+    /// 同一任务的下载连接排队写盘。等待时不占用全局磁盘名额，也不阻塞 Tokio 线程。
+    pub(super) async fn writers(&self) -> Result<OwnedMutexGuard<TaskWriters>, Error> {
+        // 探测和上传没有写权限。
+        let writers = self.slot.writers.as_ref().ok_or(Error::InvalidInput)?;
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => Err(Error::Stale),
+            guard = writers.clone().lock_owned() => Ok(guard),
+        }
+    }
+
+    /// 取消时只等待在途写入并同步已经落到文件接口的尾部，不允许再写新数据。
+    pub(super) async fn draining_writers(&self) -> Result<OwnedMutexGuard<TaskWriters>, Error> {
+        Ok(self
+            .slot
+            .writers
+            .as_ref()
+            .ok_or(Error::InvalidInput)?
+            .clone()
+            .lock_owned()
+            .await)
+    }
+
     pub(super) fn belongs_to(&self, pool: &crate::transfer::Pool) -> bool {
         self.pool.same(pool)
     }
@@ -45,6 +69,12 @@ impl Lease {
 }
 
 pub(super) struct Release(pub Arc<Notify>);
+
+/// 下载名额由同一任务的所有在途请求共享。最后一次写盘结束并归还名额时释放文件。
+struct TransferSlot {
+    writers: Option<Arc<Mutex<TaskWriters>>>,
+    _release: Release,
+}
 
 // 准备阶段不占正文名额，但暂停和删除必须等 DNS、握手和响应头处理退出。
 pub(crate) struct Probe(Lease);
@@ -75,7 +105,7 @@ struct Active {
     task: TaskId,
     protocol: Protocol,
     direction: Direction,
-    lease: Weak<Release>,
+    lease: Weak<TransferSlot>,
 }
 
 pub(super) struct Request {
@@ -153,7 +183,10 @@ impl Scheduler {
         if self.probes.len() >= self.bound {
             return Err(Error::Busy);
         }
-        let slot = Arc::new(Release(self.changed.clone()));
+        let slot = Arc::new(TransferSlot {
+            writers: None,
+            _release: Release(self.changed.clone()),
+        });
         self.probes.push(Active {
             task: run.task_id(),
             protocol: run.protocol(),
@@ -163,7 +196,7 @@ impl Scheduler {
         Ok(Probe(Lease {
             run,
             pool: self.pool.clone(),
-            _slot: slot,
+            slot,
         }))
     }
 
@@ -218,10 +251,16 @@ impl Scheduler {
         }
     }
 
-    pub fn reap(&mut self) -> bool {
+    pub fn reap(&mut self, mut upload_ended: impl FnMut(TaskId)) -> bool {
         let before = self.probes.len() + self.active.len();
         self.probes.retain(|a| a.lease.strong_count() != 0);
-        self.active.retain(|a| a.lease.strong_count() != 0);
+        self.active.retain(|a| {
+            let active = a.lease.strong_count() != 0;
+            if !active && a.direction == Direction::Upload {
+                upload_ended(a.task);
+            }
+            active
+        });
         before != self.probes.len() + self.active.len()
     }
 
@@ -258,7 +297,7 @@ impl Scheduler {
     }
 
     // 多连接复用同一下载名额。上传每次以一个对端请求作为可轮换的工作单元。
-    fn download_slot(&self, id: TaskId) -> Option<Arc<Release>> {
+    fn download_slot(&self, id: TaskId) -> Option<Arc<TransferSlot>> {
         self.active
             .iter()
             .filter(|a| a.task == id && a.direction == Direction::Download)
@@ -355,7 +394,11 @@ impl Scheduler {
             run.changed = Some(self.changed.clone());
             let new_slot = existing.is_none();
             let slot = existing.unwrap_or_else(|| {
-                let slot = Arc::new(Release(self.changed.clone()));
+                let slot = Arc::new(TransferSlot {
+                    writers: (direction == Direction::Download)
+                        .then(|| Arc::new(Mutex::new(TaskWriters::default()))),
+                    _release: Release(self.changed.clone()),
+                });
                 self.active.push(Active {
                     task,
                     protocol: c.protocol,
@@ -368,7 +411,7 @@ impl Scheduler {
                 .send(Ok(Lease {
                     run,
                     pool: self.pool.clone(),
-                    _slot: slot,
+                    slot,
                 }))
                 .is_ok()
                 && new_slot
@@ -395,5 +438,94 @@ impl Scheduler {
                 self.waiting.push_back(candidate);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        TaskKey,
+        transfer::{Pool, WindowConfig},
+    };
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn writers_are_exclusive_per_task_and_released_with_the_last_lease() {
+        for protocol in [Protocol::Bt, Protocol::Http, Protocol::Ed2k] {
+            check_writers(protocol).await;
+        }
+    }
+
+    async fn check_writers(protocol: Protocol) {
+        let mut engine = Engine::default();
+        let mut add = |name: &str| {
+            engine
+                .add(
+                    TaskKey {
+                        protocol,
+                        fingerprint: name.into(),
+                        destination: name.into(),
+                    },
+                    10,
+                    false,
+                )
+                .unwrap()
+        };
+        let (task, other) = (add("a"), add("b"));
+        let pool = Pool::new(
+            WindowConfig {
+                requests: 4,
+                task_requests: 2,
+                bytes: 128,
+                disk_jobs: 2,
+                disk_high: 64,
+                disk_low: 32,
+            },
+            4,
+        )
+        .unwrap();
+        let mut scheduler = Scheduler::new(
+            Slots {
+                downloads: 2,
+                uploads: 1,
+            },
+            4,
+            Arc::new(Notify::new()),
+            pool,
+        );
+        let mut acquire = |task| {
+            let (reply, mut rx) = oneshot::channel();
+            scheduler.enqueue(
+                &engine,
+                Request {
+                    task,
+                    upload: None,
+                    reply,
+                },
+            );
+            scheduler.dispatch(&mut engine);
+            rx.try_recv().unwrap().unwrap()
+        };
+        let a = acquire(task);
+        let b = acquire(task);
+        let c = acquire(other);
+        let writers = Arc::downgrade(a.slot.writers.as_ref().unwrap());
+        let writing = a.writers().await.unwrap();
+        // A 正在写盘时 B 必须等待，另一任务的 C 可以立即写入。
+        assert!(b.writers().now_or_never().is_none());
+        assert!(c.writers().now_or_never().unwrap().is_ok());
+        drop(writing);
+        drop(a);
+        let writing = b.writers().await.unwrap();
+        {
+            let mut waiting = std::pin::pin!(b.writers());
+            assert!(waiting.as_mut().now_or_never().is_none());
+            engine.pause(task).unwrap();
+            assert!(matches!(waiting.await, Err(Error::Stale)));
+        }
+        drop(writing);
+        drop(b);
+        assert!(writers.upgrade().is_none());
     }
 }

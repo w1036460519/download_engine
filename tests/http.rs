@@ -5,6 +5,8 @@ mod framing;
 mod multiplex;
 #[path = "http/names.rs"]
 mod names;
+#[path = "http/pieces.rs"]
+mod pieces;
 #[path = "http/ranges.rs"]
 mod ranges;
 #[path = "http/resume.rs"]

@@ -125,11 +125,13 @@ impl Worker {
                     self.traffic_view(id, direction, connection)
                 });
             }
+            Query::Metrics(id, reply) => {
+                respond(reply, !matches!(change, Change::Stable), wait, || {
+                    self.metrics.view(&self.engine, id)
+                });
+            }
             Query::Lookup(id, expected, reply) => {
                 let receipt = self.journal.lookup(id, expected.as_deref());
-                if receipt.is_ok() && !reply.is_closed() {
-                    self.activate_deferred(|p| p.id == id);
-                }
                 let _ = reply.send(receipt);
             }
             Query::Read(id, reply) => {

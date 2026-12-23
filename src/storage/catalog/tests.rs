@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     EngineHandle,
     bt::Magnet,
-    controller::{Config, Slots, TaskInput},
+    controller::{Config, Outcome, Slots, TaskInput},
     storage::{Commit, Entry},
     transfer::WindowConfig,
 };
@@ -70,10 +70,9 @@ fn database_path(dir: &tempfile::TempDir) -> PathBuf {
 fn counts(db: &Database) -> (i64, i64, i64) {
     db.conn
         .query_row(
-            "SELECT (SELECT count(*) FROM bt_metadata),
-                (SELECT count(*) FROM bt_inputs),
-                (SELECT count(*) FROM staged_bt_inputs)",
-            [],
+            "SELECT (SELECT count(*) FROM task_metadata WHERE task IS NULL),
+                (SELECT count(*) FROM tasks WHERE request IS NOT NULL), ?1",
+            [db.pending.len() as i64],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap()
@@ -82,7 +81,7 @@ fn counts(db: &Database) -> (i64, i64, i64) {
 #[test]
 fn exchange_preserves_exact_info_and_required_piece_layers_only() {
     let dir = tempfile::tempdir().unwrap();
-    let mut db = Database::open(&database_path(&dir), 8).unwrap();
+    let mut db = Database::open(&database_path(&dir)).unwrap();
     let legacy = Hashes {
         v1: Some(Sha1::digest(&V1[7..V1.len() - 1]).into()),
         v2: None,
@@ -129,7 +128,7 @@ fn exchange_preserves_exact_info_and_required_piece_layers_only() {
 #[test]
 fn hybrid_lookup_by_either_hash_never_joins_foreign_aliases_or_overwrites_first_exchange() {
     let dir = tempfile::tempdir().unwrap();
-    let mut db = Database::open(&database_path(&dir), 8).unwrap();
+    let mut db = Database::open(&database_path(&dir)).unwrap();
     let (bytes, hybrid) = modern(true);
     let (other, pure) = modern(false);
     db.remember_metadata(bytes.clone().into()).unwrap();
@@ -196,10 +195,10 @@ fn output(path: PathBuf, length: u64) -> Vec<Entry> {
 }
 
 #[test]
-fn failed_import_drops_staged_sources_without_publishing_or_erasing_shared_metadata() {
+fn failed_import_drops_pending_sources_without_publishing_or_erasing_shared_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let path = database_path(&dir);
-    let mut db = Database::open(&path, 8).unwrap();
+    let mut db = Database::open(&path).unwrap();
     let hashes = Torrent::parse(V1).unwrap().catalog_hashes();
     for existing in [false, true] {
         if existing {
@@ -231,10 +230,7 @@ fn failed_import_drops_staged_sources_without_publishing_or_erasing_shared_metad
             assert_eq!(db.find_import(&request).unwrap(), None);
             pending.push((id, request));
         }
-        assert_eq!(counts(&db), (1, 0, 2));
-        // 模拟进程在两次受理后退出。重新打开时仍需按提交标记判定能否命中。
-        drop(db);
-        db = Database::open(&path, 8).unwrap();
+        assert_eq!(counts(&db), (i64::from(existing), 0, 2));
         while let Some((id, request)) = pending.pop() {
             assert_eq!(db.cached_metadata(hashes).unwrap().is_some(), existing);
             db.finish(Commit {
@@ -244,19 +240,20 @@ fn failed_import_drops_staged_sources_without_publishing_or_erasing_shared_metad
                 remove: None,
                 settings: None,
                 limit: None,
+                reused: vec![],
             })
             .unwrap();
             assert_eq!(db.find_import(&request).unwrap(), None);
             if !pending.is_empty() {
                 // 其余操作仍须保有原内容，但不允许读取刚失败的 Tracker。
-                assert_eq!(counts(&db), (1, 0, 1));
+                assert_eq!(counts(&db), (i64::from(existing), 0, 1));
             }
         }
         assert_eq!(counts(&db), before);
         assert!(db.task_inputs(None).unwrap().is_empty());
         assert!(
             !db.conn
-                .prepare("SELECT 1 FROM task_inputs")
+                .prepare("SELECT 1 FROM tasks WHERE input IS NOT NULL")
                 .unwrap()
                 .exists([])
                 .unwrap()
@@ -314,7 +311,7 @@ async fn tracker_tiers_belong_to_each_import_across_restart_and_removal() {
     assert_ne!(tasks[0].0, tasks[1].0);
     h.shutdown().await.unwrap();
     worker.await.unwrap();
-    let db = Database::open(&path, 8).unwrap();
+    let db = Database::open(&path).unwrap();
     assert_eq!(counts(&db), (1, 2, 0));
     drop(db);
     let (h, worker) = open(&path).await;
@@ -370,7 +367,7 @@ async fn tracker_tiers_belong_to_each_import_across_restart_and_removal() {
     }
     h.shutdown().await.unwrap();
     worker.await.unwrap();
-    let db = Database::open(&path, 8).unwrap();
+    let db = Database::open(&path).unwrap();
     assert_eq!(counts(&db), (1, 0, 0));
     assert_eq!(
         db.cached_metadata(hashes).unwrap().as_deref(),
@@ -379,7 +376,7 @@ async fn tracker_tiers_belong_to_each_import_across_restart_and_removal() {
 }
 
 #[tokio::test]
-async fn scheduled_replay_commits_source_import_and_policy_together() {
+async fn restart_discards_unfinished_add_and_new_add_commits_source_import_and_policy_together() {
     let dir = tempfile::tempdir().unwrap();
     let path = database_path(&dir);
     let file = dir.path().join("out");
@@ -390,7 +387,7 @@ async fn scheduled_replay_commits_source_import_and_policy_together() {
         layout,
         paused: true,
     };
-    let mut db = Database::open(&path, 8).unwrap();
+    let mut db = Database::open(&path).unwrap();
     let policy = crate::SharePolicy::Ratio(3.try_into().unwrap());
     let source = b"private-source-data";
     let op = db
@@ -411,10 +408,23 @@ async fn scheduled_replay_commits_source_import_and_policy_together() {
     assert!(manager.task_inputs().await.unwrap().is_empty());
     assert!(manager.task_ids().await.unwrap().is_empty());
     assert!(!file.exists());
-    let (a, b) = tokio::join!(manager.resume_pending(), manager.resume_pending());
-    a.unwrap();
-    b.unwrap();
-    let id = TaskId(op.0, op.1);
+    // 只有显式重试才能创建文件。新编号必须与失效的操作回执区分。
+    let (torrent, _) = preview(V1, &[]);
+    let id = torrent
+        .add_with_input(
+            &h,
+            output(file.clone(), 4),
+            true,
+            Some(TaskInput {
+                data: source.to_vec(),
+                policy: Some(policy),
+            }),
+        )
+        .await
+        .unwrap()
+        .id();
+    assert_eq!(id.0, op.0);
+    assert!(id.1 > op.1);
     assert_eq!(manager.task_ids().await.unwrap(), vec![id]);
     assert_eq!(manager.find_import(request).await.unwrap(), Some(id));
     assert_eq!(manager.snapshot(id).await.unwrap().task.policy, policy);
@@ -434,15 +444,11 @@ async fn scheduled_replay_commits_source_import_and_policy_together() {
     h.shutdown().await.unwrap();
     worker.await.unwrap();
 
-    let db = Database::open(&path, 8).unwrap();
-    assert!(
-        !db.conn
-            .prepare("SELECT 1 FROM operations WHERE instr(command,?1)>0 OR instr(outcome,?1)>0")
-            .unwrap()
-            .exists([source.as_slice()])
-            .unwrap()
-    );
-    assert!(!db.conn.prepare("SELECT 1 FROM task_inputs WHERE initial_policy IS NOT NULL OR operation IS NOT NULL").unwrap().exists([]).unwrap());
+    let db = Database::open(&path).unwrap();
+    assert!(!db.conn.table_exists(None, "operations").unwrap());
+    assert_eq!(counts(&db), (1, 1, 0));
+    let stored = Database::bt_torrent(&db.conn, id).unwrap().unwrap();
+    assert!(stored.catalog_hashes() == Torrent::parse(V1).unwrap().catalog_hashes());
     drop(db);
     let (h, worker) = open(&path).await;
     let manager = h.management();
@@ -502,10 +508,10 @@ async fn repeated_add_keeps_first_private_input_after_receipt_eviction() {
     assert!(manager.task_inputs().await.unwrap().is_empty());
     h.shutdown().await.unwrap();
     worker.await.unwrap();
-    let db = Database::open(&path, 8).unwrap();
+    let db = Database::open(&path).unwrap();
     assert!(
         !db.conn
-            .prepare("SELECT 1 FROM task_inputs")
+            .prepare("SELECT 1 FROM tasks WHERE input IS NOT NULL")
             .unwrap()
             .exists([])
             .unwrap()
@@ -513,15 +519,15 @@ async fn repeated_add_keeps_first_private_input_after_receipt_eviction() {
 }
 
 #[test]
-fn invalid_input_or_unwritable_source_table_never_accepts_a_partial_add() {
+fn invalid_input_or_unwritable_source_never_commits_a_partial_add() {
     let dir = tempfile::tempdir().unwrap();
-    let mut db = Database::open(&database_path(&dir), 8).unwrap();
+    let mut db = Database::open(&database_path(&dir)).unwrap();
     let (torrent, _) = preview(V1, &[]);
     let (key, layout) = torrent
         .creation_layout(output(dir.path().join("x"), 4))
         .unwrap();
     let command = Command::AddLayout {
-        key,
+        key: key.clone(),
         layout,
         paused: false,
     };
@@ -531,21 +537,43 @@ fn invalid_input_or_unwritable_source_table_never_accepts_a_partial_add() {
             Err(Error::InvalidInput)
         );
     }
-    db.conn.execute_batch("CREATE TRIGGER deny_input BEFORE INSERT ON task_inputs BEGIN SELECT RAISE(ABORT,'disk full'); END;").unwrap();
+    db.conn.execute_batch("CREATE TRIGGER deny_input BEFORE UPDATE OF input ON tasks BEGIN SELECT RAISE(ABORT,'disk full'); END;").unwrap();
     let input = TaskInput {
         data: vec![1],
         policy: None,
     };
+    let op = db
+        .accept(&command, Some(*torrent.into_import().unwrap()), Some(input))
+        .unwrap();
+    let id = TaskId(op.0, op.1);
+    let task = crate::storage::TaskState {
+        id,
+        key,
+        size: 4,
+        paused: false,
+        priority: 0,
+        manual_stop: false,
+        policy: crate::SharePolicy::Unlimited,
+        uploaded: 0,
+        served: std::time::Duration::ZERO,
+        completed: false,
+        manifest: None,
+        stream_end: None,
+        http_length: None,
+        purging: false,
+    };
     assert_eq!(
-        db.accept(&command, Some(*torrent.into_import().unwrap()), Some(input)),
+        db.finish(Commit {
+            id: op,
+            result: Ok(Outcome::Added(id)),
+            tasks: vec![task],
+            remove: None,
+            settings: None,
+            limit: None,
+            reused: vec![],
+        }),
         Err(Error::Storage)
     );
-    assert!(
-        !db.conn
-            .prepare("SELECT 1 FROM operations")
-            .unwrap()
-            .exists([])
-            .unwrap()
-    );
+    assert!(db.recover().unwrap().tasks.is_empty());
     assert_eq!(counts(&db), (0, 0, 0));
 }

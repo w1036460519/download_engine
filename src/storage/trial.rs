@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn ensure_directory(dir: &Path) -> Result<(), Error> {
+pub(super) fn ensure_directory(dir: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     let created = {
         use std::os::unix::fs::DirBuilderExt;

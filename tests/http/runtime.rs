@@ -1,7 +1,7 @@
 //! 应用只提交来源和管理意图。通过回环对端观察自动启动、停传、重试与恢复。
 use super::*;
 use download_kernel::{
-    Limit, Protocol,
+    Limit, Protocol, Snapshot,
     controller::{Outcome, Slots},
     runtime::{Config, HttpState, HttpTask, RetryPolicy, Runtime},
 };
@@ -490,6 +490,64 @@ async fn one_job_per_instance_honors_all_gates_and_priority() {
     );
 }
 
+async fn wait_written(app: &Runtime, id: TaskId, expected: u64) -> Snapshot {
+    timeout(TIME, async {
+        loop {
+            let state = app.management().snapshot(id).await.unwrap().task;
+            if state.written == expected {
+                return state;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_syncs_a_partial_http_window_before_closing_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let (listener, addr) = listen().await;
+    let url = format!("http://{addr}/file");
+    let output = dir.path().join("file");
+    let task = app
+        .add_http(&url, output.clone(), DISK, false)
+        .await
+        .unwrap();
+    let id = task.id();
+    let mut stream = next(&listener).await;
+    exchange(
+        &mut stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"v1\"\r\n\r\nabcdef",
+    )
+    .await;
+    assert_eq!(wait_written(&app, id, 6).await.recoverable, 0);
+
+    // 保持对端连接，直接关应用。断点只能由关停流程提交，不能借助暂停或断网。
+    timeout(TIME, app.shutdown()).await.unwrap().unwrap();
+    assert_eq!(task.state(), HttpState::Closed);
+    assert_eq!(
+        timeout(TIME, stream.read(&mut [0])).await.unwrap().unwrap(),
+        0
+    );
+    let app = open(&dir).await;
+    let saved = app.management().snapshot(id).await.unwrap().task;
+    assert_eq!(
+        (saved.written, saved.recoverable, saved.paused),
+        (6, 6, false)
+    );
+    let mut task = app.restore_http(id, &url, DISK).await.unwrap();
+    let head = exchange(
+        next(&listener).await,
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-7/8\r\nContent-Length: 2\r\nETag: \"v1\"\r\n\r\ngh",
+    ).await;
+    assert!(head.contains("\r\nRange: bytes=6-\r\nIf-Range: \"v1\"\r\n"));
+    wait(&mut task, HttpState::Completed).await;
+    assert_eq!(fs::read(output).unwrap(), b"abcdefgh");
+    app.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paused_restart_validates_address_before_resuming_one_verified_prefix() {
     let dir = tempfile::tempdir().unwrap();
@@ -504,21 +562,7 @@ async fn paused_restart_validates_address_before_resuming_one_verified_prefix() 
     let id = task.id();
     let mut stream = next(&listener).await;
     exchange(&mut stream, resume::PARTIAL).await;
-    timeout(TIME, async {
-        while app
-            .management()
-            .snapshot(id)
-            .await
-            .unwrap()
-            .task
-            .recoverable
-            != 8
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_written(&app, id, 8).await;
     apply(&app, Command::Pause(Target::Task(id))).await;
     wait(&mut task, HttpState::Paused).await;
     assert_eq!(

@@ -108,36 +108,34 @@ impl Wire {
             Self::Http2(w) => w.available(framing).await,
         }
     }
-    // 只有套接字数据已就绪才申请令牌。短读按实际长度结算，HTTP/2 也只返还这部分容量。
-    pub async fn fill(
+    // 只消费一批已到达且令牌允许接收的字节。HTTP/2 也只返还这部分容量。
+    pub async fn read_into(
         &mut self,
         framing: &mut Framing,
         request: &mut RequestLease,
-    ) -> Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        let range = request.remaining();
-        buf.try_reserve_exact((range.end - range.start) as usize)
-            .map_err(|_| crate::Error::Busy)?;
-        while !request.remaining().is_empty() {
-            let ready = self.available(framing).await?;
-            if ready == 0 {
-                break;
-            }
-            let bytes = match self {
-                Self::Http1(w) => w.reader.buffer(),
-                Self::Http2(w) => w.buffer(),
-            };
-            let used = request
-                .transfer(ready, |grant| {
-                    buf.extend_from_slice(&bytes[..grant]);
-                    Ok(grant)
-                })
-                .await?;
-            match self {
-                Self::Http1(w) => w.consume(framing, used),
-                Self::Http2(w) => w.consume(framing, used)?,
-            }
+        buf: &mut Vec<u8>,
+    ) -> Result<usize> {
+        let ready = self.available(framing).await?;
+        if ready == 0 {
+            return Ok(0);
         }
-        Ok(buf)
+        let bytes = match self {
+            Self::Http1(w) => w.reader.buffer(),
+            Self::Http2(w) => w.buffer(),
+        };
+        let remaining = request.remaining();
+        buf.try_reserve_exact(ready.min((remaining.end - remaining.start) as usize))
+            .map_err(|_| Error::Busy)?;
+        let used = request
+            .transfer(ready, |grant| {
+                buf.extend_from_slice(&bytes[..grant]);
+                Ok(grant)
+            })
+            .await?;
+        match self {
+            Self::Http1(w) => w.consume(framing, used),
+            Self::Http2(w) => w.consume(framing, used)?,
+        }
+        Ok(used)
     }
 }

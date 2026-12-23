@@ -5,17 +5,18 @@ use crate::{
     EngineHandle, Error, TaskId,
     backoff::{BT_TRANSPORT, BT_VALIDATION},
     bt::{
-        BtError, Config, Metadata, Peer, Swarm, UtpEndpoint, bt_log,
+        BtError, Config, Metadata, Peer, UtpEndpoint, bt_log,
         discovery::{Activity, Live},
+        resume::{PeerKey as Key, PeerPool, Retry, wall_ms},
+        tracker::Plan,
     },
     network::{Failure, Limits, NetworkError},
 };
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use schedule::{Entry, Priority, Schedule};
-use std::{collections::HashMap, io::ErrorKind, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashMap, io::ErrorKind, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-pub(super) type Key = (Swarm, SocketAddr);
 type Outcome = Result<Option<Metadata>, BtError>;
 
 async fn attempt(
@@ -98,22 +99,13 @@ impl Transport {
     }
 }
 
-/// 任务级重试记录。暂停保留已握手连接，换网才清理旧地址和重试时钟。
-#[derive(Default)]
-pub(super) struct PeerPool {
-    /// 同一地址反复被发现不会提前结束退避。
-    retry: HashMap<Key, Retry>,
-    /// 提供过有效元数据的站点在首次正文拨号时优先。
-    preferred: Option<Key>,
-}
-
 impl PeerPool {
     /// 暂停回收连接时不新增处罚。已交付整片的连接仍应清除此前的失败记录。
     fn finish_paused(&mut self, key: Key, activity: &Activity) {
         if activity.verified.load(std::sync::atomic::Ordering::Relaxed)
             && let Some(retry) = self.retry.get_mut(&key)
         {
-            *retry = Retry::default();
+            retry.delivered();
         }
     }
 
@@ -138,16 +130,16 @@ impl PeerPool {
     }
 }
 
-#[derive(Default, Clone, Copy)]
-struct Retry {
-    /// 两个独立计数依次为连接及传输失败、校验及协议失败，与 peer.retry 日志顺序一致。
-    failures: [u8; 2],
-    until: Option<Instant>,
-    /// 只有普通传输层拨号失败才给新到的 CONNECT 一次机会，不提前重试原路径。
-    direct_backoff: bool,
-}
-
 impl Retry {
+    /// 有效交付清除两类惩罚，保留累计统计和来源。
+    fn delivered(&mut self) {
+        self.failures = [0; 2];
+        self.stats.successes = self.stats.successes.saturating_add(1);
+        self.stats.next_at_ms = None;
+        self.until = None;
+        self.direct_backoff = false;
+    }
+
     fn ready_at(self, priority: Priority, now: Instant) -> Instant {
         if self.direct_backoff && priority == Priority::Invited {
             return now;
@@ -167,10 +159,11 @@ impl Retry {
         // 主动打洞可能始于普通拨号，受邀方则可能在调用 punch 之前就因过期退出。
         let coordinated = dispatched == Priority::Invited || activity.route.get().is_some();
         self.direct_backoff = !connected && !coordinated && connection_failed(result);
+        let prior = self.until;
         let mut until = self.settle(now, result, activity.verified.load(Relaxed));
         // 邀请被撤销、容量不足或协调失败，均不能缩短普通直连的原退避。
         if coordinated && !connected {
-            until = until.max(self.until.unwrap_or(now));
+            until = until.max(prior.unwrap_or(now));
         }
         self.until = Some(until);
         until
@@ -179,14 +172,11 @@ impl Retry {
     /// 本地排队及暂停均不累计远端失败。网络层的 RetryAt 是最早重试下界。
     fn settle(&mut self, now: Instant, result: &Outcome, progress: bool) -> Instant {
         // 仅握手成功无法证明对端能交付数据，否则连续下载超时每次都只会等 10 秒。
-        if progress {
-            self.failures = [0; 2];
+        if progress || matches!(result, Ok(Some(_))) {
+            self.delivered();
         }
         let (class, policy) = match result {
-            Ok(Some(_)) => {
-                *self = Self::default();
-                return now;
-            }
+            Ok(Some(_)) => return now,
             Ok(None) => return now + BT_TRANSPORT.step,
             Err(BtError::Network(NetworkError::RetryAt(at))) => {
                 return (*at).max(now + Duration::from_millis(200));
@@ -225,13 +215,16 @@ impl Retry {
             ) => (1, BT_VALIDATION),
             _ => return now + Duration::from_millis(500),
         };
-        now + policy.failed(&mut self.failures[class])
+        let delay = policy.failed(&mut self.failures[class]);
+        self.stats.failures = self.stats.failures.saturating_add(1);
+        self.stats.next_at_ms = Some(wall_ms().saturating_add(delay.as_millis() as u64));
+        now + delay
     }
 }
 
 /// 当前活动阶段的候选授权和有序队列。每个地址只占一个队列位置或一个连接。
 pub(super) struct Peers<'a> {
-    pool: &'a mut PeerPool,
+    plan: &'a Plan,
     task: TaskId,
     attempts: u64,
     capacity_retry: Option<Instant>,
@@ -252,10 +245,10 @@ impl<'a> Peers<'a> {
         epoch: u64,
         transport: Transport,
         resolving: bool,
-        pool: &'a mut PeerPool,
+        plan: &'a Plan,
     ) -> Self {
         Self {
-            pool,
+            plan,
             task,
             attempts: 0,
             capacity_retry: None,
@@ -279,21 +272,25 @@ impl<'a> Peers<'a> {
         let now = Instant::now();
         let candidates = live.peers(self.epoch, self.limits.sources);
         self.candidates = candidates.into_iter().map(|p| (key(&p), p)).collect();
-        // 允许暂时离开候选集的地址保留冷却，历史表仍受任务上限约束。
-        self.pool.retry.retain(|k, r| {
-            self.candidates.contains_key(k)
-                || self.busy.contains_key(k)
-                || r.until.is_some_and(|at| at > now)
-        });
+        // 首次发现前候选可能为空，保留此前的历史。只有本次重新发现的地址可以入队。
+        let mut pool = self.plan.peers.lock().unwrap();
+        for (&key, peer) in &self.candidates {
+            if let Some(retry) = pool.retry_for(key, self.limits.sources, |k| {
+                self.candidates.contains_key(k)
+            }) {
+                retry.observe(peer.origins());
+            }
+        }
+        self.plan.changed();
         self.scheduled
             .refresh(self.candidates.iter().filter_map(|(&key, peer)| {
                 if self.busy.contains_key(&key) {
                     return None;
                 }
-                let retry = self.pool.retry.get(&key).copied().unwrap_or_default();
+                let retry = pool.retry.get(&key).copied().unwrap_or_default();
                 let priority = Priority::from_invitation(peer.invited());
                 let at = retry.ready_at(priority, now);
-                let at = if Some(key) == self.pool.preferred && at <= now {
+                let at = if Some(key) == pool.preferred && at <= now {
                     now.checked_sub(Duration::from_secs(1)).unwrap_or(now)
                 } else {
                     at
@@ -315,7 +312,15 @@ impl<'a> Peers<'a> {
                 continue;
             }
             if entry.priority != Priority::Ordinary {
-                let retry = self.pool.retry.get(&entry.key).copied().unwrap_or_default();
+                let retry = self
+                    .plan
+                    .peers
+                    .lock()
+                    .unwrap()
+                    .retry
+                    .get(&entry.key)
+                    .copied()
+                    .unwrap_or_default();
                 let priority = Priority::from_invitation(peer.invited());
                 if priority != entry.priority {
                     self.scheduled.discard(entry);
@@ -389,7 +394,11 @@ impl<'a> Peers<'a> {
             self.scheduled.dispatch(entry, now);
             let k = entry.key;
             let invited = entry.priority == Priority::Invited;
-            let direct_retry_ms = if invited && let Some(retry) = self.pool.retry.get_mut(&k) {
+            let mut pool = self.plan.peers.lock().unwrap();
+            let retry = pool.retry.get_mut(&k).expect("当前候选保留重试记录");
+            retry.stats.last_attempt_at_ms = Some(wall_ms());
+            self.plan.changed();
+            let direct_retry_ms = if invited {
                 // 在提交时消费提前调度机会。随后即使任务暂停，也不能让第二份邀请重复提权。
                 retry.direct_backoff = false;
                 retry
@@ -398,6 +407,7 @@ impl<'a> Peers<'a> {
             } else {
                 0
             };
+            drop(pool);
             let mut peer = self.candidates[&k].clone();
             let activity = Arc::default();
             self.busy.insert(k, Arc::clone(&activity));
@@ -435,21 +445,23 @@ impl<'a> Peers<'a> {
         };
         let key = entry.key;
         let activity = self.busy.remove(&key).expect("active peer");
+        let mut pool = self.plan.peers.lock().unwrap();
+        self.plan.changed();
         // 暂停本身不算失败。但在等待 B 答复时，直连已明确失败，继续后仍要保留其退避。
         if paused && !connection_failed(&result) {
-            self.pool.finish_paused(key, &activity);
+            pool.finish_paused(key, &activity);
             return result;
         }
         let now = Instant::now();
         if matches!(result, Ok(Some(_))) {
-            self.pool.preferred = Some(key);
+            pool.preferred = Some(key);
         }
         if matches!(result, Err(BtError::Network(NetworkError::Capacity)))
             || self.resolving && matches!(result, Err(BtError::Kernel(Error::Busy)))
         {
             self.capacity_retry = Some(now + Duration::from_millis(500));
         }
-        let Some(retry) = self.pool.retry_for(key, self.limits.sources, |k| {
+        let Some(retry) = pool.retry_for(key, self.limits.sources, |k| {
             self.candidates.contains_key(k)
         }) else {
             return result;
@@ -476,6 +488,19 @@ impl<'a> Peers<'a> {
     }
 }
 
+impl Drop for Peers<'_> {
+    fn drop(&mut self) {
+        // 退出时取消在途连接，不累计失败。已经校验过的整片仍算一次有效交付。
+        if !self.busy.is_empty() {
+            let mut pool = self.plan.peers.lock().unwrap();
+            for (&key, activity) in &self.busy {
+                pool.finish_paused(key, activity);
+            }
+            self.plan.changed();
+        }
+    }
+}
+
 fn key(peer: &Peer) -> Key {
     (peer.swarm(), peer.address())
 }
@@ -483,6 +508,8 @@ fn key(peer: &Peer) -> Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bt::Swarm;
+    use std::net::SocketAddr;
 
     #[test]
     fn late_results_respect_the_retry_limit_across_candidate_rotations() {

@@ -46,7 +46,7 @@ async fn v2_identity_cannot_downgrade_to_single_hash_or_oversize_a_merkle_proof(
     let key = format!("bt2:{}", "01".repeat(32));
     let (id, d) = prepared(&f, &h, &key).await;
     let mut piece = v1(0, b"abcdefgh");
-    let root = piece.sha256;
+    let root = Sha256::digest(b"abcdefgh").into();
     assert_eq!(
         h.verify_unit(&d, piece.clone()).await,
         Err(Error::NotVerified)
@@ -90,7 +90,7 @@ async fn hybrid_excessive_padding_is_rejected_before_publishing_either_hash() {
         assert!(h.units(id).await.unwrap().is_empty());
         unit.evidence = Evidence::BtHybridPiece {
             piece,
-            root: unit.sha256,
+            root: Sha256::digest(b"abcdefgh").into(),
             height: 0,
             padding,
         };
@@ -102,7 +102,7 @@ async fn hybrid_excessive_padding_is_rejected_before_publishing_either_hash() {
 }
 
 #[tokio::test]
-async fn v2_and_hybrid_defer_recovered_piece_checks_until_the_first_upload() {
+async fn v2_and_hybrid_restore_committed_pieces_without_rechecking_them_on_upload() {
     for prefix in ["bt2", "bt-hybrid"] {
         let f = Store::new();
         let (h, w) = f.open().await;
@@ -111,26 +111,26 @@ async fn v2_and_hybrid_defer_recovered_piece_checks_until_the_first_upload() {
         let mut unit = v1(0, b"abcdefgh");
         unit.evidence = if prefix == "bt2" {
             Evidence::BtV2Piece {
-                root: unit.sha256,
+                root: Sha256::digest(b"abcdefgh").into(),
                 height: 0,
             }
         } else {
             Evidence::BtHybridPiece {
                 piece: sha1::Sha1::digest(b"abcdefgh").into(),
-                root: unit.sha256,
+                root: Sha256::digest(b"abcdefgh").into(),
                 height: 0,
                 padding: 0,
             }
         };
-        h.verify_unit(&d, unit).await.unwrap();
+        h.verify_unit(&d, unit.clone()).await.unwrap();
         h.complete(&d).await.unwrap();
         drop(d);
         close(h, w).await;
         write_with_changed_mtime(&f.path("out"), b"abcdefgX");
         let (h, w) = f.open().await;
         assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
-        reject_stale_upload(&h, id, 0..1).await;
-        assert!(h.units(id).await.unwrap().is_empty());
+        assert_buffer(buffer(&h, id, 0..1).await, b"a").await;
+        assert_eq!(h.units(id).await.unwrap(), vec![unit]);
         close(h, w).await;
     }
 }
@@ -150,7 +150,7 @@ async fn duplicate_piece_is_idempotent_but_overlap_and_switching_proof_family_ar
     );
     let mut tail = v1(4, b"efgh");
     tail.evidence = Evidence::BtV2Piece {
-        root: tail.sha256,
+        root: Sha256::digest(b"efgh").into(),
         height: 0,
     };
     assert_eq!(h.verify_unit(&d, tail).await, Err(Error::Conflict));

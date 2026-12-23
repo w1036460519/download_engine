@@ -164,8 +164,8 @@ impl Settings {
             network: Limits {
                 connections: 128,
                 per_task: 32,
-                per_ip: 8,
-                per_origin: 8,
+                per_ip: 32,
+                per_origin: 32,
                 streams_per_connection: 16,
                 task_streams: 32,
                 sources: 512,
@@ -195,7 +195,7 @@ impl Settings {
                 policy: policy(self.loopback_only),
             })
             .map_err(|_| -3)?
-            .with_parallelism(4.try_into().unwrap()),
+            .with_parallelism(10.try_into().unwrap()),
             http_jobs: self.max_concurrent_downloads,
             retry: RetryPolicy {
                 max_retries: self.max_retries,

@@ -4,16 +4,6 @@ use crate::storage::{Commit, Recovery, Settings, Store, TaskState};
 use tokio::sync::oneshot;
 
 impl Worker {
-    pub(super) async fn invalidate(&mut self, id: TaskId) -> Result<(), Error> {
-        self.engine.invalidate_file(id)?;
-        let task = self.saved(id)?;
-        self.database(Change::State(Target::Task(id)), move |db| db.revoke(&task))
-            .await?;
-        // 文件已变更，后续完成命令会失败，不能依赖其成功通知更新进度。
-        self.engine.events.publish();
-        Ok(())
-    }
-
     pub(super) fn in_background<T: Send + 'static>(
         &self,
         job: impl FnOnce() -> Result<T, Error> + Send + 'static,
@@ -38,6 +28,7 @@ impl Worker {
         rx
     }
     pub(crate) async fn recover(&mut self, store: Store, recovered: Recovery) -> Result<(), Error> {
+        self.metrics = store.call(|db| db.load_metrics()).await?;
         self.store = Some(store);
         self.engine
             .set_global_sharing(!recovered.settings.sharing_disabled);
@@ -54,52 +45,7 @@ impl Worker {
             self.scheduler.priority.insert(id, priority);
             self.engine.bandwidth().priority(id, priority);
         }
-        self.restore_limits(recovered.limits)?;
-        for record in recovered.records {
-            self.journal
-                .begin(record.command.clone(), Some(record.id))?;
-            if let Some(outcome) = record.outcome {
-                self.journal.finish(record.id, outcome);
-            } else {
-                // 受理记录可能早于 purging 标志提交，等待期间也不能重新授权。
-                if let Command::Purge(id) = record.command
-                    && self.engine.snapshot(id).is_ok()
-                {
-                    self.engine.begin_removal(id, true)?;
-                }
-                let queue = if record.command.touches_outputs() {
-                    &mut self.deferred
-                } else {
-                    &mut self.pending
-                };
-                queue.push_back(Pending {
-                    id: record.id,
-                    command: record.command,
-                    initial_policy: record.initial_policy,
-                    recovered: true,
-                    started: false,
-                    verification: None,
-                    cleanup: None,
-                });
-            }
-        }
-        self.drain_pending().await
-    }
-
-    /// 按任务隔离中断的文件命令。只有调度该任务、接续原回执或新的相关文件操作才唤醒。
-    pub(super) fn activate_deferred(&mut self, matches: impl Fn(&Pending) -> bool) -> bool {
-        let before = self.deferred.len();
-        for _ in 0..before {
-            let Some(p) = self.deferred.pop_front() else {
-                break;
-            };
-            if matches(&p) {
-                self.pending.push_back(p);
-            } else {
-                self.deferred.push_back(p);
-            }
-        }
-        self.deferred.len() != before
+        self.restore_limits(recovered.limits)
     }
 
     pub(super) async fn drain_pending(&mut self) -> Result<(), Error> {
@@ -133,6 +79,14 @@ impl Worker {
 
     pub(super) async fn flush(&mut self) -> Result<(), Error> {
         if self.store.is_some() {
+            for id in self.engine.ids() {
+                self.metrics.sample(&self.engine, id)?;
+            }
+            let changed = self.metrics.take_changes();
+            if !changed.is_empty() {
+                self.database(Change::Stable, move |db| db.save_metrics(&changed))
+                    .await?;
+            }
             let tasks = self.changed_uploads()?;
             if !tasks.is_empty() {
                 self.database(Change::Stable, move |db| db.save(&tasks))
@@ -144,13 +98,14 @@ impl Worker {
 
     pub(super) async fn persist(
         &mut self,
-        p: &Pending,
+        p: &mut Pending,
         result: Result<Outcome, Error>,
     ) -> Result<(), Error> {
         if self.store.is_none() {
             return Ok(());
         };
         let mut commit = Commit {
+            reused: std::mem::take(&mut p.reused),
             id: p.id,
             result,
             tasks: Vec::new(),
@@ -161,7 +116,9 @@ impl Worker {
         if let Ok(outcome) = result {
             match (&p.command, outcome) {
                 (_, Outcome::Added(id)) => commit.tasks.push(self.saved(id)?),
-                (Command::Remove(id) | Command::Purge(id), _) => commit.remove = Some(*id),
+                (Command::ReplaceBt(id) | Command::Remove(id) | Command::Purge(id), _) => {
+                    commit.remove = Some(*id)
+                }
                 (Command::SetLimit { scope, limit, .. }, _) => {
                     commit.limit = Some((*scope, *limit))
                 }
@@ -202,6 +159,12 @@ impl Worker {
                     }
                 }
             }
+        }
+        if let Some(id) = commit.remove {
+            self.metrics.remove(id);
+        }
+        for state in &commit.tasks {
+            self.metrics.sample(&self.engine, state.id)?;
         }
         let change = match (result, commit.remove) {
             (Ok(Outcome::Added(id)), _) | (_, Some(id)) => Change::Membership(id),

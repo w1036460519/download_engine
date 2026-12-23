@@ -1,5 +1,5 @@
 //! 受限的 HTTP/1 响应解析。只接受无内容编码的单一表示，分帧歧义在改动文件前拒绝。
-use super::{HttpError, Result, Resume, connect::Socket};
+use super::{HttpError, Result, connect::Socket};
 use crate::{Bandwidth, Direction, storage::Evidence};
 use std::time::Duration;
 use tokio::{
@@ -45,7 +45,6 @@ pub(super) struct Response {
 
 pub(super) struct Body {
     pub total: Option<u64>,
-    pub offset: u64,
     pub evidence: Option<Evidence>,
     pub framing: Framing,
 }
@@ -214,25 +213,14 @@ impl Response {
         }
     }
 
-    pub fn body(self, resume: Option<&Resume>, representation: String) -> Result<Body> {
+    pub fn body(self, representation: String) -> Result<Body> {
         if self.encoded {
             return Err(HttpError::Encoding);
         }
-        let (offset, total) = match self.status {
-            200 if self.range.is_none() => (0, self.length),
-            206 => {
-                let old = resume.ok_or(HttpError::Range)?;
-                let (total, tag) = self.interval(old.offset, None)?;
-                if total != old.total
-                    || tag != Some(old.tag.as_str())
-                    || representation != old.representation
-                {
-                    return Err(HttpError::Range);
-                }
-                (old.offset, Some(old.total))
-            }
-            _ => return Err(HttpError::Range),
-        };
+        if self.status != 200 || self.range.is_some() {
+            return Err(HttpError::Range);
+        }
+        let total = self.length;
         let framing = self.framing();
         let evidence = self
             .tag
@@ -242,7 +230,6 @@ impl Response {
                 strong_etag,
             });
         Ok(Body {
-            offset,
             total,
             evidence,
             framing,

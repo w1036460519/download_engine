@@ -15,6 +15,7 @@ pub(super) enum Observation<T> {
 }
 
 pub(super) enum Query {
+    Metrics(TaskId, Reply<Observation<super::TaskMetrics>>),
     Lookup(OperationId, Option<Box<Command>>, Reply<Receipt>), // 只核对已有操作，不重复提交
     Ids(Reply<Observation<Vec<TaskId>>>),                      // 全部任务编号
     Read(TaskId, Reply<Observation<TaskView>>),                // 单个任务状态
@@ -68,6 +69,11 @@ impl Management {
         }
     }
 
+    /// 返回恢复快照及最新已提交进度。查询本身不取样，也不写数据库。
+    pub async fn task_metrics(&self, id: TaskId) -> Result<super::TaskMetrics, Error> {
+        self.observe(|tx| Query::Metrics(id, tx)).await
+    }
+
     /// 仅在调度已决定启动该任务后调用。首次检查存在性，后续请求复用当前运行期账本。
     pub async fn prepare_task(&self, id: TaskId) -> Result<(), Error> {
         self.call(|tx| Message::PrepareTask(id, tx)).await
@@ -96,6 +102,17 @@ impl Management {
             .await
     }
 
+    /// 按键读取当前数据库中的应用配置。缺少该键时返回 None。
+    pub async fn get_config(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.call(|tx| Message::GetConfig(key.to_owned(), tx)).await
+    }
+
+    /// 传入 Some 写入字节串，传入 None 删除。应用配置与内核配置分开寻址。
+    pub async fn set_config(&self, key: &str, value: Option<Vec<u8>>) -> Result<(), Error> {
+        self.call(|tx| Message::SetConfig(key.to_owned(), value, tx))
+            .await
+    }
+
     /// 仅供可信 Manager 读取已提交的原始来源，禁止直接拼进管理接口的公开响应。
     pub async fn task_inputs(&self) -> Result<Vec<(TaskId, Vec<u8>)>, Error> {
         self.call(|tx| Message::TaskInputs(None, tx)).await
@@ -107,23 +124,7 @@ impl Management {
         Ok(rows.pop().map(|(_, data)| data))
     }
 
-    /// 调度阶段接续上次退出前已受理的文件命令。不能在控制器中阻塞等待，
-    /// 因为已有读写作业仍可能依赖控制器消息才能安全退出。
-    pub async fn resume_pending(&self) -> Result<(), Error> {
-        let receipts = self.call(Message::ResumePending).await?;
-        for receipt in receipts {
-            // 单项失败已持久化回执，不阻断其他任务。控制器故障必须报告给 Manager。
-            if let Err(error) = receipt.wait().await
-                && (error == Error::Closed
-                    || matches!(receipt.phase(), super::Phase::Unconfirmed(_)))
-            {
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-
-    /// 重查在途或已完成操作。若上次会话中断了文件操作，按原编号接续该操作。
+    /// 重查本次运行中的操作。
     /// 记录已过期则返回 UnknownOperation。
     pub async fn operation(&self, id: OperationId) -> Result<Receipt, Error> {
         request(&self.queries, |tx| Query::Lookup(id, None, tx)).await

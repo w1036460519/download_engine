@@ -1,16 +1,24 @@
-//! 操作先落库再返回受理回执。任务变更和最终回执在同一短事务中提交。
-use super::{Commit, Record, RecoveredTask, Recovery, Settings, TaskState};
+//! 运行期命令与回执只驻留内存。任务、输入、文件归属与配置在完成时一并提交。
+mod files;
+mod migration;
+
+use super::{Commit, RecoveredTask, Recovery, Settings, TaskState, progress};
 use crate::{
     Error, Scope, TaskId,
-    controller::{Command, OperationId, SavedLimit},
+    bt::catalog::Import,
+    controller::{OperationId, Outcome, SavedLimit},
 };
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::HashSet, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 const APPLICATION_ID: i32 = 0x514B444C;
-// 只接受当前版本。已有库在校验通过前不得建表、修改数据或触碰任务输出。
-const VERSION: i32 = 7;
+const VERSION: i32 = 9;
 
 #[cfg(test)]
 mod tests;
@@ -46,14 +54,57 @@ pub(super) fn decode<T: DeserializeOwned>(value: Vec<u8>) -> Result<T, Error> {
     serde_json::from_slice(&value).map_err(|_| Error::InvalidStore)
 }
 
+/// 仅添加命令有宿主输入或导入元数据，其他命令不需要在数据库层复制一份。
+pub(super) struct PendingInput {
+    pub input: Option<Vec<u8>>,
+    pub import: Option<Import>,
+}
+
 pub(crate) struct Database {
     pub(super) conn: Connection,
     pub(super) namespace: i64,
-    keep: i64,
+    pub(super) parts_root: PathBuf,
+    pub(super) pending: HashMap<i64, PendingInput>,
+    last_id: i64,
+    reserved_until: i64,
 }
 
 impl Database {
-    pub(crate) fn tracker_resume(
+    /// 应用键统一加前缀，宿主不能覆盖内核配置，即使原始键也叫 kernel/settings。
+    pub(crate) fn get_config(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        use rusqlite::OptionalExtension;
+        if key.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM config WHERE key='app/'||?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_config(&self, key: &str, value: Option<Vec<u8>>) -> Result<(), Error> {
+        if key.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        if let Some(value) = value {
+            self.conn.execute(
+                "INSERT INTO config(key,value) VALUES('app/'||?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, value],
+            )?;
+        } else {
+            self.conn
+                .execute("DELETE FROM config WHERE key='app/'||?1", [key])?;
+        }
+        Ok(())
+    }
+
+    /// 任务恢复数据是协议层生成的快照。固定以任务号作为主键，保留原有外键级联清理。
+    pub(crate) fn task_resume(
         &mut self,
         id: TaskId,
         data: Option<Vec<u8>>,
@@ -64,7 +115,7 @@ impl Database {
         }
         if let Some(data) = data {
             self.conn.execute(
-                "INSERT INTO tracker_resume(task,snapshot) VALUES(?1,?2)
+                "INSERT INTO task_resume(task,snapshot) VALUES(?1,?2)
                 ON CONFLICT(task) DO UPDATE SET snapshot=excluded.snapshot",
                 params![id.1, data],
             )?;
@@ -73,7 +124,7 @@ impl Database {
             Ok(self
                 .conn
                 .query_row(
-                    "SELECT snapshot FROM tracker_resume WHERE task=?1",
+                    "SELECT snapshot FROM task_resume WHERE task=?1 AND snapshot IS NOT NULL",
                     [id.1],
                     |r| r.get(0),
                 )
@@ -82,12 +133,12 @@ impl Database {
     }
 
     #[cfg(test)]
-    pub(super) fn open(path: &Path, keep: usize) -> Result<Self, Error> {
-        Self::open_at(path, keep, false)
+    pub(super) fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_at(path, false)
     }
 
     /// 与断点写入共用 Store 打开时确定的绝对路径。
-    pub(super) fn open_at(path: &Path, keep: usize, application: bool) -> Result<Self, Error> {
+    pub(super) fn open_at(path: &Path, application: bool) -> Result<Self, Error> {
         let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_CREATE
@@ -116,24 +167,59 @@ impl Database {
             tx.execute_batch(include_str!("schema.sql"))?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
+            let namespace: i64 =
+                tx.query_row("SELECT (random() & 9223372036854775807) | 1", [], |r| {
+                    r.get(0)
+                })?;
             tx.execute(
-                "INSERT INTO kernel(singleton,namespace,settings)
-                 VALUES (1, (random() & 9223372036854775807) | 1,?1)",
-                [encode(&Settings::default())?],
+                "INSERT INTO config(key,value,revision) VALUES ('kernel/namespace',?1,0),('kernel/settings',?2,NULL)",
+                params![encode(&namespace)?,encode(&Settings::default())?],
             )?;
+        } else if app == APPLICATION_ID && matches!(version, 7 | 8) {
+            migration::upgrade(&tx, version)?;
         } else if app != APPLICATION_ID || version != VERSION {
             return Err(Error::InvalidStore);
         }
-        let namespace =
-            tx.query_row("SELECT namespace FROM kernel WHERE singleton=1", [], |r| {
-                r.get(0)
-            })?;
+        let (raw, last_id): (Vec<u8>, i64) = tx.query_row(
+            "SELECT value,revision FROM config WHERE key='kernel/namespace'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let namespace: i64 = decode(raw)?;
+        if namespace <= 0 {
+            return Err(Error::InvalidStore);
+        }
         tx.commit()?;
+        let parent = path.parent().ok_or(Error::InvalidInput)?;
+        let parts_root = if application {
+            parent.parent().ok_or(Error::InvalidInput)?
+        } else {
+            parent
+        }
+        .join(".parts");
         Ok(Self {
             conn,
             namespace,
-            keep: i64::try_from(keep).map_err(|_| Error::InvalidInput)?,
+            parts_root,
+            pending: HashMap::new(),
+            last_id,
+            reserved_until: last_id,
         })
+    }
+
+    /// 只持久化已预留编号的上限。进程异常退出可跳号，旧回执不会误指向新任务。
+    pub(super) fn allocate_id(&mut self) -> Result<OperationId, Error> {
+        let id = self.last_id.checked_add(1).ok_or(Error::IdExhausted)?;
+        if id > self.reserved_until {
+            let upper = self.last_id.saturating_add(1024);
+            self.conn.execute(
+                "UPDATE config SET revision=?1 WHERE key='kernel/namespace'",
+                [upper],
+            )?;
+            self.reserved_until = upper;
+        }
+        self.last_id = id;
+        Ok(OperationId(self.namespace, id))
     }
 
     pub(super) fn write_tasks(conn: &Connection, tasks: &[TaskState]) -> Result<(), Error> {
@@ -141,15 +227,44 @@ impl Database {
             "INSERT INTO tasks(id,state) VALUES (?1,?2)
             ON CONFLICT(id) DO UPDATE SET state=excluded.state WHERE tasks.state<>excluded.state",
         )?;
-        for t in tasks {
-            stmt.execute(params![t.id.1, encode(t)?])?;
-            if let Some(file) = t.manifest.as_ref().and_then(|m| m.single()) {
-                conn.execute(
-                    "INSERT INTO files(task,path) VALUES(?1,?2)
-                    ON CONFLICT(task) DO NOTHING",
-                    params![t.id.1, file.path.to_str().ok_or(Error::InvalidInput)?],
-                )?;
+        for task in tasks {
+            if stmt.execute(params![task.id.1, encode(task)?])? == 0 {
+                continue;
             }
+            Self::ensure_layout(conn, task)?;
+        }
+        Ok(())
+    }
+
+    /// 磁链建档时没有清单，后续绑定与首次提交种子使用同一条路径。
+    fn ensure_layout(conn: &Connection, task: &TaskState) -> Result<(), Error> {
+        let Some(manifest) = &task.manifest else {
+            return Ok(());
+        };
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_files WHERE task=?1)",
+            [task.id.1],
+            |r| r.get::<_, bool>(0),
+        )? {
+            Self::save_files(conn, task.id, manifest)?;
+        }
+        if manifest.stream() {
+            let length = task.stream_end.map(|s| s.length).or(task.http_length);
+            conn.execute(
+                "UPDATE task_files SET size=?2 WHERE task=?1 AND size IS NOT ?2",
+                params![task.id.1, length.map(u64::to_be_bytes)],
+            )?;
+        }
+        if task.key.protocol == crate::Protocol::Bt {
+            let fingerprint = manifest
+                .bt_binding
+                .as_ref()
+                .unwrap_or(&task.key.fingerprint);
+            conn.execute(
+                "UPDATE tasks SET metadata_id=(SELECT id FROM task_metadata WHERE fingerprint=?2)
+                WHERE id=?1 AND metadata_id IS NULL",
+                params![task.id.1, fingerprint],
+            )?;
         }
         Ok(())
     }
@@ -162,40 +277,36 @@ impl Database {
     }
 
     pub fn finish(&mut self, c: Commit) -> Result<(), Error> {
+        let input = self.pending.remove(&c.id.1);
+        let Ok(outcome) = c.result else {
+            return Ok(());
+        };
         let tx = self.conn.transaction()?;
         Self::write_tasks(&tx, &c.tasks)?;
-        if let Ok(crate::controller::Outcome::Added(id)) = c.result
-            && (id.1 == c.id.1
-                || tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM staged_layouts WHERE operation=?1)",
-                    [c.id.1],
-                    |row| row.get::<_, bool>(0),
-                )?)
-            && let Some(manifest) = c.tasks.first().and_then(|t| t.manifest.as_ref())
-            && manifest.single().is_none()
-        {
-            let mut insert = tx.prepare("INSERT INTO layout_claims(task,path) VALUES(?1,?2)")?;
-            for file in manifest.files() {
-                insert.execute(params![
-                    id.1,
-                    file.path.to_str().ok_or(Error::InvalidInput)?
-                ])?;
+        if let Outcome::Added(id) = outcome {
+            if let Some(input) = input
+                && (id.1 == c.id.1
+                    || input
+                        .import
+                        .as_ref()
+                        .is_some_and(|meta| meta.preview.is_none()))
+            {
+                Self::finish_import(&tx, id, &input)?;
             }
-        }
-        if matches!(c.result, Ok(crate::controller::Outcome::Added(_)) | Err(_)) {
-            Self::finish_import(&tx, c.id, c.result)?;
-            // 只有首次创建才接收来源。重复添加、绑定磁链和失败命令均不得覆盖原来源。
-            if matches!(c.result, Ok(crate::controller::Outcome::Added(id)) if id.1 == c.id.1) {
-                tx.execute("UPDATE task_inputs SET task=?1,operation=NULL,initial_policy=NULL WHERE operation=?1", [c.id.1])?;
-            } else {
-                tx.execute("DELETE FROM task_inputs WHERE operation=?1", [c.id.1])?;
+            // 磁链绑定沿用原任务号。首次建档与绑定都要在关联元数据后保存可复用的片。
+            if !c.reused.is_empty() {
+                let bitmap = progress::encode_progress(&tx, id, c.reused)?;
+                progress::save(&tx, id, &bitmap)?;
             }
         }
         if let Some(id) = c.remove {
             tx.execute("DELETE FROM tasks WHERE id=?1", [id.1])?;
         }
         if let Some(settings) = c.settings {
-            tx.execute("UPDATE kernel SET settings=?1", [encode(&settings)?])?;
+            tx.execute(
+                "UPDATE config SET value=?1 WHERE key='kernel/settings'",
+                [encode(&settings)?],
+            )?;
         }
         if let Some((scope, limit)) = c.limit {
             let task = match scope {
@@ -203,56 +314,19 @@ impl Database {
                 _ => None,
             };
             tx.execute(
-                "INSERT INTO body_limits(scope,task,revision,setting) VALUES (?1,?2,?3,?4)
-                 ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision, setting=excluded.setting",
-                params![encode(&scope)?, task, c.id.1, encode(&limit)?],
+                "INSERT INTO config(key,value,task,revision) VALUES ('kernel/limit/'||CAST(?1 AS TEXT),?2,?3,?4)
+                 ON CONFLICT(key) DO UPDATE SET revision=excluded.revision,value=excluded.value",
+                params![encode(&scope)?,encode(&limit)?, task, c.id.1],
             )?;
         }
-        tx.execute("UPDATE kernel SET finished=finished+1", [])?;
-        let updated = tx.execute(
-            "UPDATE operations SET outcome=?1,finished=(SELECT finished FROM kernel)
-            WHERE id=?2 AND outcome IS NULL",
-            params![encode(&c.result)?, c.id.1],
-        )?;
-        if updated != 1 {
-            return Err(Error::InvalidStore);
-        }
-        tx.execute("DELETE FROM staged_layouts WHERE operation=?1", [c.id.1])?;
-        tx.execute(
-            "DELETE FROM operations WHERE finished <= (SELECT finished FROM kernel)-?1",
-            [self.keep],
-        )?;
         tx.commit()?;
         Ok(())
-    }
-
-    fn records(&self) -> Result<Vec<Record>, Error> {
-        self.conn.execute(
-            "DELETE FROM operations WHERE finished <= (SELECT finished FROM kernel)-?1",
-            [self.keep],
-        )?;
-        let mut stmt = self.conn.prepare(
-            "SELECT id,command,outcome,initial_policy FROM operations
-             LEFT JOIN task_inputs ON operation=id
-             ORDER BY finished IS NULL, finished, id",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut records = Vec::new();
-        while let Some(row) = rows.next()? {
-            records.push(Record {
-                id: OperationId(self.namespace, row.get(0)?),
-                command: decode(row.get(1)?)?,
-                outcome: row.get::<_, Option<Vec<u8>>>(2)?.map(decode).transpose()?,
-                initial_policy: row.get::<_, Option<Vec<u8>>>(3)?.map(decode).transpose()?,
-            });
-        }
-        Ok(records)
     }
 
     fn limits(&self) -> Result<Vec<(Scope, SavedLimit)>, Error> {
         let mut stmt = self
             .conn
-            .prepare("SELECT scope, task, revision, setting FROM body_limits")?;
+            .prepare("SELECT CAST(substr(key,14) AS BLOB),task,revision,value FROM config WHERE key GLOB 'kernel/limit/*'")?;
         let mut rows = stmt.query([])?;
         let mut limits = Vec::new();
         while let Some(row) = rows.next()? {
@@ -295,10 +369,8 @@ impl Database {
             };
             let (ranges, disk) = self.check_layout(&mut state, mode)?;
             (ranges, Some(Arc::new(disk)))
-        } else if skip {
-            (Vec::new(), None)
         } else {
-            (self.checkpoint_ranges(&state)?, None)
+            (Vec::new(), None)
         };
         Ok(RecoveredTask {
             state,
@@ -309,19 +381,11 @@ impl Database {
     }
 
     pub fn recover(&mut self) -> Result<Recovery, Error> {
-        self.recover_moves(None)?;
-        let settings = decode(
-            self.conn
-                .query_row("SELECT settings FROM kernel", [], |r| r.get(0))?,
-        )?;
-        let records = self.records()?;
-        let removing: HashSet<_> = records
-            .iter()
-            .filter_map(|r| match r.command {
-                Command::Remove(id) | Command::Purge(id) if r.outcome.is_none() => Some(id),
-                _ => None,
-            })
-            .collect();
+        let settings = decode(self.conn.query_row(
+            "SELECT value FROM config WHERE key='kernel/settings' ",
+            [],
+            |r| r.get(0),
+        )?)?;
         let encoded = self
             .conn
             .prepare("SELECT id,state FROM tasks ORDER BY id")?
@@ -333,17 +397,14 @@ impl Database {
             if state.id != TaskId(self.namespace, seq) {
                 return Err(Error::InvalidStore);
             }
-            // 上次已受理删除的任务不再授权内容，清理命令按原操作号接续。
-            let skip = removing.contains(&state.id);
             tasks.push(super::with_task(state.id, || {
-                self.task_snapshot(state, skip)
+                self.task_snapshot(state, false)
             })?);
         }
         Ok(Recovery {
             settings,
             limits: self.limits()?,
             tasks,
-            records,
         })
     }
 }

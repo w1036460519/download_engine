@@ -180,8 +180,9 @@ async fn only_the_app_entry_can_replace_the_old_engine_database() {
         shutdown(h, worker).await;
         let conn = Connection::open(&path).unwrap();
         assert!(!conn.table_exists(None, "task_extents").unwrap());
-        assert!(!conn.table_exists(None, "task_files").unwrap());
-        assert!(conn.table_exists(None, "kernel").unwrap());
+        assert!(conn.table_exists(None, "task_files").unwrap());
+        assert!(conn.table_exists(None, "config").unwrap());
+        assert!(!conn.table_exists(None, "operations").unwrap());
         assert_eq!(fs::read(&f.file).unwrap(), b"abcdefgh");
     }
 }
@@ -216,17 +217,14 @@ async fn application_directory_leaves_foreign_database_or_damaged_file_untouched
 async fn disabling_sharing_commits_uploads_and_service_before_ack() {
     let f = Fixture::new();
     let (h, worker) = f.open().await;
-    let bt = f.create(&h, Protocol::Bt).await;
-    let down = h.download_ready(bt).await.unwrap();
-    h.checkpoint(&down, f.block(0..8)).await.unwrap();
-    h.complete(&down).await.unwrap();
-    drop(down);
+    let bt = f.seed(&h).await;
     let up = h.upload_ready(bt, 0..4).await.unwrap();
-    let mut req = up
+    let req = up
         .try_reserve(DiskId(1), 0..4, Instant::now() + Duration::from_secs(10))
         .unwrap();
-    req.transfer(4, Ok).await.unwrap();
-    drop((up, req));
+    let mut buffer = h.read_upload(req).await.unwrap();
+    buffer.send(|bytes| Ok(bytes.len())).await.unwrap();
+    drop((up, buffer));
     tokio::time::advance(Duration::from_secs(2)).await;
     apply(&h, Command::GlobalSharing(false)).await;
     let before = h.snapshot(bt).await.unwrap().task;
@@ -478,31 +476,26 @@ async fn unsupported_scopes_are_not_saved_and_bad_rates_fail_decoding() {
     shutdown(h, worker).await;
     let db = Connection::open(&f.db).unwrap();
     assert_eq!(
-        db.query_row("SELECT count(*) FROM body_limits", [], |r| r
-            .get::<_, u32>(0))
-            .unwrap(),
-        0
-    );
-    assert_eq!(
         db.query_row(
-            "SELECT count(*) FROM operations WHERE instr(command,'Peer')>0",
+            "SELECT count(*) FROM config WHERE key GLOB 'kernel/limit/*'",
             [],
             |r| r.get::<_, u32>(0)
         )
         .unwrap(),
         0
     );
+    assert!(!db.table_exists(None, "operations").unwrap());
 }
 
 #[tokio::test]
-async fn failed_commit_does_not_publish_and_restart_replays_once() {
+async fn failed_commit_keeps_prior_limit_and_never_replays_on_restart() {
     let f = Fixture::new();
     let (h, worker) = f.open().await;
     let scope = Scope::Combined;
     let old = apply(&h, set(scope, None, rate(8))).await;
     shutdown(h, worker).await;
     Connection::open(&f.db).unwrap().execute_batch(
-        "CREATE TRIGGER fail_limit BEFORE UPDATE ON operations BEGIN SELECT RAISE(ABORT,'disk full'); END;"
+        "CREATE TRIGGER fail_limit BEFORE UPDATE ON config WHEN NEW.key GLOB 'kernel/limit/*' BEGIN SELECT RAISE(ABORT,'disk full'); END;"
     ).unwrap();
     let (h, worker) = f.open().await;
     let cmd = set(scope, Some(old), Limit::Blocked);
@@ -513,7 +506,11 @@ async fn failed_commit_does_not_publish_and_restart_replays_once() {
     {
         let db = Connection::open(&f.db).unwrap();
         let value: Vec<u8> = db
-            .query_row("SELECT setting FROM body_limits", [], |r| r.get(0))
+            .query_row(
+                "SELECT value FROM config WHERE key GLOB 'kernel/limit/*'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(serde_json::from_slice::<Limit>(&value).unwrap(), rate(8));
         db.execute_batch("DROP TRIGGER fail_limit").unwrap();
@@ -521,12 +518,15 @@ async fn failed_commit_does_not_publish_and_restart_replays_once() {
     let (h, worker) = f.open().await;
     let m = h.management();
     assert_eq!(
-        m.retry(receipt.id(), cmd).await.unwrap().wait().await,
-        Ok(Outcome::Applied)
+        m.retry(receipt.id(), cmd.clone()).await.err(),
+        Some(Error::UnknownOperation)
     );
     let view = m.limit(scope).await.unwrap();
-    assert_eq!(view.current, Limit::Blocked);
-    assert_eq!(view.saved.unwrap().revision, receipt.id());
+    assert_eq!(view.current, rate(8));
+    assert_eq!(view.saved.unwrap().revision, old);
+    let new = apply(&h, cmd).await;
+    assert_ne!(new, receipt.id());
+    assert_eq!(m.limit(scope).await.unwrap().current, Limit::Blocked);
     shutdown(h, worker).await;
 }
 
@@ -547,7 +547,11 @@ async fn fresh_limits_are_empty_and_wrong_task_owner_is_rejected() {
     shutdown(h, worker).await;
     let db = Connection::open(&f.db).unwrap();
     let n = serde_json::to_value(ed).unwrap()[1].as_i64().unwrap();
-    db.execute("UPDATE body_limits SET task=?1", [n]).unwrap();
+    db.execute(
+        "UPDATE config SET task=?1 WHERE key GLOB 'kernel/limit/*'",
+        [n],
+    )
+    .unwrap();
     drop(db);
     assert!(matches!(
         EngineHandle::open(config(), &f.db).await,

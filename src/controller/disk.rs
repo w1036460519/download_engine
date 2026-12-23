@@ -5,90 +5,9 @@ use crate::{
     storage::{Managed, Unit},
     transfer::RequestLease,
 };
-use std::{io, sync::Arc};
-
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
-
-// 缓存只弱引用控制器。管理端释放最后一个句柄时，仍能通知持有预读数据的上传方退出。
-struct DiskAccess {
-    slots: Arc<Semaphore>,
-    sender: mpsc::WeakSender<Message>,
-}
-
-impl DiskAccess {
-    async fn execute<T: Send + 'static>(
-        &self,
-        lease: &Lease,
-        permit: OwnedSemaphorePermit,
-        job: impl FnOnce(&Managed) -> Result<T, Error> + Send + 'static,
-    ) -> Result<T, Error> {
-        let disk = lease.run.managed.clone().ok_or(Error::Unsupported)?;
-        let sender = self.sender.clone();
-        let guard = lease.clone();
-        let (result, notice) = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let written = guard.run.downloading().then(|| disk.written());
-            let result = if guard.is_cancelled() {
-                Err(Error::Stale)
-            } else {
-                crate::storage::with_task(guard.run.task_id(), || job(&disk))
-            };
-            // 在实际写盘线程发出通知。外层等待超时也不会漏掉已写入的进度。
-            if written.is_some_and(|before| before != disk.written()) {
-                guard.run.events.publish();
-            }
-            let notice = if matches!(result, Err(Error::FileChanged)) {
-                disk.revoke();
-                // 外层 future 即使因超时被丢弃，文件变化也必须独立通知控制器。
-                Some(tokio::spawn(async move {
-                    let tx = sender.upgrade().ok_or(Error::Closed)?;
-                    let (reply, rx) = oneshot::channel();
-                    tx.send(Message::Changed(guard, reply))
-                        .await
-                        .map_err(|_| Error::Closed)?;
-                    rx.await.map_err(|_| Error::Closed)?
-                }))
-            } else {
-                None
-            };
-            (result, notice)
-        })
-        .await
-        .map_err(|_| Error::Storage)?;
-        if let Some(notice) = notice {
-            notice.await.map_err(|_| Error::Storage)??;
-        }
-        if lease.is_cancelled() && result.is_ok() {
-            return Err(Error::Stale);
-        }
-        result
-    }
-
-    // 已取得正文令牌，只进行一次版本复核。不占着令牌等待其他磁盘作业。
-    async fn before_send(&self, lease: Lease, range: std::ops::Range<u64>) -> io::Result<()> {
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
-        self.execute(&lease, permit, move |disk| disk.check_send(&range))
-            .await
-            .map_err(|error| match error {
-                Error::Busy => io::ErrorKind::WouldBlock.into(),
-                Error::Storage => io::Error::other("文件状态读取失败"),
-                _ => io::ErrorKind::Interrupted.into(),
-            })
-    }
-}
+use std::io;
 
 impl EngineHandle {
-    fn disk_access(&self) -> Result<DiskAccess, Error> {
-        Ok(DiskAccess {
-            slots: self.sync.as_ref().ok_or(Error::Unsupported)?.0.clone(),
-            sender: self.management.sender.downgrade(),
-        })
-    }
-
     async fn disk_job<T: Send + 'static>(
         &self,
         lease: &Lease,
@@ -101,57 +20,129 @@ impl EngineHandle {
         if lease.run.downloading() != download {
             return Err(Error::InvalidInput);
         }
-        let access = self.disk_access()?;
+        let disk = lease.run.managed.clone().ok_or(Error::Unsupported)?;
+        let slots = self.sync.as_ref().ok_or(Error::Unsupported)?.0.clone();
         let permit = tokio::select! {
-            p=access.slots.clone().acquire_owned()=>p.map_err(|_|Error::Closed)?,
-            _=lease.cancelled()=>return Err(Error::Stale),
+            permit = slots.acquire_owned() => permit.map_err(|_| Error::Closed)?,
+            _ = lease.cancelled() => return Err(Error::Stale),
         };
-        access.execute(lease, permit, job).await
+        let guard = lease.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let written = guard.run.downloading().then(|| disk.written());
+            let result = if guard.is_cancelled() {
+                Err(Error::Stale)
+            } else {
+                crate::storage::with_task(guard.run.task_id(), || job(&disk))
+            };
+            // 在实际写盘线程发出通知。外层等待超时也不会漏掉已写入的进度。
+            if written.is_some_and(|before| before != disk.written()) {
+                guard.run.events.publish();
+            }
+            result
+        })
+        .await
+        .map_err(|_| Error::Storage)?;
+        if lease.is_cancelled() && result.is_ok() {
+            return Err(Error::Stale);
+        }
+        result
     }
 
     pub(crate) async fn prepare_http(
         &self,
         lease: &Lease,
-        offset: u64,
+        restart: bool,
         length: Option<u64>,
+        layout: Option<crate::http::HttpLayout>,
     ) -> Result<(), Error> {
-        self.call(|tx| Message::HttpBody(lease.clone(), offset, length, tx))
+        // 替换表示前等旧作业放开写锁，再撤销断点，最后允许截断。
+        let mut writers = lease.writers().await?;
+        self.call(|tx| Message::HttpBody(lease.clone(), restart, length, tx))
             .await?;
-        self.disk_job(lease, true, move |disk| disk.prepare_stream(offset))
-            .await
-    }
-
-    // 未知长度的最后一次读取可能不满窗口。写入仅覆盖已计费的前缀，缓冲仍按原申请量持有。
-    pub(crate) async fn write_tail(
-        &self,
-        window: RequestLease,
-        data: Vec<u8>,
-    ) -> Result<(), Error> {
-        let owner = window.owner().clone();
-        let range = window.interval().start..window.remaining().start;
-        if data.len() as u64 != range.end - range.start
-            || owner.run.protocol() != crate::Protocol::Http
-        {
-            return Err(Error::InvalidInput);
-        }
-        self.disk_job(&owner, true, move |disk| {
-            let _window = window;
-            disk.write(range, &data)
+        self.disk_job(lease, true, move |disk| {
+            disk.prepare_stream(layout, restart, &mut writers)
         })
         .await
+    }
+
+    /// 刷盘和游标更新在同一阻塞作业内完成。等待数据库时已释放写锁。
+    pub(crate) async fn sync_http_piece(
+        &self,
+        lease: &Lease,
+        index: usize,
+        finished: bool,
+    ) -> Result<(), Error> {
+        let mut writers = lease.writers().await?;
+        let changed = self
+            .disk_job(lease, true, move |disk| {
+                disk.sync_http_piece(index, finished, &mut writers)
+            })
+            .await?;
+        if changed {
+            self.call(|tx| Message::HttpCheckpoint(lease.clone(), tx))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 暂停、超时或传输异常会丢弃网络 future，已经启动的磁盘写入仍会持锁到完成。
+    pub(crate) async fn drain_http(&self, lease: &Lease) -> Result<(), Error> {
+        let mut writers = lease.draining_writers().await?;
+        let disk = lease.run.managed.clone().ok_or(Error::Unsupported)?;
+        let Some(layout) = disk.http_layout()? else {
+            return Ok(());
+        };
+        let guard = lease.clone();
+        let slots = self.sync.as_ref().ok_or(Error::Unsupported)?.0.clone();
+        let permit = slots.acquire_owned().await.map_err(|_| Error::Closed)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            crate::storage::with_task(guard.run.task_id(), || {
+                for index in 0..layout.pieces.len() {
+                    disk.sync_http_piece(index, false, &mut writers)?;
+                }
+                Ok::<_, Error>(())
+            })
+        })
+        .await
+        .map_err(|_| Error::Storage)??;
+        self.call(|tx| Message::HttpCheckpoint(lease.clone(), tx))
+            .await
     }
 
     /// 将一个已收齐的下载窗口按逻辑偏移写入文件清单。接管缓冲与窗口，写完后自动释放。
     /// 禁止写入填充区、已封存的校验单元或跳过未知长度流的前缀。
     pub async fn write(&self, window: RequestLease, data: Vec<u8>) -> Result<(), Error> {
-        let owner = window.owner().clone();
+        let bytes = data.len();
         let range = window.interval();
-        if !window.remaining().is_empty() || data.len() as u64 != range.end - range.start {
+        if !window.remaining().is_empty() || bytes as u64 != range.end - range.start {
             return Err(Error::InvalidInput);
         }
+        self.write_chunk(window, data, bytes, ()).await.map(drop)
+    }
+
+    /// 用已计费的接收位置反推本次写入范围。写完后归还窗口和缓冲，供下一次读取复用。
+    /// 写盘期间持有片的领取凭证，连接被取消时也要等写完才能交给其他来源。
+    pub(crate) async fn write_chunk<T: Send + 'static>(
+        &self,
+        window: RequestLease,
+        data: Vec<u8>,
+        bytes: usize,
+        hold: T,
+    ) -> Result<(RequestLease, Vec<u8>), Error> {
+        let owner = window.owner().clone();
+        let end = window.remaining().start;
+        let start = end.checked_sub(bytes as u64).ok_or(Error::InvalidInput)?;
+        if start < window.interval().start || bytes == 0 || bytes > data.len() {
+            return Err(Error::InvalidInput);
+        }
+        // 锁跟着实际写盘作业走。即使 Peer 中途退出，其他 Peer 也要等该次写盘结束。
+        let mut writers = owner.writers().await?;
         self.disk_job(&owner, true, move |disk| {
-            let _window = window;
-            disk.write(range, &data)
+            let _hold = hold;
+            disk.write(start..end, &data[..bytes], &mut writers)?;
+            Ok((window, data))
         })
         .await
     }
@@ -167,10 +158,22 @@ impl EngineHandle {
 
     /// 从磁盘复核完整单元。成功后提交断点，按文件选择和整片授权更新进度及分享范围。
     pub async fn verify_unit(&self, lease: &Lease, unit: Unit) -> Result<(), Error> {
+        self.verify_holding(lease, unit, ()).await
+    }
+
+    /// 校验会补写跨文件片。即使 Peer 此时断开，后台作业结束前也不能重复领取。
+    pub(crate) async fn verify_holding<T: Send + 'static>(
+        &self,
+        lease: &Lease,
+        unit: Unit,
+        hold: T,
+    ) -> Result<(), Error> {
         let protocol = lease.run.protocol();
         let proof = unit.clone();
+        let mut writers = lease.writers().await?;
         self.disk_job(lease, true, move |disk| {
-            disk.verify(protocol, &proof, false)
+            let _hold = hold;
+            disk.verify(protocol, &proof, Some(&mut writers))
         })
         .await?;
         self.call(|tx| Message::Unit(lease.clone(), Box::new(unit), tx))
@@ -179,11 +182,21 @@ impl EngineHandle {
 
     /// 查询管理文件中已持久化的完整单元，偏移使用协议逻辑坐标。
     pub async fn units(&self, id: TaskId) -> Result<Vec<Unit>, Error> {
+        self.restored_units(id).await?.collect()
+    }
+
+    pub(crate) async fn restored_units(
+        &self,
+        id: TaskId,
+    ) -> Result<crate::storage::RestoredUnits, Error> {
         self.call(|tx| Message::Units(id, tx)).await
     }
 
     pub(super) async fn finish_layout(&self, lease: &Lease) -> Result<(), Error> {
-        let end = self.disk_job(lease, true, |disk| disk.finish(None)).await?;
+        let mut writers = lease.writers().await?;
+        let end = self
+            .disk_job(lease, true, move |disk| disk.finish(&mut writers))
+            .await?;
         self.call(|tx| Message::End(lease.clone(), end, tx)).await
     }
 
@@ -191,7 +204,6 @@ impl EngineHandle {
     pub async fn read_upload(&self, window: RequestLease) -> Result<UploadBuffer, Error> {
         window.check_start()?;
         let lease = window.owner().clone();
-        let disk = lease.run.managed.clone().ok_or(Error::Unsupported)?;
         let (window, data) = self
             .disk_job(&lease, false, move |disk| {
                 window.check_start()?;
@@ -200,9 +212,7 @@ impl EngineHandle {
             })
             .await?;
         Ok(UploadBuffer {
-            access: self.disk_access()?,
             window,
-            disk,
             data,
             cursor: 0,
         })
@@ -212,9 +222,7 @@ impl EngineHandle {
 /// 一个已预读且未撤权的上传请求。缓冲区仅在带宽许可有效的非阻塞写回调内可见。
 #[must_use]
 pub struct UploadBuffer {
-    access: DiskAccess,
     window: RequestLease,
-    disk: Arc<Managed>,
     data: Vec<u8>,
     cursor: usize,
 }
@@ -284,20 +292,15 @@ impl UploadBuffer {
         self.window.cancelled().await;
     }
 
-    /// 连接可写时调用一次。闭包只能写入所给前缀。文件变化或分享撤销时不再传入数据。
+    /// 连接可写时发送预读的正文。获取带宽许可后仍需检查分享授权，无需再次访问磁盘。
     pub async fn send(
         &mut self,
         try_write: impl FnOnce(&[u8]) -> io::Result<usize>,
     ) -> io::Result<usize> {
         let start = self.cursor;
-        let range = self.window.remaining();
-        let check = self.access.before_send(self.window.owner().clone(), range);
         let sent = self
             .window
-            .transfer_ready(self.remaining(), check, |n| {
-                if self.disk.revoked() {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
+            .transfer_ready(self.remaining(), |n| {
                 try_write(&self.data[start..start + n])
             })
             .await?;

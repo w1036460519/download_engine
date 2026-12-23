@@ -54,18 +54,7 @@ impl Service {
         let operation = m.submit(action.command).await?;
         operation.wait().await?;
         match effect {
-            Effect::Remove(id) => {
-                self.magnets.lock().await.remove(&id);
-                let layout = self.layouts.lock().await.remove(&id);
-                if let Some(layout) = layout {
-                    layout.abort();
-                    let _ = layout.await;
-                }
-                self.file_specs.lock().await.remove(&id);
-                self.tracker_updates.lock().await.remove(&id);
-                self.unavailable.lock().await.remove(&id);
-                self.changes.lock().await.removed(id);
-            }
+            Effect::Remove(id) => self.forget_task(id).await,
             Effect::Schedule(target, retry) => {
                 // 继续的完成条件是入队，不能等待远端、元数据或正文。只注册缺少的驱动。
                 if let Target::Task(id) = target {
@@ -79,6 +68,20 @@ impl Service {
             Effect::Settings => {}
         }
         receipt(operation)
+    }
+
+    /// 内核已排空旧实例后再解除宿主订阅。调用方持有 adding 锁。
+    pub(super) async fn forget_task(&self, id: TaskId) {
+        self.magnets.lock().await.remove(&id);
+        let layout = self.layouts.lock().await.remove(&id);
+        if let Some(layout) = layout {
+            layout.abort();
+            let _ = layout.await;
+        }
+        self.file_specs.lock().await.remove(&id);
+        self.tracker_updates.lock().await.remove(&id);
+        self.unavailable.lock().await.remove(&id);
+        self.changes.lock().await.removed(id);
     }
 
     async fn notify_target(&self, target: Target) -> Result<(), Error> {

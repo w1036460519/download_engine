@@ -85,11 +85,43 @@ impl Service {
             })
         };
         if let Some(id) = source.find(&self.kernel.management()).await? {
+            if let Source::ImportedTorrent(request) = &source {
+                let Source::ImportedTorrent(saved) = self.saved_context(id).await? else {
+                    return Err(Error::InvalidStore);
+                };
+                // 同一个预览请求号只能重试原件和原目录，不能拿它给另一份种子改配置。
+                if saved.fingerprint != request.fingerprint || saved.directory != request.directory
+                {
+                    return Err(Error::Conflict);
+                }
+            }
             // 命中时只更新可变配置。保留已有暂停意图、文件选择、输出映射、进度和退避。
             self.merge_existing(id, &source, policy, trackers, announce)
                 .await?;
             self.changes.lock().await.notify(id);
             return self.added(kind, id).await;
+        }
+        let mut replace = None;
+        if let Some((id, previous)) = self.same_bt_resource(&source).await? {
+            if previous.directory() == source.directory()
+                && !(kind == Kind::Torrent
+                    && self
+                        .kernel
+                        .management()
+                        .snapshot(id)
+                        .await?
+                        .task
+                        .selected_size
+                        .is_none())
+            {
+                // 同目录复用原任务的授权和文件选择。跨来源只合并显式选项。
+                self.merge_existing(id, &previous, policy, trackers, announce)
+                    .await?;
+                self.changes.lock().await.notify(id);
+                return self.added(kind, id).await;
+            }
+            // 目录有变，或者手动导入种子补全尚未拿到文件清单的磁链。
+            replace = Some(id);
         }
         let record = Record {
             created: SystemTime::now()
@@ -104,8 +136,11 @@ impl Service {
             data: serde_json::to_vec(&record).map_err(|_| Error::InvalidInput)?,
             policy,
         };
+        if input.data.len() > TaskInput::MAX_BYTES {
+            return Err(Error::InvalidInput);
+        }
         let id = self
-            .attach(record.source, None, paused, announce, Some(input))
+            .attach(record.source, None, paused, announce, Some(input), replace)
             .await?;
         let appended = self.append_trackers(id, record.trackers, true).await;
         self.changes.lock().await.notify(id);
@@ -257,6 +292,7 @@ impl Service {
             task.paused,
             record.announce_after_complete,
             None,
+            None,
         )
         .await?;
         self.append_trackers(id, record.trackers, false).await
@@ -304,7 +340,7 @@ impl Service {
         }
     }
 
-    // 在调度阶段接续中断的命令。损坏的来源只影响自己的任务，不重放添加。
+    // 在调度阶段装载已建档的任务。损坏的来源只影响自己的任务，不重放添加。
     pub(crate) async fn schedule_sources(&self) -> Result<(), Error> {
         let _guard = self.adding.lock().await;
         self.schedule_ready().await
@@ -312,7 +348,6 @@ impl Service {
 
     // 调用方已持有添加/清理锁，防止同一实例被重复绑定。
     pub(in crate::api) async fn schedule_ready(&self) -> Result<(), Error> {
-        self.kernel.management().resume_pending().await?;
         for row in self.kernel.task_list().await? {
             if !awaiting(row.driver) {
                 continue;

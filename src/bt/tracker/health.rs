@@ -1,11 +1,15 @@
 //! 复用真实通告判定可用性。对外仅发布脱敏状态，恢复快照由任务管理器保存。
-use super::{Client, Failure, MAX_TRACKERS, Registration, Swarm, wire};
-use crate::{EngineHandle, TaskId, backoff::TRACKER};
+use super::{Client, Failure, MAX_TRACKERS, Registration, Swarm, TrackerAnnounce, wire};
+pub(super) use crate::bt::resume::wall_ms;
+use crate::bt::resume::{BtResume, PeerPool, SavedResume, Tracker, TrackerSite, TrackerSource};
+use crate::{EngineHandle, Error, TaskId, backoff::TRACKER, bandwidth::Meter};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
+use tokio::sync::watch;
+use url::Url;
 
 /// 站点最近一次可判定的结果。返回空列表和候选全部被过滤都表示协议交换成功。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -51,48 +55,25 @@ impl Reachability {
 pub struct TrackerStatus {
     /// 在去重后的任务列表中从 1 开始编号，种子按层展开。随机排列和成功前移不改变编号。
     pub index: usize,
-    /// Hybrid 任务的 v1 和 v2 分开通告、分开计量。
-    pub swarm: Swarm,
-    /// 最近一次可达性判断，当前是否正在请求另看 in_flight。
-    pub state: Reachability,
-    /// 最近一次常规或生命周期通告接纳的候选数，成功停止时保留原值。
-    pub peers: usize,
-    /// 最近一次已结算请求的耗时，单位为毫秒，包含地址解析和网络交互。
-    pub elapsed_ms: Option<u64>,
-    /// 保存和展示用的 Unix 毫秒时间。实际排队用单调时钟，生命周期事件可提前触发。
-    pub next_at_ms: Option<u64>,
-    /// 请求是否已取得网络许可且尚未结算。重启后不能恢复旧请求。
-    #[serde(default, skip_deserializing)]
+    /// 是否已有在途请求。仅用于运行时和对外查询。
     pub in_flight: bool,
-    /// 本站连续失败次数，用于计算退避，成功回复后清零。
-    pub consecutive_failures: u8,
-    /// 已结算的通告次数，包括完成和停止事件，不含本地取消和额度不足。
-    pub requests: u64,
-    /// 收到有效回复的次数，空列表也算成功。
-    pub successes: u64,
-    /// 已结算失败次数，包括超时。
-    pub failures: u64,
-    /// 失败中由超时引起的次数。
-    pub timeouts: u64,
-    /// 各次回复经协议解析和单次去重后的地址数之和，可能重复计入跨轮次地址。
-    pub peers_received: u64,
-    /// 通过本机筛选并接纳为候选的累计次数，不代表已连接的 Peer 数量。
-    pub peers_accepted: u64,
-    /// 累计套接字收发字节。取消或失败前实际传输的部分也计入。
-    pub traffic: crate::bandwidth::SocketBytes,
+    /// 保持对外 JSON 字段平铺，同时复用通告历史的定义。
+    #[serde(flatten)]
+    pub announce: TrackerAnnounce,
 }
 
-use crate::{Error, bandwidth::Meter};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::watch;
-use url::Url;
+impl std::ops::Deref for TrackerStatus {
+    type Target = TrackerAnnounce;
 
-/// 返回 Unix 毫秒时间戳供展示和恢复使用。运行中的调度使用单调时钟。
-pub(super) fn wall_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    fn deref(&self) -> &Self::Target {
+        &self.announce
+    }
+}
+
+impl std::ops::DerefMut for TrackerStatus {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.announce
+    }
 }
 
 /// 一次增量更新的分类结果。total 是更新后的任务地址数，Hybrid 不重复计算。
@@ -118,87 +99,15 @@ pub struct UpdateResult {
 #[derive(Clone)]
 pub(super) struct Options {
     /// 按站点编号排列，原始地址在前，手动追加的地址在后。
-    pub urls: Vec<Arc<Url>>,
+    pub sites: Vec<TrackerSite>,
     /// 控制完成后的定期通告，独立于 Peer 上传策略。
     pub announce: bool,
 }
 
-/// 同一站点只保存一次完整 URL 的指纹。混合种子分别保留两个通告版本的统计。
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SavedTracker {
-    key: [u8; 32],
-    v1: Option<TrackerStatus>,
-    v2: Option<TrackerStatus>,
-}
-
-fn tracker_key(url: &Url) -> [u8; 32] {
-    Sha256::digest(url.as_str()).into()
-}
-
-/// 按任务保存的恢复数据。指纹只用于匹配统计，不能用于恢复地址授权。
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Resume {
-    /// 手动追加站点的完整 URL，可能含访问参数，不应写入诊断日志。
-    additions: Vec<String>,
-    /// 恢复后是否继续对已完成任务进行常规通告。
-    announce: bool,
-    /// 站点顺序可以变化，恢复时只按指纹匹配。
-    sites: Vec<SavedTracker>,
-}
-
-impl Resume {
-    fn decode(bytes: &[u8]) -> Option<Self> {
-        serde_json::from_slice(bytes).ok()
-    }
-
-    /// 与加载驱动时使用同一快照格式。只读查询不重建地址、不安装 Plan，也不写回退避时间。
-    async fn read(handle: &EngineHandle, id: TaskId) -> Result<Option<Self>, Error> {
-        let bytes = handle.tracker_resume(id, None).await?;
-        Ok(bytes.as_deref().and_then(Self::decode))
-    }
-
-    fn statuses(&self) -> Vec<TrackerStatus> {
-        let mut rows = Vec::new();
-        // 与活动 Plan 的 (swarm, index) 顺序保持一致，只输出统计字段。
-        for swarm in [Swarm::V1, Swarm::V2] {
-            for (i, site) in self.sites.iter().take(MAX_TRACKERS).enumerate() {
-                let status = match swarm {
-                    Swarm::V1 => site.v1,
-                    Swarm::V2 => site.v2,
-                };
-                if let Some(mut status) = status {
-                    status.index = i + 1;
-                    status.swarm = swarm;
-                    rows.push(status);
-                }
-            }
-        }
-        rows
-    }
-}
-
-impl SavedTracker {
-    /// 将当前编号对应的两份统计归入同一站点，编号只用于本次分组。
-    fn group(keys: impl Iterator<Item = [u8; 32]>, statuses: Vec<TrackerStatus>) -> Vec<Self> {
-        let mut sites: Vec<_> = keys
-            .take(MAX_TRACKERS)
-            .map(|key| Self {
-                key,
-                v1: None,
-                v2: None,
-            })
-            .collect();
-        for status in statuses.into_iter().take(2 * MAX_TRACKERS) {
-            let Some(site) = status.index.checked_sub(1).and_then(|i| sites.get_mut(i)) else {
-                continue;
-            };
-            match status.swarm {
-                Swarm::V1 => site.v1 = Some(status),
-                Swarm::V2 => site.v2 = Some(status),
-            }
-        }
-        sites
+impl Options {
+    /// 会话仍然只接收已授权的地址，不需要关心恢复快照的格式。
+    pub(super) fn urls(&self) -> Vec<Arc<Url>> {
+        self.sites.iter().map(|site| site.url.clone()).collect()
     }
 }
 
@@ -233,20 +142,8 @@ impl TrackerStatus {
     fn unchecked(index: usize, swarm: Swarm) -> Self {
         Self {
             index,
-            swarm,
-            state: Reachability::Unchecked,
-            peers: 0,
-            elapsed_ms: None,
-            next_at_ms: None,
             in_flight: false,
-            consecutive_failures: 0,
-            requests: 0,
-            successes: 0,
-            failures: 0,
-            timeouts: 0,
-            peers_received: 0,
-            peers_accepted: 0,
-            traffic: Default::default(),
+            announce: TrackerAnnounce::unchecked(swarm),
         }
     }
 }
@@ -279,13 +176,12 @@ pub(crate) struct Plan {
     pub(super) options: watch::Sender<Options>,
     /// 只在查找或复制统计时持锁，不跨网络或存储等待。
     samples: Mutex<Samples>,
+    /// 与 Tracker 一起读写同一任务的恢复快照，离线追加站点也不能覆盖 Peer 历史。
+    pub(crate) peers: Mutex<PeerPool>,
     /// 私有任务仅接受授权种子中的站点，拒绝外部追加地址。
     pub(super) private: bool,
-
     /// 追加站点时使用此客户端的访问策略。没有客户端时拒绝新增地址。
     client: Option<Client>,
-    /// 原始来源中的地址数，用于区分需要另存完整 URL 的追加项。
-    original: usize,
     /// 串行化配置提交与定期保存。只保留最后一次成功落库的摘要，不常驻第二份地址和统计。
     persisted: tokio::sync::Mutex<Option<[u8; 32]>>,
     /// 合并两次保存之间的统计变化，写入失败后重新标记。
@@ -293,15 +189,14 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// 以初始地址数划定原始站点和后续追加站点的边界。
-    fn new(private: bool, client: Option<Client>, urls: Vec<Arc<Url>>, announce: bool) -> Self {
+    /// 创建此任务独享的站点列表和统计。
+    fn new(private: bool, client: Option<Client>, sites: Vec<TrackerSite>, announce: bool) -> Self {
         Self {
             private,
-
             client,
-            original: urls.len(),
-            options: watch::channel(Options { urls, announce }).0,
+            options: watch::channel(Options { sites, announce }).0,
             samples: Default::default(),
+            peers: Default::default(),
             persisted: Default::default(),
             dirty: true.into(),
         }
@@ -312,45 +207,58 @@ impl Plan {
         Arc::new(Self::new(private, None, vec![], true))
     }
 
-    /// 以重新授权的原始来源为准，合并追加地址，再按 URL 指纹恢复统计和重询时间。
+    /// 以重新授权的原始来源为准，合并追加地址，再按完整 URL 恢复统计和重询时间。
     pub(crate) async fn load(
         h: &EngineHandle,
         id: TaskId,
         private: bool,
         client: Option<Client>,
-        initial: Vec<Url>,
+        initial: Vec<TrackerSite>,
         announce: Option<bool>,
         swarms: [bool; 2],
     ) -> Result<Arc<Self>, Error> {
-        let bytes = h.tracker_resume(id, None).await?;
-        let saved = bytes.as_deref().and_then(Resume::decode);
-        let mut urls = Vec::new();
+        let bytes = h.task_resume(id, None).await?;
+        let saved = bytes
+            .as_deref()
+            .and_then(SavedResume::decode)
+            .map(|resume| resume.into_current(&initial));
+        // 原始来源优先。私有任务只使用重新授权的种子，不接受快照额外提供的站点。
         let mut seen = HashSet::new();
-        // 原始来源优先。私有地址只取自重新授权的种子，快照不提供额外地址。
-        for u in initial {
-            if seen.insert(u.clone()) {
-                urls.push(Arc::new(u));
-            }
-        }
-        let original = urls.len();
+        let mut sites: Vec<_> = initial
+            .into_iter()
+            .filter(|site| seen.insert(site.url.clone()))
+            .take(MAX_TRACKERS)
+            .collect();
         if !private && let Some(resume) = &saved {
-            for raw in resume.additions.iter().take(MAX_TRACKERS) {
-                let Some(u) = wire::parse_url(raw).filter(wire::valid) else {
-                    continue;
-                };
-                if urls.len() < MAX_TRACKERS && seen.insert(u.clone()) {
-                    urls.push(Arc::new(u));
+            for entry in resume.trackers.iter().take(MAX_TRACKERS) {
+                if sites.len() == MAX_TRACKERS {
+                    break;
+                }
+                let site = &entry.site;
+                if site.source == TrackerSource::Manual
+                    && wire::valid(&site.url)
+                    && seen.insert(site.url.clone())
+                {
+                    sites.push(site.clone());
                 }
             }
         }
         let mut plan = Self::new(
             private,
             client,
-            urls,
-            announce.unwrap_or_else(|| saved.as_ref().is_none_or(|s| s.announce)),
+            sites,
+            announce.unwrap_or_else(|| saved.as_ref().is_none_or(|s| s.announce_after_complete)),
         );
-        plan.original = original;
-        plan.restore(saved.map(|resume| resume.sites).unwrap_or_default(), swarms);
+        let trackers = if let Some(saved) = saved {
+            // 私有任务只能使用本次受信站点签发的候选，不保留对端地址。
+            if !private {
+                *plan.peers.get_mut().unwrap() = PeerPool::restore(saved.peers, swarms);
+            }
+            saved.trackers
+        } else {
+            Vec::new()
+        };
+        plan.restore(trackers, swarms);
         // 比较原始快照，仍允许写回失效地址清理和新退避期限。
         *plan.persisted.get_mut() = bytes.map(|raw| Sha256::digest(raw).into());
         let plan = Arc::new(plan);
@@ -358,28 +266,25 @@ impl Plan {
         Ok(plan)
     }
 
-    /// 恢复历史 tracker 中的 sample 信息。
-    fn restore(&self, sites: Vec<SavedTracker>, swarms: [bool; 2]) {
+    /// 按站点地址和寻址版本恢复通告历史，任务列表重新排序不影响匹配。
+    fn restore(&self, sites: Vec<Tracker>, swarms: [bool; 2]) {
         let mut history: HashMap<_, _> = sites
             .into_iter()
             .take(MAX_TRACKERS)
-            .map(|site| (site.key, [site.v1, site.v2]))
+            .map(|site| (site.site.url, site.announces))
             .collect();
         let mut samples = self.samples.lock().unwrap();
         samples.enabled = swarms;
         let now = wall_ms();
-        for (i, url) in self.options.borrow().urls.iter().enumerate() {
+        for (i, site) in self.options.borrow().sites.iter().enumerate() {
             let index = i + 1;
-            let previous = history.remove(&tracker_key(url)).unwrap_or_default();
+            let previous = history.remove(&site.url).unwrap_or_default();
             for (slot, swarm) in [Swarm::V1, Swarm::V2].into_iter().enumerate() {
                 if !swarms[slot] {
                     continue;
                 }
                 let sample = samples.get_or_create(swarm, index);
-                if let Some(mut status) = previous[slot] {
-                    status.index = index;
-                    status.swarm = swarm;
-                    status.in_flight = false;
+                if let Some(mut status) = previous.iter().copied().find(|a| a.swarm == swarm) {
                     // 系统时钟回拨也不能延长失败退避。成功通告仍遵守服务端给定的时间。
                     if status.consecutive_failures > 0
                         && let Some(at) = &mut status.next_at_ms
@@ -387,7 +292,7 @@ impl Plan {
                         let delay = TRACKER.delay(status.consecutive_failures);
                         *at = (*at).min(now.saturating_add(delay.as_millis() as u64));
                     }
-                    sample.lock().unwrap().status = status;
+                    sample.lock().unwrap().status.announce = status;
                 }
             }
         }
@@ -396,8 +301,12 @@ impl Plan {
     /// 磁链可能只携带一个哈希。绑定完成后按已验证的种子补齐另一种寻址版本。
     pub(crate) fn promote(&self, swarms: [bool; 2]) {
         let mut samples = self.samples.lock().unwrap();
-        let count = self.options.borrow().urls.len();
+        let count = self.options.borrow().sites.len();
+        let prior = samples.enabled;
         samples.enable(swarms, count);
+        if samples.enabled != prior {
+            self.changed();
+        }
     }
 
     pub(super) fn sample(&self, swarm: Swarm, index: usize) -> Arc<Mutex<Sample>> {
@@ -426,6 +335,7 @@ impl Plan {
 
     /// 换网后重置可达性和等待期限，保留累计次数与流量。
     pub(crate) fn network_changed(&self) {
+        *self.peers.lock().unwrap() = PeerPool::default();
         for sample in self.samples.lock().unwrap().rows.values() {
             let mut sample = sample.lock().unwrap();
             let status = &mut sample.status;
@@ -443,23 +353,38 @@ impl Plan {
     }
 
     /// 按当前站点列表生成快照，新增但尚未通告的站点也保留位置。
-    fn resume(&self, options: &Options) -> Resume {
-        Resume {
-            additions: options
-                .urls
-                .iter()
-                .skip(self.original)
-                .map(|u| u.to_string())
-                .collect(),
-            announce: options.announce,
-            sites: SavedTracker::group(
-                options.urls.iter().map(|url| tracker_key(url)),
-                self.snapshot(),
-            ),
+    fn resume(&self, options: &Options) -> BtResume {
+        let samples = self.samples.lock().unwrap();
+        let installed = self.options.borrow().sites.len();
+        let mut trackers = Vec::with_capacity(options.sites.len());
+        for (i, site) in options.sites.iter().enumerate() {
+            let mut announces = Vec::new();
+            for (slot, swarm) in [Swarm::V1, Swarm::V2].into_iter().enumerate() {
+                if let Some(row) = samples.rows.get(&(swarm, i + 1)) {
+                    announces.push(row.lock().unwrap().snapshot().announce);
+                } else if i >= installed && samples.enabled[slot] {
+                    // 追加配置先落库再发布，此时新站点还没有运行时统计行。
+                    announces.push(TrackerAnnounce::unchecked(swarm));
+                }
+            }
+            trackers.push(Tracker {
+                site: site.clone(),
+                announces,
+            });
+        }
+        drop(samples);
+        BtResume {
+            announce_after_complete: options.announce,
+            trackers,
+            peers: if self.private {
+                Vec::new()
+            } else {
+                self.peers.lock().unwrap().snapshot()
+            },
         }
     }
 
-    /// 将配置和统计一起交给管理层保存。只有追加项需要额外保存完整 URL。
+    /// 通过管理层保存任务恢复数据，相同内容不重复落库。
     async fn save(
         &self,
         h: &EngineHandle,
@@ -467,22 +392,13 @@ impl Plan {
         options: &Options,
         persisted: &mut Option<[u8; 32]>,
     ) -> Result<(), Error> {
-        let mut resume = self.resume(options);
-        let installed = self.options.borrow().urls.len();
-        // 站点追加先持久化再发布。只为新站写入初始统计，旧站未启用的寻址版本仍保持空。
-        if installed < resume.sites.len() {
-            let [v1, v2] = self.samples.lock().unwrap().enabled;
-            for (i, site) in resume.sites.iter_mut().enumerate().skip(installed) {
-                site.v1 = v1.then(|| TrackerStatus::unchecked(i + 1, Swarm::V1));
-                site.v2 = v2.then(|| TrackerStatus::unchecked(i + 1, Swarm::V2));
-            }
-        }
+        let resume = self.resume(options);
         let data = serde_json::to_vec(&resume).map_err(|_| Error::InvalidInput)?;
         let digest = Sha256::digest(&data).into();
         if *persisted == Some(digest) {
             return Ok(());
         }
-        h.tracker_resume(id, Some(data)).await?;
+        h.task_resume(id, Some(data)).await?;
         *persisted = Some(digest);
         Ok(())
     }
@@ -518,7 +434,7 @@ impl Plan {
         let mut persisted = self.persisted.lock().await;
         let mut options = self.options.borrow().clone();
         let mut result = UpdateResult::default();
-        let mut seen: HashSet<_> = options.urls.iter().cloned().collect();
+        let mut seen: HashSet<_> = options.sites.iter().map(|site| site.url.clone()).collect();
         for raw in urls {
             let Some(url) = wire::parse_url(&raw).filter(wire::valid) else {
                 result.invalid += 1;
@@ -536,16 +452,16 @@ impl Plan {
                 result.blocked += 1;
                 continue;
             }
-            if options.urls.len() >= MAX_TRACKERS {
+            if options.sites.len() >= MAX_TRACKERS {
                 result.exceeded += 1;
                 continue;
             }
-            let url = Arc::new(url);
-            seen.insert(url.clone());
-            options.urls.push(url);
+            let site = TrackerSite::manual(url);
+            seen.insert(site.url.clone());
+            options.sites.push(site);
             result.added += 1;
         }
-        result.total = options.urls.len();
+        result.total = options.sites.len();
         result.announce_after_complete = announce.unwrap_or(options.announce);
         if result.added > 0 || result.announce_after_complete != options.announce {
             options.announce = result.announce_after_complete;
@@ -579,9 +495,15 @@ struct Records {
 }
 /// 单个引擎内的 Tracker 注册表。私有任务的两个寻址版本共用一个注册键。
 #[derive(Clone, Default)]
-pub(crate) struct Registry(Arc<Mutex<Records>>);
+pub(crate) struct Registry(Arc<Mutex<Records>>, Arc<tokio::sync::Mutex<()>>);
 
 impl Registry {
+    /// 串行化离线读改写与驱动接入、退出，避免两个独立 Plan 先后写回旧快照。
+    /// 活动连接和周期保存无需持有它。
+    pub(crate) async fn configure(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.1.lock().await
+    }
+
     /// 登记托管任务的配置，供后续创建会话及查询状态使用。
     pub(crate) fn install(&self, id: TaskId, plan: Arc<Plan>) {
         self.0.lock().unwrap().managed.insert(id, plan);
@@ -652,7 +574,7 @@ pub(crate) async fn task_statuses(
     if let Some(rows) = live_statuses(handle, id) {
         return Ok(rows);
     }
-    Ok(Resume::read(handle, id)
+    Ok(SavedResume::read(handle, id)
         .await?
         .map(|saved| saved.statuses())
         .unwrap_or_default())
@@ -662,35 +584,34 @@ pub(crate) async fn saved_announce(
     handle: &EngineHandle,
     id: TaskId,
 ) -> Result<Option<bool>, Error> {
-    Ok(Resume::read(handle, id).await?.map(|saved| saved.announce))
+    Ok(SavedResume::read(handle, id)
+        .await?
+        .map(|saved| saved.announce_after_complete()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        bt::Magnet,
+        controller::{Config, Slots},
+        transfer::WindowConfig,
+    };
 
     const A: &str = "https://tracker.example/announce?id=a";
     const B: &str = "https://tracker.example/announce?id=b";
     const C: &str = "https://tracker.example/announce?id=c";
 
     fn plan(addresses: &[&str]) -> Plan {
-        let urls = addresses
+        let sites = addresses
             .iter()
-            .map(|u| Arc::new(Url::parse(u).unwrap()))
+            .map(|u| TrackerSite::manual(Url::parse(u).unwrap()))
             .collect();
-        Plan::new(false, None, urls, true)
+        Plan::new(false, None, sites, true)
     }
 
-    #[tokio::test]
-    async fn offline_restart_reads_redacted_history_without_loading_a_plan() {
-        use crate::{
-            bt::Magnet,
-            controller::{Config, Slots},
-            transfer::WindowConfig,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("kernel.db");
-        let config = Config {
+    fn config() -> Config {
+        Config {
             slots: Slots {
                 downloads: 1,
                 uploads: 1,
@@ -705,26 +626,32 @@ mod tests {
             },
             queue_capacity: 8.try_into().unwrap(),
             completed_history: 8.try_into().unwrap(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_restart_reads_redacted_history_without_loading_a_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel.db");
+        let config = config();
         let (h, worker) = EngineHandle::open(config, path.clone()).await.unwrap();
         h.set_online(false).await.unwrap();
         let magnet = Magnet::parse(&format!("magnet:?xt=urn:btih:{}", "ab".repeat(20))).unwrap();
         let id = magnet.add(&h, dir.path(), true).await.unwrap().id();
         assert_eq!(saved_announce(&h, id).await.unwrap(), None);
         assert!(task_statuses(&h, id).await.unwrap().is_empty());
-        let old = plan(&[]);
-        old.restore(vec![], [true, true]);
+        let old = plan(&[A, B]);
         old.sample(Swarm::V1, 2).lock().unwrap().status.requests = 4;
         old.sample(Swarm::V2, 1).lock().unwrap().status.in_flight = true;
         let saved = old.resume(&Options {
-            urls: vec![
-                Arc::new(Url::parse(A).unwrap()),
-                Arc::new(Url::parse(B).unwrap()),
+            sites: vec![
+                TrackerSite::manual(Url::parse(A).unwrap()),
+                TrackerSite::manual(Url::parse(B).unwrap()),
             ],
             announce: false,
         });
         let bytes = serde_json::to_vec(&saved).unwrap();
-        h.tracker_resume(id, Some(bytes.clone())).await.unwrap();
+        h.task_resume(id, Some(bytes.clone())).await.unwrap();
         h.shutdown().await.unwrap();
         worker.await.unwrap();
 
@@ -747,10 +674,99 @@ mod tests {
                 .contains("tracker.example")
         );
         assert!(h.bt.trackers.get(id).is_none());
-        assert_eq!(h.tracker_resume(id, None).await.unwrap(), Some(bytes));
+        assert_eq!(h.task_resume(id, None).await.unwrap(), Some(bytes));
         assert_eq!(h.network().usage().recent_dials, 0);
         h.bt.trackers.install(id, Plan::unmanaged(false));
         assert!(task_statuses(&h, id).await.unwrap().is_empty());
+        h.shutdown().await.unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v7_history_can_be_queried_offline_then_upgraded_by_url() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kernel.db");
+        let current = dir.path().join("current.db");
+        let (h, worker) = EngineHandle::open(config(), current.clone()).await.unwrap();
+        let magnet =
+            Magnet::parse(&format!("magnet:?xt=urn:btih:{}&tr={A}", "ab".repeat(20))).unwrap();
+        let id = magnet.add(&h, dir.path(), true).await.unwrap().id();
+        h.shutdown().await.unwrap();
+        worker.await.unwrap();
+
+        // 模拟旧库。故意调换顺序并保留在途标志，只有 URL 摘要能正确关联历史。
+        let next = wall_ms() + 600_000;
+        let legacy = |url: &str, requests: u64| {
+            json!({
+                "key": Sha256::digest(url).as_slice(),
+                "v1": {
+                    "swarm": "V1", "state": "empty", "index": 99, "in_flight": true,
+                    "peers": 0, "elapsed_ms": 22, "next_at_ms": next, "consecutive_failures": 0,
+                    "requests": requests, "successes": requests, "failures": 0, "timeouts": 0,
+                    "peers_received": 0, "peers_accepted": 0, "traffic": {"sent": 77, "received": 90}
+                },
+                "v2": null
+            })
+        };
+        let bytes = serde_json::to_vec(&json!({
+            "additions": [B], "announce": false, "sites": [legacy(B, 3), legacy(A, 6)]
+        }))
+        .unwrap();
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(include_str!("../../storage/database/tests/v7.sql"))
+                .unwrap();
+            db.execute("ATTACH DATABASE ?1 AS current", [current.to_str().unwrap()])
+                .unwrap();
+            db.execute_batch(
+                "PRAGMA application_id=0x514B444C;
+                 PRAGMA user_version=7;
+                 INSERT INTO kernel(singleton, namespace, settings)
+                   SELECT 1, CAST((SELECT value FROM current.config WHERE key='kernel/namespace') AS INTEGER), value
+                   FROM current.config WHERE key='kernel/settings';
+                 INSERT INTO tasks(id,state) SELECT id,state FROM current.tasks;",
+            ).unwrap();
+            db.execute(
+                "INSERT INTO tracker_resume VALUES(?1, ?2)",
+                rusqlite::params![id.sequence(), bytes],
+            )
+            .unwrap();
+        }
+        let (h, worker) = EngineHandle::open(config(), path).await.unwrap();
+        h.set_online(false).await.unwrap();
+        let rows = task_statuses(&h, id).await.unwrap();
+        assert_eq!(
+            (rows[0].index, rows[0].requests, rows[1].requests),
+            (1, 3, 6)
+        );
+        assert!(!rows[0].in_flight);
+        assert_eq!(h.task_resume(id, None).await.unwrap(), Some(bytes));
+        let plan = Plan::load(
+            &h,
+            id,
+            false,
+            None,
+            vec![TrackerSite::magnet(Url::parse(A).unwrap())],
+            None,
+            [true, false],
+        )
+        .await
+        .unwrap();
+        let rows = plan.snapshot();
+        assert_eq!((rows[0].requests, rows[1].requests), (6, 3));
+        assert_eq!(rows[0].next_at_ms, Some(next));
+        assert_eq!(rows[0].traffic.sent, 77);
+        assert_eq!(rows[0].interval, None);
+        assert!(!plan.announce_after_complete());
+        let data = h.task_resume(id, None).await.unwrap().unwrap();
+        let saved: BtResume = serde_json::from_slice(&data).unwrap();
+        assert_eq!(saved.trackers[0].site.source, TrackerSource::Magnet);
+        assert_eq!(saved.trackers[1].site.source, TrackerSource::Manual);
+        assert_eq!(saved.trackers[1].site.url.as_str(), B);
+        let json = std::str::from_utf8(&data).unwrap();
+        assert!(!json.contains("in_flight") && !json.contains("index"));
+        assert_eq!(h.network().usage().recent_dials, 0);
         h.shutdown().await.unwrap();
         worker.await.unwrap();
     }
@@ -769,12 +785,12 @@ mod tests {
 
         let saved = serde_json::to_value(old.resume(&old.options.borrow())).unwrap();
         assert!(saved.get("keys").is_none());
-        let resume: Resume = serde_json::from_value(saved).unwrap();
-        assert_eq!(resume.sites.len(), 2);
-        assert!(resume.sites[1].v2.is_none());
+        let resume: BtResume = serde_json::from_value(saved).unwrap();
+        assert_eq!(resume.trackers.len(), 2);
+        assert_eq!(resume.trackers[1].announces.len(), 1);
 
         let current = plan(&[C, A]);
-        current.restore(resume.sites, [true, true]);
+        current.restore(resume.trackers, [true, true]);
         for (swarm, requests) in [(Swarm::V1, 7), (Swarm::V2, 11)] {
             assert_eq!(current.sample(swarm, 1).lock().unwrap().status.requests, 0);
             let status = current.sample(swarm, 2).lock().unwrap().status;
@@ -804,9 +820,14 @@ mod tests {
             let mut sample = sample.lock().unwrap();
             sample.status.consecutive_failures = failures;
             sample.status.next_at_ms = at;
+            sample.status.interval = Some(120);
+            sample.status.min_interval = Some(180);
+            sample.status.retry_interval = (failures > 0).then_some(300);
         }
         let current = plan(&[A, B, C]);
-        current.restore(old.resume(&old.options.borrow()).sites, [true, true]);
+        let bytes = serde_json::to_vec(&old.resume(&old.options.borrow())).unwrap();
+        let saved: BtResume = serde_json::from_slice(&bytes).unwrap();
+        current.restore(saved.trackers, [true, true]);
         let end = wall_ms();
         let status = |swarm, index| current.sample(swarm, index).lock().unwrap().status;
         for (swarm, index, failures, delay) in [
@@ -817,7 +838,17 @@ mod tests {
             assert_eq!(s.consecutive_failures, failures);
             assert!((start + delay..=end + delay).contains(&s.next_at_ms.unwrap()));
         }
-        assert_eq!(status(Swarm::V2, 1).next_at_ms, Some(long));
+        assert_eq!(status(Swarm::V1, 1).retry_interval, Some(300));
+        let success = status(Swarm::V2, 1);
+        assert_eq!(
+            (
+                success.interval,
+                success.min_interval,
+                success.retry_interval
+            ),
+            (Some(120), Some(180), None)
+        );
+        assert_eq!(success.next_at_ms, Some(long));
         assert_eq!(status(Swarm::V1, 2).next_at_ms, Some(early));
         assert_eq!(status(Swarm::V1, 3).next_at_ms, Some(1));
         assert_eq!(status(Swarm::V2, 3).next_at_ms, None);
@@ -842,14 +873,15 @@ mod tests {
         old.sample(Swarm::V1, 1).lock().unwrap().status.requests = 5;
         old.sample(Swarm::V2, 1).lock().unwrap().status.requests = 9;
         let saved = old.resume(&Options {
-            urls: vec![Arc::new(Url::parse(A).unwrap())],
+            sites: vec![TrackerSite::manual(Url::parse(A).unwrap())],
             announce: false,
         });
-        let resume: Resume = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
-        assert!(!resume.announce);
-        assert_eq!(resume.additions, [A]);
+        let resume: BtResume =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(!resume.announce_after_complete);
+        assert_eq!(resume.trackers[0].site.url.as_str(), A);
         let current = plan(&[A]);
-        current.restore(resume.sites, [false, true]);
+        current.restore(resume.trackers, [false, true]);
         let statuses = current.snapshot();
         assert_eq!(statuses.len(), 1);
         assert_eq!((statuses[0].swarm, statuses[0].requests), (Swarm::V2, 9));
@@ -860,7 +892,7 @@ mod tests {
         let raw = serde_json::json!({
             "keys": [], "sites": [], "additions": [A], "announce": false
         });
-        assert!(serde_json::from_value::<Resume>(raw).is_err());
+        assert!(SavedResume::decode(&serde_json::to_vec(&raw).unwrap()).is_none());
     }
 
     #[test]

@@ -778,7 +778,77 @@ async fn tracker_increment_is_idempotent_wakes_waiter_and_restores_policy_and_ba
     res.unwrap();
 }
 
-/// 模拟一个持续传输的 Peer。第二个 Block 先返回，摘要和文件仍按原顺序提交。
+/// 只给两个块的缓冲，第一个请求一直在途。后续每个请求都依赖上一个乱序块归还空间。
+#[tokio::test]
+async fn out_of_order_blocks_release_their_windows_before_the_first_block_arrives() {
+    const BLOCK: usize = 16 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = runtime_config(common::limits());
+    config.controller.windows.bytes = 2 * BLOCK;
+    let app = Runtime::open_trial(config, dir.path()).await.unwrap();
+    let (site, remote) = (server().await, server().await);
+    let payload = [
+        vec![1; BLOCK],
+        vec![2; BLOCK],
+        vec![3; BLOCK],
+        vec![4; BLOCK],
+    ]
+    .concat();
+    let torrent =
+        tracker::metainfo_with_trackers(&[endpoint(&site)], false, single(&payload, payload.len()));
+    let hash = torrent.info_hash();
+    let source = BtSource::Torrent {
+        torrent,
+        entries: files(&dir, payload.len() as u64),
+    };
+    let mut task = app
+        .add_bt(source, Arc::new(settings()), false)
+        .await
+        .unwrap();
+    announce(&site, &remote).await;
+    let mut s = socket(&remote, hash).await;
+    start(&mut s, 0x80, 0).await;
+    let out = dir.path().join("out");
+    assert_eq!(read(&mut s).await, request(6, 0, 0, BLOCK as u32));
+    for i in 1..4 {
+        let offset = i * BLOCK;
+        assert_eq!(
+            read(&mut s).await,
+            request(6, 0, offset as u32, BLOCK as u32)
+        );
+        if i > 1 {
+            // 以新请求作为写盘完成的同步点，首块仍未返回，不能提前发布 HAVE。
+            let bytes = fs::read(&out).unwrap();
+            assert_eq!(&bytes[BLOCK..offset], &payload[BLOCK..offset]);
+            let partial = app.management().snapshot(task.id()).await.unwrap().task;
+            assert_eq!(partial.written, (offset - BLOCK) as u64);
+            assert_eq!(partial.download, Download::Active);
+            assert_eq!(
+                (partial.verified, partial.recoverable, partial.shareable),
+                (0, 0, 0)
+            );
+        }
+        send(
+            &mut s,
+            &piece(0, offset as u32, &payload[offset..offset + BLOCK]),
+        )
+        .await;
+    }
+    send(&mut s, &piece(0, 0, &payload[..BLOCK])).await;
+    assert_eq!(read(&mut s).await, [4, 0, 0, 0, 0]);
+    assert_eq!(read(&mut s).await, [3]);
+    finished(&site).await;
+    wait(&mut task, BtState::Seeding).await;
+    assert_eq!(fs::read(out).unwrap(), payload);
+    assert_eq!(
+        app.management().session().await.unwrap().windows,
+        Default::default()
+    );
+    command(&app, Command::Remove(task.id())).await;
+    app.shutdown().await.unwrap();
+}
+
+/// 模拟一个持续传输的 Peer。第二个 Block 先返回，整片校验后才能通告 HAVE。
 #[tokio::test]
 async fn pipelined_peer_outlives_initial_deadline_and_reorders_blocks() {
     let dir = tempfile::tempdir().unwrap();

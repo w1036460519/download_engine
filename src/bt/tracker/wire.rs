@@ -1,5 +1,5 @@
 //! HTTP(S) 通告参数与 BEP 23 紧凑地址。错误响应中的文本和访问参数都不进入诊断。
-use super::{Announce, Event, Failure, MAX_TRACKERS, Reply, Result};
+use super::{Announce, Event, Failure, MAX_TRACKERS, Reply, Response, Result, Retry};
 use crate::bt::bencode::{self, Value};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -140,14 +140,55 @@ impl Announce {
     }
 }
 
+impl Retry {
+    /// 部分站点把分钟数编码为数字字符串。无效值交给原有失败退避处理。
+    fn parse(value: &Value<'_>) -> Option<Self> {
+        let minutes = if let Ok(bytes) = value.bytes() {
+            if bytes == b"never" {
+                return Some(Self::Never);
+            }
+            if !bytes.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            std::str::from_utf8(bytes).ok()?.parse().ok()?
+        } else {
+            value.number().ok()?
+        };
+        (minutes > 0).then_some(Self::Minutes(minutes))
+    }
+
+    /// BEP 31 的分钟数统一转成秒。never 只影响当前会话，不产生等待时长。
+    pub(super) fn seconds(self) -> Option<u64> {
+        match self {
+            Self::Minutes(minutes) => Some(minutes.saturating_mul(60)),
+            Self::Never => None,
+        }
+    }
+
+    /// 本地七天上限只约束实际调度，不改写站点原始要求。
+    pub(super) fn delay(self) -> Option<Duration> {
+        self.seconds()
+            .map(|secs| Duration::from_secs(secs.min(7 * 24 * 3600)))
+    }
+}
+
 impl Reply {
-    /// 统一限制 HTTP(S) 和 UDP 的重询间隔，防止零间隔导致持续请求。
+    /// 初始化仅需协议必填的通告间隔，各协议按收到的字段补充站点信息。
     pub(super) fn new(interval: u64) -> Self {
         Self {
-            delay: Duration::from_secs(interval.clamp(60, 7 * 24 * 3600)),
+            interval,
+            min_interval: None,
+            seeders: None,
+            leechers: None,
             id: None,
             peers: Default::default(),
         }
+    }
+
+    /// HTTP(S) 和 UDP 共用相同的重询限制，防止零间隔导致持续请求。
+    pub(super) fn delay(&self) -> Duration {
+        let seconds = self.interval.max(self.min_interval.unwrap_or(0));
+        Duration::from_secs(seconds.clamp(60, 7 * 24 * 3600))
     }
 
     /// 按规范 IP 和端口合并同一回复中的重复地址，拒绝同一地址声明的冲突身份。
@@ -193,24 +234,26 @@ impl Reply {
         Ok(())
     }
 
-    /// 校验 HTTP(S) 返回的字典，取 interval 和 min interval 中较大者再应用间隔限制。
-    pub(super) fn parse(data: &[u8]) -> Result<Self> {
+    /// 校验 HTTP(S) 返回的字典。可选的最小间隔、人数缺失或无效时仍接收有效候选。
+    pub(super) fn parse(data: &[u8]) -> Result<Response> {
         let bad = |_| Failure::Malformed;
         let (d, tail) = bencode::dictionary_prefix(data, 8192).map_err(bad)?;
         if !tail.is_empty() {
             return Err(Failure::Malformed);
         }
         if d.get(b"failure reason").is_some() {
-            return Err(Failure::Rejected);
+            return d
+                .get(b"retry in")
+                .and_then(Retry::parse)
+                .map(Response::Rejected)
+                .ok_or(Failure::Rejected);
         }
         let interval = d.field(b"interval").and_then(Value::number).map_err(bad)?;
-        let minimum = d
-            .get(b"min interval")
-            .map(Value::number)
-            .transpose()
-            .map_err(bad)?
-            .unwrap_or(0);
-        let mut reply = Self::new(interval.max(minimum));
+        let mut reply = Self::new(interval);
+        let optional_number = |name: &[u8]| d.get(name)?.number().ok();
+        reply.min_interval = optional_number(b"min interval");
+        reply.seeders = optional_number(b"complete").and_then(|n| n.try_into().ok());
+        reply.leechers = optional_number(b"incomplete").and_then(|n| n.try_into().ok());
         if let Some(id) = d.get(b"tracker id") {
             let raw = id.bytes().map_err(bad)?;
             if raw.len() > 256 {
@@ -254,6 +297,43 @@ impl Reply {
         if let Some(peers) = d.get(b"peers6") {
             reply.compact(peers.bytes().map_err(bad)?, true)?;
         }
-        Ok(reply)
+        Ok(Response::Accepted(reply))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_in_accepts_numeric_strings_and_bounds_large_delays() {
+        for (value, seconds, delay) in [
+            ("1:5", 300, 300),
+            ("i1e", 60, 60),
+            ("i10081e", 604860, 604800),
+            ("20:18446744073709551615", u64::MAX, 604800),
+        ] {
+            let body = format!("d14:failure reason4:busy8:retry in{value}e");
+            let Ok(Response::Rejected(retry)) = Reply::parse(body.as_bytes()) else {
+                panic!("未识别重试时间 {value}");
+            };
+            assert_eq!(retry.seconds(), Some(seconds));
+            assert_eq!(retry.delay(), Some(Duration::from_secs(delay)));
+        }
+    }
+
+    #[test]
+    fn invalid_retry_in_keeps_normal_rejection_and_success_ignores_it() {
+        for value in ["i0e", "i-1e", "0:", "3:bad", "le"] {
+            let body = format!("d14:failure reason4:busy8:retry in{value}e");
+            assert!(matches!(
+                Reply::parse(body.as_bytes()),
+                Err(Failure::Rejected)
+            ));
+        }
+        let response = b"d8:intervali90e5:peers0:8:retry in5:nevere";
+        assert!(
+            matches!(Reply::parse(response), Ok(Response::Accepted(r)) if r.delay() == Duration::from_secs(90))
+        );
     }
 }

@@ -118,7 +118,6 @@ impl Run {
                 self.peer,
                 &self.token,
                 max.min(ZERO.len()),
-                std::future::ready(Ok(())),
                 |n| {
                     if self.is_cancelled() || self.progress.lock().unwrap().reached() {
                         return Err(io::ErrorKind::Interrupted.into());
@@ -150,64 +149,48 @@ impl Run {
         max: usize,
         try_io: impl FnOnce(usize) -> io::Result<usize>,
     ) -> io::Result<usize> {
-        self.transfer_checked(offset, max, std::future::ready(Ok(())), try_io)
-            .await
-    }
-
-    pub(crate) async fn transfer_checked(
-        &self,
-        offset: u64,
-        max: usize,
-        before_io: impl Future<Output = io::Result<()>>,
-        try_io: impl FnOnce(usize) -> io::Result<usize>,
-    ) -> io::Result<usize> {
         if max == 0 || !self.range.contains(&offset) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let bound = usize::try_from(self.range.end - offset).unwrap_or(usize::MAX);
-        let transfer = self.bandwidth.transfer(
-            self.flow,
-            self.peer,
-            &self.token,
-            max.min(bound),
-            before_io,
-            |grant| {
-                if self.is_cancelled() {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                if self.flow.2 == Direction::Download {
-                    return Ok(TransferReport {
-                        permitted: grant,
-                        reported: try_io(grant)?,
-                    });
-                }
-                let permitted = {
-                    let mut p = self.progress.lock().unwrap();
-                    if p.reached() {
+        let transfer =
+            self.bandwidth
+                .transfer(self.flow, self.peer, &self.token, max.min(bound), |grant| {
+                    if self.is_cancelled() {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
-                    let limit = p.remaining().map_or(grant, |n| {
-                        (grant as u128).min(n.saturating_sub(p.reserved)) as usize
-                    });
-                    if limit == 0 {
-                        return Err(io::ErrorKind::WouldBlock.into());
+                    if self.flow.2 == Direction::Download {
+                        return Ok(TransferReport {
+                            permitted: grant,
+                            reported: try_io(grant)?,
+                        });
                     }
-                    p.reserved += limit as u128;
-                    limit
-                };
-                let mut credit = UploadCredit {
-                    run: self,
-                    permitted,
-                    used: 0,
-                };
-                let report = TransferReport {
-                    permitted,
-                    reported: try_io(permitted)?,
-                };
-                credit.used = report.charged();
-                Ok(report)
-            },
-        );
+                    let permitted = {
+                        let mut p = self.progress.lock().unwrap();
+                        if p.reached() {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        let limit = p.remaining().map_or(grant, |n| {
+                            (grant as u128).min(n.saturating_sub(p.reserved)) as usize
+                        });
+                        if limit == 0 {
+                            return Err(io::ErrorKind::WouldBlock.into());
+                        }
+                        p.reserved += limit as u128;
+                        limit
+                    };
+                    let mut credit = UploadCredit {
+                        run: self,
+                        permitted,
+                        used: 0,
+                    };
+                    let report = TransferReport {
+                        permitted,
+                        reported: try_io(permitted)?,
+                    };
+                    credit.used = report.charged();
+                    Ok(report)
+                });
         if let Some(channel) = &self.channel {
             tokio::select! {
                biased;

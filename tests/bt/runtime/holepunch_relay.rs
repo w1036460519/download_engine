@@ -180,12 +180,23 @@ async fn withdrawing_tcp_port_cancels_both_queued_connects_before_the_next_intro
     // 冻结控制预算，用一次元数据响应消耗唯一的令牌。两份 CONNECT 均须排队。
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(1)).await;
-    barrier(&mut a).await;
-    send_parked(&app, &mut a, &message(3, 0, carol, 0)).await;
-    let view = app.management().session().await.unwrap();
-    assert_eq!(view.bt_quality.relay.queued, 1);
-    assert_eq!(view.bt_quality.relay.connect_frames_sent, 0);
-    send_parked(&app, &mut a, &port_update(0)).await;
+    // 等待真实 TCP 回环时保持一个就绪任务，避免 Tokio 自动推进虚拟时间并补充令牌。
+    let deadline = std::time::Instant::now() + TIME;
+    tokio::select! {
+        _ = async {
+            barrier(&mut a).await;
+            send_parked(&app, &mut a, &message(3, 0, carol, 0)).await;
+            let view = app.management().session().await.unwrap();
+            assert_eq!(view.bt_quality.relay.queued, 1);
+            assert_eq!(view.bt_quality.relay.connect_frames_sent, 0);
+            send_parked(&app, &mut a, &port_update(0)).await;
+        } => {}
+        _ = async {
+            while std::time::Instant::now() < deadline {
+                tokio::task::yield_now().await;
+            }
+        } => panic!("等待排队和端口撤回超时"),
+    }
     tokio::time::resume();
     // 前一代端口已撤回，两侧都不能再收到旧 CONNECT。
     barrier(&mut a).await;

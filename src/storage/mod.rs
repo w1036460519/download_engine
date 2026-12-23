@@ -6,9 +6,10 @@ mod directories;
 mod files;
 mod layout;
 mod managed;
-mod manifest;
+mod metrics;
 mod missing;
 mod parts;
+mod progress;
 mod selection;
 mod sparse;
 mod trial;
@@ -18,11 +19,12 @@ pub use diagnostics::{StorageEvent, StorageLog, StorageResult};
 pub(crate) use layout::Manifest;
 pub use layout::{Entry, Layout, OutputKind, numbered_output};
 pub use managed::Unit;
-pub(crate) use managed::{Managed, StreamEnd};
+pub(crate) use managed::{Managed, StreamEnd, TaskWriters};
+pub(crate) use progress::RestoredUnits;
 
 use crate::{
     Error, Protocol, SharePolicy, TaskId, TaskKey,
-    controller::{Command, OperationId, Outcome, Slots},
+    controller::{OperationId, Outcome, Slots},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,8 +35,6 @@ use std::{
 };
 
 pub(crate) use database::Database;
-pub(crate) use files::Synced;
-pub(crate) use manifest::{CheckedFile, Verification};
 
 pub use crate::integrity::Evidence;
 
@@ -104,15 +104,6 @@ pub(crate) async fn lookup_output_alias(output: PathBuf) -> Result<Option<PathBu
     .map_err(|_| Error::Storage)?
 }
 
-/// 单文件的一段校验结果。提交前调用方须阻止对应区间被重写，直到同步回执返回。
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Checkpoint {
-    pub path: PathBuf,      // 已写入的普通文件的绝对路径
-    pub range: Range<u64>,  // 任务与文件中相同的半开区间
-    pub sha256: [u8; 32],   // 通过协议校验时计算的本地区间摘要
-    pub evidence: Evidence, // 续传和重校验所需的协议依据
-}
-
 #[derive(Serialize, Deserialize)]
 pub(crate) struct TaskState {
     pub id: TaskId,
@@ -132,7 +123,7 @@ pub(crate) struct TaskState {
     pub stream_end: Option<StreamEnd>,
     #[serde(default)]
     pub http_length: Option<u64>, // 已确认的表示总长度，未知长度流为 None
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub purging: bool,
 }
 
@@ -197,21 +188,14 @@ pub(crate) struct Settings {
     pub slots: Option<Slots>,
 }
 
-pub(crate) struct Record {
-    pub id: OperationId,
-    pub command: Command,
-    pub outcome: Option<Result<Outcome, Error>>,
-    pub initial_policy: Option<SharePolicy>,
-}
-
 pub(crate) struct Recovery {
     pub settings: Settings,
     pub limits: Vec<(crate::Scope, crate::controller::SavedLimit)>,
     pub tasks: Vec<RecoveredTask>,
-    pub records: Vec<Record>,
 }
 
 pub(crate) struct Commit {
+    pub reused: Vec<Unit>, // 同一资源换目录后经协议重新校验的跨文件片
     pub id: OperationId,
     pub result: Result<Outcome, Error>,
     pub tasks: Vec<TaskState>,
@@ -232,14 +216,13 @@ pub(crate) struct Store(Arc<Mutex<Database>>);
 impl Store {
     pub async fn open(
         location: StorePath,
-        keep: usize,
     ) -> Result<(Self, Recovery, Arc<std::path::Path>), Error> {
         tokio::task::spawn_blocking(move || {
             let (database_path, application) = match location {
                 StorePath::Application(root) => (trial::application_database(&root)?, true),
                 StorePath::Explicit(path) => (files::canonical(&path)?, false),
             };
-            let mut db = Database::open_at(&database_path, keep, application)?;
+            let mut db = Database::open_at(&database_path, application)?;
             let recovery = db.recover()?;
             Ok((
                 Self(Arc::new(Mutex::new(db))),

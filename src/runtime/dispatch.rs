@@ -96,6 +96,8 @@ struct Dispatcher {
     config: Config,
     jobs: HashMap<TaskId, Entry>,
     active: JoinSet<(TaskId, Result<(), HttpError>)>,
+    // 关闭时只取消网络等待，让已启动的写盘和断点提交自然完成。
+    stop_http: tokio_util::sync::CancellationToken,
 }
 
 impl Dispatcher {
@@ -199,9 +201,10 @@ impl Dispatcher {
         let h = self.h.clone();
         let client = self.config.http.clone();
         job.publish(HttpState::Running);
+        let stop = self.stop_http.clone();
         self.active.spawn(async move {
             let epoch = h.network().epoch();
-            let result = match client.run(&h, id, &url, disk, deadline).await {
+            let result = match client.run_until(&h, id, &url, disk, deadline, &stop).await {
                 // 解析和登记之间换网，旧地址没有拨号权。按撤销重新调度，在新网络重做解析与授权。
                 // 同代连接失效仍消耗原重试预算，应用的地址拒绝也不能通过换网绕过。
                 Err(HttpError::Network(NetworkError::Stale | NetworkError::Policy))
@@ -354,12 +357,14 @@ pub(super) async fn run(
         config,
         jobs: HashMap::new(),
         active: JoinSet::new(),
+        stop_http: Default::default(),
     };
     let result = dispatcher.drive(incoming).await;
     // Tracker 停止通告有独立的等待上限。立即撤销其它驱动，让它们先归还连接和正文许可。
     // 控制器最后关闭，仍会等待持有作业句柄的磁盘操作并提交可靠状态。
     let http = async {
-        dispatcher.active.shutdown().await;
+        dispatcher.stop_http.cancel();
+        while dispatcher.active.join_next().await.is_some() {}
         for (_, job) in dispatcher.jobs {
             job.publish(HttpState::Closed);
         }

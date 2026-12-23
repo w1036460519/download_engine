@@ -73,7 +73,8 @@ impl Fixture {
         } else {
             assert!(!get.contains("Range:"));
             socket.write_all(&[b'H'; BLOCK]).await.unwrap();
-            while self.h.snapshot(id).await.unwrap().task.recoverable < BLOCK as u64 {
+            // 第一块只有 16 KiB，HTTP 在暂停前尚未达到刷盘阈值。
+            while self.h.snapshot(id).await.unwrap().task.written < BLOCK as u64 {
                 tokio::task::yield_now().await;
             }
         }

@@ -7,8 +7,12 @@ use crate::{
     storage::{Entry, Layout, Unit},
     task::registry::{Registered, TaskRegistry},
 };
-use sha2::{Digest, Sha256};
+mod bitmap;
+use bitmap::{BlockMap, PieceMap};
+#[cfg(test)]
+mod tests;
 use std::{
+    collections::BTreeMap,
     ops::Range,
     sync::{Arc, Mutex},
 };
@@ -30,24 +34,19 @@ impl Registry {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum State {
-    #[default]
-    Skip,
-    Missing,
-    Busy,
-    Verified,
-}
+/// 文件权限跟随选择变化。片状态使用三个位图，只有需要接力的片额外记录已写块。
 #[derive(Default, Clone, Copy)]
-struct Slot {
-    state: State,
-    denied: bool,
-    bytes: u32, // 本片实际文件字节数，包含未选文件，排除虚拟填充
+struct FileAccess {
+    selected: bool,
+    share: bool,
 }
 
 struct Book {
     generation: u64,
-    slots: Vec<Slot>,
+    map: PieceMap,
+    // 仅保存同一代任务中断后留下的完整块。片被领取时取走，重启或改选后丢弃。
+    partial: BTreeMap<u32, BlockMap>,
+    files: Arc<[FileAccess]>,
     published: Vec<u32>,
     remaining: usize,
     left: u64, // Tracker 所需的整份种子尚未验证的真实字节
@@ -158,31 +157,19 @@ impl Torrent {
     }
 
     pub(crate) fn creation_layout(&self, entries: Vec<Entry>) -> Result<(TaskKey, Layout)> {
-        self.prepare_layout(entries)
-            .map(|(key, layout, _)| (key, layout))
-    }
-
-    fn prepare_layout(&self, entries: Vec<Entry>) -> Result<(TaskKey, Layout, Vec<Slot>)> {
         if entries.len() != self.files.len() {
             return Err(BtError::Layout);
         }
         let mut destination = None;
-        let mut slots = vec![Slot::default(); self.hashes.len()];
-        for (f, entry) in self.files.iter().zip(&entries) {
-            let (selected, share) = match entry {
-                Entry::Padding(n) if f.padding && *n == f.length => continue,
-                Entry::Selected {
-                    length,
-                    path,
-                    share,
-                } if !f.padding && *length == f.length => {
+        for (file, entry) in self.files.iter().zip(&entries) {
+            match entry {
+                Entry::Padding(n) if file.padding && *n == file.length => (),
+                Entry::Selected { length, path, .. } if !file.padding && *length == file.length => {
                     destination.get_or_insert(path.to_str().ok_or(BtError::Layout)?.to_owned());
-                    (true, *share)
                 }
-                Entry::Skip(length) if !f.padding && *length == f.length => (false, false),
+                Entry::Skip(n) if !file.padding && *n == file.length => (),
                 _ => return Err(BtError::Layout),
-            };
-            include_file(&mut slots, self.size, &f.span, selected, share);
+            }
         }
         let mut layout = Vec::with_capacity(entries.len());
         let mut end = 0;
@@ -204,7 +191,6 @@ impl Torrent {
                 piece_length: self.size,
                 entries: layout,
             },
-            slots,
         ))
     }
 
@@ -214,7 +200,8 @@ impl Torrent {
         entries: Vec<Entry>,
         target: Install,
     ) -> Result<Task> {
-        let (key, layout, slots) = self.prepare_layout(entries)?;
+        let (key, layout) = self.creation_layout(entries)?;
+        let book = Book::new(&self, &layout);
         let id = target.apply(h, key, layout, self.import.take()).await?;
         if self.is_private() {
             h.network().protect_private(id)?;
@@ -225,7 +212,7 @@ impl Torrent {
             received: Default::default(),
             meta: self,
             proof_cache: Default::default(),
-            book: Mutex::new(Book::new(slots)),
+            book: Mutex::new(book),
             changes: watch::channel(()).0,
         });
         let task = Task {
@@ -289,22 +276,23 @@ impl Task {
     async fn restore(&self) -> Result<()> {
         let meta = self.torrent();
         let generation = self.shared.book.lock().unwrap().generation;
-        let units = self.h.units(self.id).await?;
+        let units = self.h.restored_units(self.id).await?;
         {
             let mut b = self.shared.book.lock().unwrap();
             if b.generation != generation {
                 return Err(Error::Stale.into());
             }
             for unit in units {
+                let unit = unit?;
                 let index = u32::try_from(unit.range.start / u64::from(meta.size))
                     .map_err(|_| Error::InvalidStore)?;
                 if meta.span(index).ok().as_ref() != Some(&unit.range)
                     || unit.evidence != meta.evidence(index)?
-                    || b.slots[index as usize].state == State::Skip
+                    || !b.map.is_wanted(index as usize)
                 {
                     return Err(Error::InvalidStore.into());
                 }
-                b.mark(index);
+                b.restore(meta, index)?;
             }
         }
         self.shared.changes.send_replace(());
@@ -363,48 +351,47 @@ impl Task {
         Ok(())
     }
     pub(super) fn shareable(&self, index: u32) -> bool {
-        self.shared
-            .book
-            .lock()
-            .unwrap()
-            .slots
-            .get(index as usize)
-            .is_some_and(|s| !s.denied && s.state == State::Verified)
+        let b = self.shared.book.lock().unwrap();
+        let meta = self.torrent();
+        let Ok(span) = meta.span(index) else {
+            return false;
+        };
+        b.map.is_verified(index as usize)
+            && segments(meta, &b.files, span).all(|s| s.selected && b.files[s.file_index].share)
     }
     pub(super) fn interested(&self, remote: &Bits) -> bool {
         self.shared.book.lock().unwrap().next(remote).is_some()
     }
-    /// 只按缺片状态与对端位图领取。失败后的冷却归 Peer 调度器，选片表不记录上次领取者。
+    /// 只在领取时展开真实文件区间。一个连接独占整片，断连后可重新领取。
     pub(super) fn claim(&self, remote: &Bits) -> Option<Piece> {
+        let meta = self.torrent();
         let mut b = self.shared.book.lock().unwrap();
         let index = b.next(remote)?;
-        b.slots[index].state = State::Busy;
-        b.cursor = (index + 1) % b.slots.len();
-        Some(Piece {
+        let span = meta.span(index as u32).ok()?;
+        b.map.claim(index);
+        b.cursor = (index + 1) % b.map.len();
+        let inherited = b.partial.remove(&(index as u32)).unwrap_or_default();
+        let files = Arc::clone(&b.files);
+        let reservation = Arc::new(Reservation {
             generation: b.generation,
+            index,
             shared: self.shared.clone(),
+        });
+        drop(b);
+        Some(Piece {
+            reservation,
             index: index as u32,
-            digest: Sha256::new(),
-            offset: 0,
+            offset: span.start,
+            length: (span.end - span.start) as u32,
+            next_offset: 0,
+            block_limit: super::BLOCK.min(self.h.max_request_bytes()),
+            next_block: 0,
+            inherited,
+            completed: BlockMap::default(),
+            current: 0,
+            segments: segments(meta, &files, span).collect(),
             proof: Default::default(),
         })
-    }
-}
-
-fn include_file(slots: &mut [Slot], size: u32, span: &Range<u64>, selected: bool, share: bool) {
-    if span.is_empty() {
-        return;
-    }
-    let size = u64::from(size);
-    let first = span.start / size;
-    let end = span.end.div_ceil(size);
-    for (delta, slot) in slots[first as usize..end as usize].iter_mut().enumerate() {
-        let start = (first + delta as u64) * size;
-        slot.bytes += (span.end.min(start + size) - span.start.max(start)) as u32;
-        if selected {
-            slot.state = State::Missing;
-        }
-        slot.denied |= !share;
     }
 }
 
@@ -420,15 +407,11 @@ impl Registry {
             return;
         };
         let size = shared.meta.size;
-        let mut slots = vec![Slot::default(); shared.meta.hashes.len()];
-        for part in &manifest.parts {
-            if part.selected || part.skipped {
-                include_file(&mut slots, size, &part.span, part.selected, part.share);
-            }
-        }
-        let mut book = Book::new(slots);
+        let mut book = Book::new(&shared.meta, &manifest.layout);
         for range in ranges {
-            book.mark((range.start / u64::from(size)) as u32);
+            let index = (range.start / u64::from(size)) as u32;
+            book.restore(&shared.meta, index)
+                .expect("改选前已校验片范围");
         }
         let mut current = shared.book.lock().unwrap();
         book.generation = current.generation.wrapping_add(1);
@@ -439,136 +422,245 @@ impl Registry {
 }
 
 impl Book {
-    fn new(slots: Vec<Slot>) -> Self {
+    fn new(meta: &Torrent, layout: &Layout) -> Self {
+        let Layout::Torrent { entries, .. } = layout else {
+            unreachable!()
+        };
+        // v2 的对齐空隙只存在于落盘布局，按真实文件顺序关联。
+        let mut real = entries.iter().filter(|e| !matches!(e, Entry::Padding(_)));
+        let mut map = PieceMap::new(meta.hashes.len());
+        let size = u64::from(meta.size);
+        let mut left = 0;
+        let files = meta
+            .files
+            .iter()
+            .map(|f| {
+                if f.padding {
+                    return FileAccess::default();
+                }
+                left += f.length;
+                let Some(Entry::Selected { share, .. }) = real.next() else {
+                    return FileAccess::default();
+                };
+                if f.length != 0 {
+                    map.want((f.span.start / size) as usize..f.span.end.div_ceil(size) as usize);
+                }
+                FileAccess {
+                    selected: true,
+                    share: *share,
+                }
+            })
+            .collect();
         Self {
             generation: 0,
-            left: slots.iter().map(|s| u64::from(s.bytes)).sum(),
-            remaining: slots.iter().filter(|s| s.state == State::Missing).count(),
-            slots,
+            remaining: map.wanted_count(),
+            map,
+            partial: BTreeMap::new(),
+            files,
+            left,
             published: Vec::new(),
             cursor: 0,
         }
     }
     fn next(&self, remote: &Bits) -> Option<usize> {
-        if self.remaining == 0 {
-            return None;
-        }
-        (self.cursor..self.slots.len())
-            .chain(0..self.cursor)
-            .find(|&i| self.slots[i].state == State::Missing && remote.has(i as u32))
+        self.map.next(remote, self.cursor)
     }
-    fn mark(&mut self, index: u32) {
-        let slot = &mut self.slots[index as usize];
-        if slot.state != State::Verified {
-            slot.state = State::Verified;
-            self.remaining -= 1;
-            self.left -= u64::from(slot.bytes);
-            if !slot.denied {
-                self.published.push(index);
-            }
+    fn restore(&mut self, meta: &Torrent, index: u32) -> Result<()> {
+        let files = self.files.clone();
+        self.mark(index, segments(meta, &files, meta.span(index)?));
+        Ok(())
+    }
+    fn mark(&mut self, index: u32, parts: impl Iterator<Item = PieceSegment>) {
+        if !self.map.verify(index as usize) {
+            return;
+        }
+        self.partial.remove(&index);
+        self.remaining -= 1;
+        let mut share = true;
+        for part in parts {
+            self.left -= u64::from(part.length);
+            share &= part.selected && self.files[part.file_index].share;
+        }
+        if share {
+            self.published.push(index);
         }
     }
 }
 
-pub(super) struct Piece {
-    generation: u64,
-    shared: Arc<Registered<Shared>>,
-    pub index: u32,
-    digest: Sha256,
-    offset: u32,
-    pub proof: super::proof::Check, // 只对当前片的已认证叶块提前检查
+/// 只为真实文件生成区间。未选文件的字节仍参与整片校验，填充由存储层补零。
+#[derive(Clone, Copy, Debug)]
+struct PieceSegment {
+    file_index: usize,
+    piece_offset: u32,
+    file_offset: u64,
+    length: u32,
+    selected: bool,
 }
-impl Piece {
-    // 逻辑填充只参与哈希。真实请求绝不跨入填充区域。
-    pub fn next(&mut self, limit: usize) -> Result<Option<Range<u64>>> {
-        let meta = &self.shared.meta;
-        let span = meta.span(self.index)?;
-        let mut start = span.start + u64::from(self.offset);
-        while start < span.end {
-            let i = meta.files.partition_point(|f| f.span.end <= start);
-            let f = meta.files.get(i).ok_or(BtError::Layout)?;
-            let end = span.end.min(f.span.end);
-            if !f.padding {
-                let limit = if meta.v2().is_some() {
-                    limit.min(super::BLOCK - self.offset as usize % super::BLOCK)
-                } else {
-                    limit
-                };
-                return Ok(Some(start..end.min(start + limit as u64)));
+
+fn segments<'a>(
+    meta: &'a Torrent,
+    files: &'a [FileAccess],
+    span: Range<u64>,
+) -> impl Iterator<Item = PieceSegment> + 'a {
+    let first = meta.files.partition_point(|f| f.span.end <= span.start);
+    let end = span.end;
+    meta.files
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take_while(move |(_, f)| f.span.start < end)
+        .filter(|(_, f)| !f.padding && f.length != 0)
+        .map(move |(file_index, f)| {
+            let start = f.span.start.max(span.start);
+            PieceSegment {
+                file_index,
+                piece_offset: (start - span.start) as u32,
+                file_offset: start - f.span.start,
+                length: (end.min(f.span.end) - start) as u32,
+                selected: files[file_index].selected,
             }
-            let end = end.min(start + super::BLOCK as u64);
-            let n = (end - start) as usize;
-            static ZERO: [u8; super::BLOCK] = [0; super::BLOCK];
-            self.digest.update(&ZERO[..n]);
-            self.offset += n as u32;
-            start = end;
-        }
-        Ok(None)
-    }
-    pub fn received(&mut self, bytes: &[u8]) {
-        self.digest.update(bytes);
-        self.offset += bytes.len() as u32;
-    }
-    pub fn unit(&self) -> Result<Unit> {
-        let meta = &self.shared.meta;
-        Ok(Unit {
-            range: meta.span(self.index)?,
-            sha256: self.digest.clone().finalize().into(),
-            evidence: meta.evidence(self.index)?,
         })
-    }
-    pub fn verified(self) -> bool {
-        let mut b = self.shared.book.lock().unwrap();
-        if self.generation != b.generation {
-            return false;
-        }
-        b.mark(self.index);
-        b.remaining == 0
-    }
 }
-impl Drop for Piece {
+
+/// 阻塞写盘可能比连接活得更久。最后一个持有者退出后，才能把片交给下一条连接。
+pub(super) struct Reservation {
+    generation: u64,
+    index: usize,
+    shared: Arc<Registered<Shared>>,
+}
+impl Drop for Reservation {
     fn drop(&mut self) {
         let mut b = self.shared.book.lock().unwrap();
         if self.generation != b.generation {
             return;
         }
-        let slot = &mut b.slots[self.index as usize];
-        // 超时、断连或校验失败都在此归还。成功提交的片已转为 Verified，保持不可领取。
-        if slot.state == State::Busy {
-            slot.state = State::Missing;
-        }
+        b.map.release(self.index);
         drop(b);
         self.shared.changes.send_replace(());
+    }
+}
+
+/// 领取到校验结束之间短暂存在，成功、失败和取消统一由 Rust 释放。
+pub(super) struct Piece {
+    pub(super) reservation: Arc<Reservation>,
+    pub index: u32,
+    offset: u64,
+    length: u32,
+    next_offset: u32,   // 下次查找请求的位置，跳过虚拟填充和完整写入的块。
+    block_limit: usize, // 同一引擎内请求上限固定，重领时按相同规则重建 Block 边界。
+    next_block: usize,
+    inherited: BlockMap, // 领取前其他 Peer 已经完整写入的块
+    completed: BlockMap, // 当前 Peer 完整写入的块，和继承块分开，失败时可只清除后者
+    segments: Vec<PieceSegment>,
+    current: usize,
+    pub proof: super::proof::Check,
+}
+
+impl Piece {
+    pub(super) fn is_cross_file(&self) -> bool {
+        self.segments.len() > 1
+    }
+
+    /// 预览下一段请求。申请窗口可能被收到的消息打断，不能在这里消耗真实字节。
+    pub fn next(&mut self) -> Option<Range<u64>> {
+        while let Some(part) = self.segments.get(self.current) {
+            if self.next_offset >= part.piece_offset + part.length {
+                self.current += 1;
+                continue;
+            }
+            self.next_offset = self.next_offset.max(part.piece_offset);
+            let limit = if self.reservation.shared.meta.v2().is_some() {
+                self.block_limit
+                    .min(super::BLOCK - self.next_offset as usize % super::BLOCK)
+            } else {
+                self.block_limit
+            };
+            let start = self.offset + u64::from(self.next_offset);
+            let file = &self.reservation.shared.meta.files[part.file_index];
+            let end = file.span.start + part.file_offset + u64::from(part.length);
+            let end = end.min(start.saturating_add(limit as u64));
+            if !self.inherited.contains(self.next_block)
+                && !self.completed.contains(self.next_block)
+            {
+                return Some(start..end);
+            }
+            self.advance((end - start) as u32);
+        }
+        None
+    }
+
+    /// 已发和已继承的块使用同一个游标。回包根据发送时的序号置位，允许乱序。
+    pub fn advance(&mut self, length: u32) -> usize {
+        let slot = self.next_block;
+        self.next_block += 1;
+        self.next_offset += length;
+        slot
+    }
+
+    pub fn written(&mut self, slot: usize, plain: bool) {
+        self.completed.insert(slot, plain);
+    }
+
+    pub fn has_plain(&self) -> bool {
+        self.completed.has_plain || self.inherited.has_plain
+    }
+
+    /// 先作废整批旧块，补下载时再断开也不会把可疑数据传给下一位 Peer。
+    pub fn retry_inherited(&mut self) -> bool {
+        if self.inherited.is_empty() {
+            return false;
+        }
+        self.inherited = BlockMap::default();
+        self.current = 0;
+        self.next_offset = 0;
+        self.next_block = 0;
+        true
+    }
+
+    pub fn discard_blocks(&mut self) {
+        self.inherited = BlockMap::default();
+        self.completed = BlockMap::default();
+    }
+
+    pub fn unit(&self) -> Result<Unit> {
+        Ok(Unit {
+            range: self.offset..self.offset + u64::from(self.length),
+            evidence: self.reservation.shared.meta.evidence(self.index)?,
+        })
+    }
+    pub fn verified(mut self) -> bool {
+        self.discard_blocks();
+        let mut b = self.reservation.shared.book.lock().unwrap();
+        if self.reservation.generation != b.generation {
+            return false;
+        }
+        b.mark(self.index, self.segments.iter().copied());
+        b.remaining == 0
+    }
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        if self.completed.is_empty() && self.inherited.is_empty() {
+            return;
+        }
+        self.completed.merge(std::mem::take(&mut self.inherited));
+        let mut book = self.reservation.shared.book.lock().unwrap();
+        // 先交还块信息，最后一份 Reservation 释放后才允许重新领取。
+        if book.generation == self.reservation.generation
+            && !book.map.is_verified(self.index as usize)
+        {
+            book.partial
+                .insert(self.index, std::mem::take(&mut self.completed));
+        }
     }
 }
 
 #[cfg(test)]
 #[tokio::test]
 async fn only_uncommitted_piece_returns_to_the_pool() {
-    use crate::{
-        controller::{Config, Slots},
-        transfer::WindowConfig,
-    };
     let dir = tempfile::tempdir().unwrap();
-    let config = Config {
-        slots: Slots {
-            downloads: 1,
-            uploads: 1,
-        },
-        windows: WindowConfig {
-            requests: 2,
-            task_requests: 1,
-            bytes: 256,
-            disk_jobs: 1,
-            disk_high: 128,
-            disk_low: 32,
-        },
-        queue_capacity: 1.try_into().unwrap(),
-        completed_history: 8.try_into().unwrap(),
-    };
-    let (h, worker) = EngineHandle::open(config, dir.path().join("kernel.db"))
-        .await
-        .unwrap();
+    let (h, worker) = tests::open(&dir).await;
     let torrent = Torrent::parse(
         b"d4:infod6:lengthi8e4:name1:x12:piece lengthi4e6:pieces40:1234567890123456789012345678901234567890ee",
     )

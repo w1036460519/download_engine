@@ -19,8 +19,7 @@ use crate::{
     storage::{Evidence, Unit},
     transfer::RequestLease,
 };
-use sha2::{Digest, Sha256};
-use std::{io, ops::Range};
+use std::{io, ops::Range, sync::Arc};
 use tokio::{
     sync::watch,
     time::{Instant, sleep_until},
@@ -37,14 +36,21 @@ enum Stage {
 }
 
 struct Work {
-    part: Part,
-    offset: u64,
-    digest: Sha256,
+    part: Arc<Part>,      // 异步写盘和校验期间，其他 Peer 不能领取同一片
+    lease: Option<Lease>, // 一片共用本轮下载名额和写句柄，排队时不占用
+    remaining: Range<u64>,
+    inherited: Range<u64>, // 上一个 Peer 已完整写入的连续前缀
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.part.remember(self.remaining.start);
+    }
 }
 
 enum Prepared {
     New(RequestLease),
-    Sealed(Lease, Unit),
+    Verify(Lease),
 }
 
 struct Session<'a> {
@@ -123,7 +129,13 @@ impl Session<'_> {
     }
 
     fn plan(&mut self) -> Result<Option<Range<u64>>> {
-        if self.stage != Stage::Active || self.pending.is_some() || self.blocked(Download) {
+        if self.stage != Stage::Active || self.pending.is_some() {
+            return Ok(None);
+        }
+        if self.blocked(Download) {
+            if let Some(work) = self.work.as_mut() {
+                work.lease = None;
+            }
             return Ok(None);
         }
         if self.work.is_none() {
@@ -134,24 +146,24 @@ impl Session<'_> {
                 return Err(Ed2kError::Unavailable);
             };
             self.peer.set(PeerState::Transferring(part.index as u16));
-            let offset = self.task.file.span(part.index).start;
+            let span = self.task.file.span(part.index);
             self.work = Some(Work {
-                part,
-                offset,
-                digest: Sha256::new(),
+                inherited: span.start..part.offset,
+                remaining: part.offset..span.end,
+                part: Arc::new(part),
+                lease: None,
             });
         }
-        let work = self.work.as_ref().ok_or(Wire)?;
-        let end = self.task.file.span(work.part.index).end;
+        let remaining = &self.work.as_ref().ok_or(Wire)?.remaining;
+        let block = BLOCK_SIZE.min(self.task.h.max_request_bytes()) as u64;
         Ok(Some(
-            work.offset
-                ..end.min(work.offset + BLOCK_SIZE.min(self.task.h.max_request_bytes()) as u64),
+            remaining.start..remaining.end.min(remaining.start + block),
         ))
     }
 
     async fn issue(&mut self, prepared: Prepared) -> Result<bool> {
         let window = match prepared {
-            Prepared::Sealed(lease, unit) => return self.commit(lease, unit).await,
+            Prepared::Verify(lease) => return self.commit(lease).await,
             Prepared::New(window) => window,
         };
         let (op, data) = block::request(self.task.file.hash, &window.interval());
@@ -165,6 +177,7 @@ impl Session<'_> {
                 other => other?,
             }
         }
+        self.work.as_mut().ok_or(Wire)?.lease = Some(window.owner().clone());
         self.pending = Some(Pending::new(window));
         self.phase_end = Instant::now() + self.config.idle_timeout;
         Ok(false)
@@ -192,42 +205,51 @@ impl Session<'_> {
         let Pending { window, data, .. } = self.pending.take().ok_or(Wire)?;
         let lease = window.owner().clone();
         let work = self.work.as_mut().ok_or(Wire)?;
-        work.digest.update(&data);
-        work.offset = window.interval().end;
-        self.task.h.write(window, data).await?;
-        let range = self.task.file.span(work.part.index);
-        if work.offset < range.end {
+        let bytes = data.len();
+        // 同一 Block 可能被拆成多个帧，压缩块还要等 zlib 校验结束。写入成功才允许下一个 Peer 继承。
+        let (window, _) = self
+            .task
+            .h
+            .write_chunk(window, data, bytes, work.part.clone())
+            .await?;
+        work.remaining.start = window.interval().end;
+        drop(window);
+        if !work.remaining.is_empty() {
             return Ok(false);
         }
+        self.commit(lease).await
+    }
+
+    async fn commit(&mut self, lease: Lease) -> Result<bool> {
+        let mut work = self.work.take().ok_or(Wire)?;
         let unit = Unit {
-            range,
-            sha256: work.digest.clone().finalize().into(),
+            range: self.task.file.span(work.part.index),
             evidence: Evidence::Ed2k {
                 part: work.part.expected,
             },
         };
-        self.commit(lease, unit).await
-    }
-
-    async fn commit(&mut self, lease: Lease, unit: Unit) -> Result<bool> {
-        let part = self.work.take().ok_or(Wire)?.part;
-        if unit.range != self.task.file.span(part.index)
-            || unit.evidence
-                != (Evidence::Ed2k {
-                    part: part.expected,
-                })
-        {
-            return Err(Error::InvalidStore.into());
-        }
-        self.task
+        // 补完继承的前缀后，后半片仍在盘上。若在校验或提交时断线，下一来源直接重试提交。
+        work.remaining = unit.range.end..unit.range.end;
+        match self
+            .task
             .h
-            .verify_unit(&lease, unit)
+            .verify_holding(&lease, unit, work.part.clone())
             .await
-            .map_err(|e| match e {
-                Error::NotVerified => Ed2kError::Integrity(part.index as u16),
-                other => other.into(),
-            })?;
-        if part.verified() {
+        {
+            Ok(()) => {}
+            Err(Error::NotVerified) => {
+                // 只补一次上一轮留下的前缀。本轮独自下载仍校验失败时，整片重新领取。
+                work.remaining = std::mem::take(&mut work.inherited);
+                if work.remaining.is_empty() {
+                    return Err(Ed2kError::Integrity(work.part.index as u16));
+                }
+                work.lease = Some(lease);
+                self.work = Some(work);
+                return Ok(false);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        if work.part.verified() {
             let sent = self.send(CANCEL, &[]).await;
             self.task.h.complete(&lease).await?;
             sent?;
@@ -250,6 +272,7 @@ impl Session<'_> {
         tokio::pin!(read);
         loop {
             let plan = self.plan()?;
+            let active = self.work.as_ref().and_then(|work| work.lease.clone());
             let channel = self.link.main.clone();
             let disk = self.config.disk;
             let deadline = self.deadline;
@@ -257,12 +280,19 @@ impl Session<'_> {
                 let Some(span) = plan else {
                     return std::future::pending().await;
                 };
-                let lease = channel.bind(task.h.download_ready(task.id).await?)?;
-                if span.start.is_multiple_of(super::PART_SIZE)
-                    && let Some(unit) = task.h.sealed_unit(&lease, span.start).await?
-                {
-                    return Ok::<_, Ed2kError>(Prepared::Sealed(lease, unit));
-                }
+                let lease = if let Some(lease) = active {
+                    lease
+                } else {
+                    let lease = channel.bind(task.h.download_ready(task.id).await?)?;
+                    // 上一连接可能在写完最后一块与提交完整片之间中断。
+                    if span.is_empty()
+                        || (span.start.is_multiple_of(super::PART_SIZE)
+                            && task.h.sealed_unit(&lease, span.start).await?.is_some())
+                    {
+                        return Ok::<_, Ed2kError>(Prepared::Verify(lease));
+                    }
+                    lease
+                };
                 Ok(Prepared::New(lease.reserve(disk, span, deadline).await?))
             };
             let ident_until = self.ident.as_ref().map(|i| i.until);

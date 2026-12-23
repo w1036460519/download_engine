@@ -155,8 +155,7 @@ impl RequestLease {
         if !self.demand.download && self.lease.run.managed.is_some() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        self.transfer_ready(max, std::future::ready(Ok(())), try_io)
-            .await
+        self.transfer_ready(max, try_io).await
     }
 
     /// 收齐后归还在途请求名额，正文缓冲和文件区间由窗口继续持有。
@@ -180,12 +179,7 @@ impl RequestLease {
         let n = self
             .lease
             .run
-            .transfer_checked(
-                self.offset,
-                max.min(remaining),
-                std::future::ready(Ok(())),
-                read,
-            )
+            .transfer(self.offset, max.min(remaining), read)
             .await?;
         self.advance(n);
         Ok(n)
@@ -194,11 +188,10 @@ impl RequestLease {
     pub(crate) async fn transfer_ready(
         &mut self,
         max: usize,
-        before_io: impl Future<Output = io::Result<()>>,
         try_io: impl FnOnce(usize) -> io::Result<usize>,
     ) -> io::Result<usize> {
         let remaining = (self.demand.range.end - self.offset) as usize;
-        let n = self.meter(max.min(remaining), before_io, try_io).await?;
+        let n = self.meter(max.min(remaining), try_io).await?;
         self.advance(n);
         Ok(n)
     }
@@ -215,7 +208,7 @@ impl RequestLease {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.meter(max, std::future::ready(Ok(())), read).await
+        self.meter(max, read).await
     }
 
     pub(crate) fn finish_packed(&mut self, decoded: usize) -> Result<(), Error> {
@@ -234,7 +227,6 @@ impl RequestLease {
     async fn meter(
         &self,
         max: usize,
-        before_io: impl Future<Output = io::Result<()>>,
         try_io: impl FnOnce(usize) -> io::Result<usize>,
     ) -> io::Result<usize> {
         if Instant::now() >= self.deadline {
@@ -242,14 +234,12 @@ impl RequestLease {
         }
         timeout_at(
             self.deadline,
-            self.lease
-                .run
-                .transfer_checked(self.offset, max, before_io, |grant| {
-                    if Instant::now() >= self.deadline {
-                        return Err(io::ErrorKind::TimedOut.into());
-                    }
-                    try_io(grant)
-                }),
+            self.lease.run.transfer(self.offset, max, |grant| {
+                if Instant::now() >= self.deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                try_io(grant)
+            }),
         )
         .await
         .map_err(|_| io::ErrorKind::TimedOut)?

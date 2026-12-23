@@ -217,7 +217,8 @@ async fn failed_tracker_records_backoff_then_recovers_without_logging_secrets() 
     let report = statuses(&f.h, task.id());
     assert_eq!(report[0].state, Reachability::Rejected);
     let data = serde_json::to_string(&report).unwrap();
-    for secret in ["pass", "secret", "127.0.0.1", "announce"] {
+    // 检查实际的站点路径，避免与公开的 last_announce_at 时间字段混淆。
+    for secret in ["pass", "secret", "127.0.0.1", "/announce"] {
         assert!(!data.contains(secret));
     }
     assert_eq!(report[0].consecutive_failures, 1);
@@ -456,6 +457,7 @@ async fn proxy_and_denied_ip_prevent_tracker_requests_before_socket_creation() {
         session.next(Instant::now() + TIME).await.err(),
         Some(Failure::Untrusted)
     );
+    assert_eq!(statuses(&f.h, t.id())[0].last_announce_at, None);
     assert_eq!(f.h.network().usage().recent_dials, 0);
     assert_eq!(
         f.h.bandwidth().control_usage(Upload).messages.transferred,
@@ -499,11 +501,12 @@ async fn hybrid_announces_each_hash_independently_but_private_has_one_active_tra
             assert!(matches!(modern, Err(Failure::Busy)));
         } else {
             let mut modern = modern.unwrap();
-            for (session, hash) in [
-                (&mut legacy, Sha1::digest(&info).to_vec()),
-                (&mut modern, digest(&info)[..20].to_vec()),
+            for (session, hash, interval) in [
+                (&mut legacy, Sha1::digest(&info).to_vec(), 120),
+                (&mut modern, digest(&info)[..20].to_vec(), 600),
             ] {
-                let (report, request) = announce(&l, session, &response(&[])).await;
+                let body = dict(&[(b"interval", int(interval)), (b"peers", bytes(&[]))]);
+                let (report, request) = announce(&l, session, &body).await;
                 assert_eq!(report.event, Event::Started);
                 let raw = request
                     .split("info_hash=")
@@ -517,6 +520,12 @@ async fn hybrid_announces_each_hash_independently_but_private_has_one_active_tra
                     hash
                 );
             }
+            // 两次响应来自同一个 URL，第二个 InfoHash 的期限不能覆盖第一个。
+            let rows = statuses(&f.h, task.id());
+            assert_eq!(rows.len(), 2);
+            assert_eq!((rows[0].swarm, rows[0].interval), (Swarm::V1, Some(120)));
+            assert_eq!((rows[1].swarm, rows[1].interval), (Swarm::V2, Some(600)));
+            assert!(rows[0].next_at_ms.unwrap() < rows[1].next_at_ms.unwrap());
         }
         f.close().await;
     }

@@ -62,8 +62,7 @@ impl EngineHandle {
     ) -> Result<(Self, JoinHandle<()>), Error> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::NoRuntime)?;
         let (mut handle, mut worker, receiver) = Self::build(config)?;
-        let (store, recovered, database_path) =
-            Store::open(location, config.completed_history.get()).await?;
+        let (store, recovered, database_path) = Store::open(location).await?;
         worker.recover(store, recovered).await?;
         handle.sync = Some((worker.sync_slots.clone(), database_path));
         Ok((handle, runtime.spawn(worker.run(receiver))))

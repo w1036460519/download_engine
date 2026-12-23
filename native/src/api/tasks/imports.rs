@@ -70,6 +70,7 @@ impl Service {
         paused: bool,
         announce: Option<bool>,
         input: Option<download_kernel::controller::TaskInput>,
+        replace: Option<TaskId>,
     ) -> Result<TaskId, Error> {
         let m = self.kernel.management();
         let mut created = None;
@@ -104,6 +105,10 @@ impl Service {
             .ok_or(Error::Unsupported)?;
             let entries = sources::entries(&torrent, paths.clone())?;
             let source = BtSource::Torrent { torrent, entries };
+            // 文件选择、路径分配与本机权限都通过后，才允许停止旧任务。
+            if let Some(old) = replace {
+                self.retire_bt(old).await?;
+            }
             let driver = match existing {
                 Some(id) => {
                     self.kernel

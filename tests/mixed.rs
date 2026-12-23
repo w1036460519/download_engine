@@ -179,15 +179,15 @@ impl Fixture {
             self.h.window_usage().requests == 3
         })
         .await;
-        for (id, verified, shareable) in [
-            (self.http, BLOCK, 0),
-            (self.bt.id(), BLOCK, BLOCK),
-            (self.ed.id(), ed::PART, ed::PART),
+        for (id, written, verified, shareable) in [
+            (self.http, BLOCK, 0, 0),
+            (self.bt.id(), BLOCK, BLOCK, BLOCK),
+            (self.ed.id(), ed::PART, ed::PART, ed::PART),
         ] {
             let s = self.h.snapshot(id).await.unwrap().task;
             assert_eq!(
-                (s.recoverable, s.shareable),
-                (verified as u64, shareable as u64)
+                (s.written, s.recoverable, s.shareable),
+                (written as u64, verified as u64, shareable as u64)
             );
             assert_ne!(s.download, Download::Completed);
         }

@@ -1,156 +1,77 @@
-//! HTTP/2 物理连接由 N1 维护寿命。客户端克隆共享发送句柄，每个任务单独持有响应流。
+//! 每个 HTTP/2 请求独占一条连接。只在等待响应头或正文时驱动该连接。
 use super::{
     Get, HttpError, Result, Url,
     connect::Socket,
     exchange::Wire,
-    wire::{Framing, Http1, MAX_FIELDS, MAX_HEAD, Response, forbidden_trailer},
+    wire::{Framing, MAX_FIELDS, MAX_HEAD, Response, forbidden_trailer},
 };
-use crate::{
-    Bandwidth, Direction,
-    network::{ConnectionId, Dial, Failure},
-    transfer::RequestLease,
-};
+use crate::{Bandwidth, Direction, network::Failure, transfer::RequestLease};
 use ::http::{HeaderMap, Request, Version};
 use bytes::{Buf, Bytes};
 use h2::{
     RecvStream,
-    client::{Builder, SendRequest},
+    client::{Builder, Connection, SendRequest},
 };
 use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    num::NonZeroUsize,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-type Sender = SendRequest<Bytes>;
-enum Transport {
-    Single(Box<dyn Socket>),
-    Multiplex(Sender),
-}
-struct Entry {
-    address: SocketAddr,  // 复用前仍须由当前请求批准
-    transport: Transport, // HTTP/1 移交给唯一使用者，HTTP/2 可克隆
+/// 将不同证书集和访问策略的客户端分配到各自的网络上下文。
+pub(super) fn profile() -> Result<u64> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .map_err(|_| crate::Error::IdExhausted.into())
 }
 
-pub(super) struct Pool {
-    pub profile: u64, // 隔离不同证书集、地址策略和客户端实例
-    live: Mutex<HashMap<ConnectionId, Entry>>,
-}
-impl Pool {
-    pub fn new() -> Result<Arc<Self>> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let profile = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .map_err(|_| crate::Error::IdExhausted)?;
-        Ok(Arc::new(Self {
-            profile,
-            live: Mutex::default(),
-        }))
-    }
-
-    pub async fn register(
-        self: &Arc<Self>,
-        plan: &Dial,
-        socket: Box<dyn Socket>,
-        h2: bool,
-        block: usize,
-        streams: usize,
-    ) -> std::result::Result<NonZeroUsize, Failure> {
-        let id = plan.connection;
-        let (transport, driver, streams) = if h2 {
-            // 每流最多 16 KiB，连接额度覆盖全部已准入的流。多个受限流不能合力耗尽其他流的额度。
-            // RFC 9113 §6.9.1 规定窗口最大为 2^31-1，反向约束单连接并发数以避免溢出。
-            let per_stream = block.min(16 * 1024);
-            let streams = streams.min(i32::MAX as usize / per_stream);
-            let connection = (per_stream * streams).max(65_535) as u32;
-            let mut builder = Builder::new();
-            builder
-                .enable_push(false)
-                .initial_window_size(per_stream as u32)
-                .initial_connection_window_size(connection)
-                .max_header_list_size(MAX_HEAD as u32);
-            let (sender, driver) = builder
-                .handshake::<_, Bytes>(socket)
-                .await
-                .map_err(|_| Failure::Refused)?;
-            let streams = NonZeroUsize::new(streams.min(sender.current_max_send_streams()))
-                .ok_or(Failure::Refused)?;
-            (Transport::Multiplex(sender), Some(driver), streams)
-        } else {
-            (Transport::Single(socket), None, NonZeroUsize::MIN)
-        };
-        if plan.cancel.is_cancelled() {
-            return Err(Failure::Revoked);
-        }
-        self.live.lock().unwrap().insert(
-            id,
-            Entry {
-                address: plan.route.address,
-                transport,
-            },
-        );
-        let pool = self.clone();
-        let stop = plan.cancel.clone();
-        // 使用物理连接的撤销令牌，暂停最先拨号的任务不会停止同连接上的其他任务。
-        tokio::spawn(async move {
-            if let Some(connection) = driver {
-                tokio::select! {
-                    _ = stop.cancelled() => {},
-                    _ = connection => {},
-                }
-            } else {
-                stop.cancelled().await;
-            }
-            pool.live.lock().unwrap().remove(&id);
-        });
-        Ok(streams)
-    }
-
-    pub fn take(
-        &self,
-        id: ConnectionId,
-        approved: &[SocketAddr],
-        budget: Bandwidth,
-        idle: Duration,
-    ) -> Result<Wire> {
-        let mut live = self.live.lock().unwrap();
-        let entry = live.get(&id).ok_or(HttpError::Cancelled)?;
-        if !approved.contains(&entry.address) {
-            return Err(HttpError::Policy);
-        }
-        if let Transport::Multiplex(sender) = &entry.transport {
-            return Ok(Wire::Http2(Box::new(Stream {
-                sender: sender.clone(),
-                recv: None,
-                chunk: Bytes::new(),
-                budget,
-                idle,
-            })));
-        }
-        let Some(Entry {
-            transport: Transport::Single(socket),
-            ..
-        }) = live.remove(&id)
-        else {
-            return Err(HttpError::Cancelled);
-        };
-        Ok(Wire::Http1(Http1::new(socket, budget, idle)))
-    }
-}
+type Driver = Connection<Box<dyn Socket>, Bytes>;
 
 pub(super) struct Stream {
-    sender: Sender,           // 独立申请一个流，等待对端并发许可
-    recv: Option<RecvStream>, // 响应结束或取消时单独释放
-    chunk: Bytes,             // 尚未通过正文限速的 DATA
-    budget: Bandwidth,        // 内核共享限速器
-    idle: Duration,           // 等待响应或下一个有效数据帧的上限
+    sender: Option<SendRequest<Bytes>>, // 只允许发送一次 GET
+    driver: Option<Driver>,             // 随请求释放，写盘期间不读取套接字
+    recv: Option<RecvStream>,
+    chunk: Bytes, // 尚未通过正文限速的 DATA
+    budget: Bandwidth,
+    idle: Duration,
+}
+
+pub(super) async fn open(
+    socket: Box<dyn Socket>,
+    block: usize,
+    budget: Bandwidth,
+    idle: Duration,
+) -> std::result::Result<Wire, Failure> {
+    let (sender, driver) = Builder::new()
+        .enable_push(false)
+        .initial_window_size(block.min(16 * 1024) as u32)
+        .max_header_list_size(MAX_HEAD as u32)
+        .handshake::<_, Bytes>(socket)
+        .await
+        .map_err(|_| Failure::Refused)?;
+    Ok(Wire::Http2(Box::new(Stream {
+        sender: Some(sender),
+        driver: Some(driver),
+        recv: None,
+        chunk: Bytes::new(),
+        budget,
+        idle,
+    })))
+}
+
+/// 数据已就绪时优先消费。驱动退出后仍可读到已收到的最后一帧或协议错误。
+async fn drive<T>(driver: &mut Option<Driver>, read: impl Future<Output = T>) -> T {
+    tokio::pin!(read);
+    if let Some(connection) = driver {
+        tokio::select! {
+            biased;
+            result = &mut read => return result,
+            _ = connection => {}
+        }
+        *driver = None;
+    }
+    read.await
 }
 
 fn header_size(fields: &HeaderMap, base: usize) -> Result<usize> {
@@ -164,7 +85,7 @@ fn header_size(fields: &HeaderMap, base: usize) -> Result<usize> {
 }
 
 impl Stream {
-    async fn admit(&self, direction: Direction, n: usize) -> Result<()> {
+    async fn admit(&mut self, direction: Direction, n: usize) -> Result<()> {
         self.budget
             .control_message(direction, n, &CancellationToken::new(), || Ok(()))
             .await?;
@@ -189,10 +110,8 @@ impl Stream {
         let req = builder.body(()).map_err(|_| HttpError::Header)?;
         // 以解压后的字段列表计控制预算，不将 DATA 重复计入控制消息。
         let size = header_size(req.headers(), url.as_str().len() + 4 * 32 + 32)?;
-        let mut sender = self
-            .sender
-            .clone()
-            .ready()
+        let sender = self.sender.take().ok_or(HttpError::Cancelled)?;
+        let mut sender = drive(&mut self.driver, sender.ready())
             .await
             .map_err(|_| HttpError::Cancelled)?;
         self.admit(Direction::Upload, size).await?;
@@ -200,7 +119,7 @@ impl Stream {
         let (response, _) = sender
             .send_request(req, true)
             .map_err(|_| HttpError::Header)?;
-        let response = timeout(self.idle, response)
+        let response = timeout(self.idle, drive(&mut self.driver, response))
             .await
             .map_err(|_| HttpError::Timeout)?
             .map_err(|_| HttpError::Header)?;
@@ -223,13 +142,16 @@ impl Stream {
 
     async fn next(&mut self) -> Result<()> {
         let recv = self.recv.as_mut().ok_or(HttpError::Header)?;
-        while let Some(frame) = recv.data().await {
+        while let Some(frame) = drive(&mut self.driver, recv.data()).await {
             self.chunk = frame.map_err(|_| HttpError::Incomplete)?;
             if !self.chunk.is_empty() {
                 return Ok(());
             }
         }
-        if let Some(fields) = recv.trailers().await.map_err(|_| HttpError::Incomplete)? {
+        if let Some(fields) = drive(&mut self.driver, recv.trailers())
+            .await
+            .map_err(|_| HttpError::Incomplete)?
+        {
             self.admit(Direction::Download, header_size(&fields, 1)?)
                 .await?;
             if fields.keys().any(|name| forbidden_trailer(name.as_str())) {

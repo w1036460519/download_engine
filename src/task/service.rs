@@ -47,7 +47,7 @@ impl Task {
             && !self.finalizing
             && !self.sharing_stopped()
             && self.authorized.bytes > 0
-            && !self.managed.as_ref().is_some_and(|disk| disk.revoked());
+            && self.deferred_completion.is_none();
         let (deadline, reached) = {
             let mut p = self.progress.lock().unwrap();
             let next = p.service(allowed && !self.clock_blocked);

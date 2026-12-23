@@ -76,7 +76,6 @@ fn immediate_resume_requires_a_fresh_receipt_for_each_projected_piece() {
         .await;
         let target = Target::Task(id);
         let mut d = h.download_ready(id).await.unwrap();
-        let mut expected = Vec::new();
         for i in 0..rounds {
             let data = [i as u8; 4];
             let start = u64::from(i) * 4;
@@ -98,11 +97,14 @@ fn immediate_resume_requires_a_fresh_receipt_for_each_projected_piece() {
             );
             d = h.download_ready(id).await.unwrap();
             h.verify_unit(&d, unit).await.unwrap();
-            expected.extend(record(i, &data));
+            assert_eq!(fs::read(piece(&f, i)).unwrap(), data);
         }
         h.complete(&d).await.unwrap();
         drop(d);
-        assert_eq!(fs::read(path(&f)).unwrap(), expected);
+        assert_eq!(
+            fs::read_dir(parts_dir(&f)).unwrap().count(),
+            rounds as usize
+        );
         close(h, w).await;
         let (h, w) = f.open().await;
         let view = h.snapshot(id).await.unwrap().task;
@@ -124,9 +126,9 @@ fn purge_waits_for_abandoned_queued_verification_before_reusing_paths() {
     on_disk(async {
         let command = || add(Bt, "purge", layout(&f, true));
         let id = create(&h, command()).await;
-        let old_parts = path(&f);
         let d = h.download_ready(id).await.unwrap();
         write(&h, &d, 0, b"XYab").await.unwrap();
+        let old_parts = parts_dir(&f);
         let mut pending = Box::pin(h.verify_unit(&d, v1(0, b"XYab")));
         let go = queued(pending.as_mut()).await;
         drop(pending);
@@ -149,7 +151,7 @@ fn purge_waits_for_abandoned_queued_verification_before_reusing_paths() {
         write(&h, &d, 0, b"new!").await.unwrap();
         h.verify_unit(&d, v1(0, b"new!")).await.unwrap();
         drop(d);
-        assert_eq!(fs::read(path(&f)).unwrap(), record(0, b"new!"));
+        assert_eq!(fs::read(piece(&f, 0)).unwrap(), b"new!");
         assert_eq!(fs::read(f.path("a")).unwrap(), b"ne");
         assert_eq!(fs::read(f.path("b")).unwrap(), b"w!");
         close(h, w).await;
@@ -196,7 +198,7 @@ fn abrupt_exit_after_projection_never_publishes_uncommitted_piece() {
         "{}",
         String::from_utf8_lossy(&child.stderr)
     );
-    assert_eq!(fs::read(path(&f)).unwrap(), received());
+    check_parts(&f);
     assert_eq!(fs::read(f.path("a")).unwrap(), b"XY");
     on_disk(async {
         let (h, w) = f.open().await;
@@ -210,7 +212,7 @@ fn abrupt_exit_after_projection_never_publishes_uncommitted_piece() {
         let d = h.download_ready(id).await.unwrap();
         write(&h, &d, 0, b"XYab").await.unwrap();
         h.verify_unit(&d, v1(0, b"XYab")).await.unwrap();
-        assert_eq!(fs::read(path(&f)).unwrap(), received());
+        check_parts(&f);
         assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 8);
         drop(d);
         close(h, w).await;

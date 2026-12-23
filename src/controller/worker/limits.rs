@@ -55,7 +55,7 @@ impl Worker {
                 self.install(scope, SavedLimit { limit, revision });
                 self.refresh_clock();
             }
-            Command::Remove(id) | Command::Purge(id) => {
+            Command::ReplaceBt(id) | Command::Remove(id) | Command::Purge(id) => {
                 for dir in [Direction::Download, Direction::Upload] {
                     self.limits.remove(&Scope::Task(id, dir));
                 }

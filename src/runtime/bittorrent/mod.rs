@@ -10,7 +10,10 @@ use super::Runtime;
 use super::jobs;
 use crate::{
     EngineHandle, Error, Protocol, TaskId,
-    bt::{self, BtError, Magnet, MagnetTask, Task, Torrent, bt_log, discovery, pex, tracker},
+    bt::{
+        self, BtError, Magnet, MagnetTask, Task, Torrent, bt_log, discovery, pex,
+        resume::TrackerSite, tracker,
+    },
     network::Limits,
     storage::Entry,
 };
@@ -140,6 +143,8 @@ pub(super) enum Bound {
 /// 任务来源提示随驱动存活，不随着元数据绑定丢失，也不写入其他任务可复用的种子。
 pub(super) struct Attachment {
     bound: Bound,
+    /// 已绑定磁链的文件布局来自种子，Tracker 仍来自原磁链。
+    bound_magnet: bool,
     explicit: Option<discovery::ExplicitPeers>,
     cached: Option<bt::Metadata>,
 }
@@ -293,12 +298,52 @@ pub enum TrackerInput<'a> {
     Import(&'a str),
 }
 
-enum Origin<'a> {
-    Magnet(&'a Magnet),
-    Torrent(&'a Torrent),
+/// 重建站点时先确认任务的真实来源和已验证的寻址版本，再读取运行历史。
+struct TrackerOrigin {
+    private: bool,
+    sites: Vec<TrackerSite>,
+    swarms: [bool; 2],
 }
 
-impl Origin<'_> {
+impl TrackerOrigin {
+    fn magnet(magnet: &Magnet) -> Self {
+        Self {
+            private: false,
+            sites: magnet
+                .trackers()
+                .iter()
+                .cloned()
+                .map(TrackerSite::magnet)
+                .collect(),
+            swarms: [
+                magnet.info_hash_v1().is_some(),
+                magnet.info_hash_v2().is_some(),
+            ],
+        }
+    }
+
+    fn torrent(torrent: &Torrent, bound_magnet: bool) -> Self {
+        let mut sites = Vec::new();
+        for (tier, group) in torrent.trackers().iter().enumerate() {
+            for url in group {
+                sites.push(if bound_magnet {
+                    TrackerSite::magnet(url.clone())
+                } else {
+                    TrackerSite::torrent(url.clone(), tier + 1)
+                });
+            }
+        }
+        // 私有混合种子只保留一个受信的通告会话。
+        let private = torrent.is_private();
+        let v1 = torrent.info_hash_v1().is_some();
+        let v2 = torrent.info_hash_v2().is_some() && (!private || !v1);
+        Self {
+            private,
+            sites,
+            swarms: [v1, v2],
+        }
+    }
+
     async fn plan(
         self,
         h: &EngineHandle,
@@ -306,22 +351,16 @@ impl Origin<'_> {
         client: Option<tracker::Client>,
         announce: Option<bool>,
     ) -> Result<Arc<tracker::Plan>, Error> {
-        let (private, urls, swarms) = match self {
-            Self::Torrent(m) => (
-                m.is_private(),
-                m.trackers().iter().flatten().cloned().collect(),
-                [
-                    m.info_hash_v1().is_some(),
-                    m.info_hash_v2().is_some() && (!m.is_private() || m.info_hash_v1().is_none()),
-                ],
-            ),
-            Self::Magnet(m) => (
-                false,
-                m.trackers().to_vec(),
-                [m.info_hash_v1().is_some(), m.info_hash_v2().is_some()],
-            ),
-        };
-        tracker::Plan::load(h, id, private, client, urls, announce, swarms).await
+        tracker::Plan::load(
+            h,
+            id,
+            self.private,
+            client,
+            self.sites,
+            announce,
+            self.swarms,
+        )
+        .await
     }
 }
 
@@ -336,20 +375,30 @@ impl Runtime {
         announce: Option<bool>,
     ) -> Result<tracker::UpdateResult, BtError> {
         let h = &self.handle;
+        let _guard = h.bt.trackers.configure().await;
         let plan = if let Some(plan) = h.bt.trackers.get(id) {
             plan
         } else {
             match source {
                 TrackerInput::Magnet(magnet, dir) => {
-                    h.check_p2p_source(id, magnet.key(dir)?, None).await?;
-                    Origin::Magnet(magnet).plan(h, id, client, None).await?
+                    use crate::integrity::ProofKind;
+                    let disk = h.check_p2p_source(id, magnet.key(dir)?, None).await?;
+                    let mut origin = TrackerOrigin::magnet(magnet);
+                    // 磁链可能只写了一个哈希。离线改配置也要保留绑定后确认的另一版历史。
+                    let binding = disk.as_ref().and_then(|d| d.manifest.bt_binding.as_deref());
+                    if matches!(binding.and_then(ProofKind::parse), Some(ProofKind::Hybrid)) {
+                        origin.swarms = [true, true];
+                    }
+                    origin.plan(h, id, client, None).await?
                 }
                 TrackerInput::Import(request) => {
                     let torrent = self
                         .management()
                         .restore_import(id, request.to_owned())
                         .await?;
-                    Origin::Torrent(&torrent).plan(h, id, client, None).await?
+                    TrackerOrigin::torrent(&torrent, false)
+                        .plan(h, id, client, None)
+                        .await?
                 }
             }
         };
@@ -447,6 +496,7 @@ impl Runtime {
         if self.handle.snapshot(id).await?.task.protocol != Protocol::Bt {
             return Err(Error::Unsupported);
         }
+        let _guard = self.handle.bt.trackers.configure().await;
         let plan = self.handle.bt.trackers.get(id).ok_or(Error::Missing)?;
         plan.update(&self.handle, id, urls, announce_after_complete)
             .await
@@ -541,12 +591,14 @@ impl Runtime {
     ) -> Result<BtTask, BtError> {
         let explicit = config.validate(&source)?;
         let cached = source.cached_metadata(&self.handle).await?;
+        let bound_magnet = matches!(&source, BtSource::BoundMagnet { .. });
         let bound = source.attach(&self.handle, existing, paused, input).await?;
         let (tx, rx) = oneshot::channel();
         self.requests
             .send(super::Request::Bt(Request::Attach(
                 Box::new(Attachment {
                     bound,
+                    bound_magnet,
                     explicit,
                     cached,
                 }),
@@ -610,11 +662,15 @@ impl Registry {
             return Err(Error::Conflict.into());
         }
         let origin = match bound {
-            Bound::Files(t) => Origin::Torrent(t.torrent()),
-            Bound::Pending(t) => Origin::Magnet(t.magnet()),
+            Bound::Files(t) => TrackerOrigin::torrent(t.torrent(), attachment.bound_magnet),
+            Bound::Pending(t) => TrackerOrigin::magnet(t.magnet()),
         };
-        let plan = origin.plan(h, id, config.tracker.clone(), announce).await?;
-        h.bt.trackers.install(id, plan);
+        {
+            let _guard = h.bt.trackers.configure().await;
+            let plan = origin.plan(h, id, config.tracker.clone(), announce).await?;
+            plan.peers.lock().unwrap().trim(limits.sources);
+            h.bt.trackers.install(id, plan);
+        }
         let (approval, incoming) = mpsc::channel(1);
         let metadata = attachment.cached.as_ref().map(bt::Metadata::shared_bytes);
         if let Some(bytes) = &metadata {

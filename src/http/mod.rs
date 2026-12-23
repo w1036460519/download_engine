@@ -3,7 +3,10 @@ mod body;
 mod connect;
 mod exchange;
 mod mux;
+mod piece;
 mod ranges;
+pub(crate) use piece::HttpLayout;
+pub use piece::HttpPiece;
 mod wire;
 pub(crate) use wire::control_get;
 
@@ -39,7 +42,7 @@ pub type TargetPolicy = Arc<dyn Fn(&Url, Option<SocketAddr>) -> bool + Send + Sy
 /// 单源驱动配置。内核现有的连接、内存、正文和控制消息预算仍然生效。
 #[derive(Clone)]
 pub struct Config {
-    pub block_size: NonZeroUsize, // 单个写盘及续传单元，不得大于内存和磁盘窗口
+    pub block_size: NonZeroUsize, // 单次正文窗口，和 HTTP Range 大小无关
     pub max_redirects: u8,        // 0 表示不跟随重定向
     pub idle_timeout: Duration,   // DNS、读写及响应头时限，正文限速等待不计入空闲时间
     pub policy: TargetPolicy,     // 必须由应用明确批准目标及地址
@@ -112,7 +115,7 @@ type Result<T> = std::result::Result<T, HttpError>;
 pub struct Client {
     config: Config,
     tls: TlsConnector,
-    pool: Arc<mux::Pool>,
+    profile: u64,
     parallelism: NonZeroUsize,
 }
 
@@ -170,54 +173,24 @@ fn representation_digest(url: &Url) -> String {
     )
 }
 
-struct Resume {
-    offset: u64,
-    total: u64,
-    representation: String,
-    tag: String,
-}
-impl Resume {
-    async fn load(h: &EngineHandle, id: TaskId) -> Result<Option<Self>> {
-        let t = h.snapshot(id).await?.task;
-        let Some(total) = t.selected_size else {
-            return Ok(None);
-        };
-        if t.recoverable == 0 || t.recoverable >= total {
-            return Ok(None);
-        }
-        let units = h.units(id).await?;
-        let mut end = 0;
-        for unit in &units {
-            if unit.range.start != end || unit.evidence != units[0].evidence {
-                return Ok(None);
-            }
-            end = unit.range.end;
-        }
-        if end != t.recoverable {
-            return Ok(None);
-        }
-        let Some(Evidence::Http {
-            representation,
-            strong_etag,
-        }) = units.into_iter().next().map(|u| u.evidence)
-        else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            offset: end,
-            total,
-            representation,
-            tag: strong_etag,
-        }))
-    }
-}
-
 struct Transfer<'a> {
     h: &'a EngineHandle,
     probe: &'a Probe,
     id: TaskId,
     disk: DiskId,
     deadline: Instant,
+    // 网络 future 退出时仍保留下载名额，收尾完毕后才能启动下一轮。
+    download: tokio::sync::OnceCell<Lease>,
+}
+
+impl Transfer<'_> {
+    async fn lease(&self) -> Result<Lease> {
+        Ok(self
+            .download
+            .get_or_try_init(|| self.h.download_ready(self.id))
+            .await?
+            .clone())
+    }
 }
 
 pub(crate) fn connector(roots: RootCertStore, h2: bool) -> Result<TlsConnector> {
@@ -242,7 +215,7 @@ impl Client {
     /// 超过一条时用有界 Range 探测，遇到不支持区间或缺少强验证器的来源改为完整 GET。
     /// 每个区间仍须获得连接和内存许可，上限不预留名额或带宽。
     pub fn with_parallelism(mut self, parallelism: NonZeroUsize) -> Self {
-        self.parallelism = parallelism;
+        self.parallelism = parallelism.min(NonZeroUsize::new(piece::MAX_PIECES).unwrap());
         self
     }
 
@@ -273,7 +246,7 @@ impl Client {
         Ok(Self {
             config,
             tls: connector(roots, true)?,
-            pool: mux::Pool::new()?,
+            profile: mux::profile()?,
             parallelism: NonZeroUsize::MIN,
         })
     }
@@ -351,8 +324,20 @@ impl Client {
         disk: DiskId,
         deadline: Instant,
     ) -> Result<()> {
+        self.run_until(h, id, url, disk, deadline, &Default::default())
+            .await
+    }
+
+    pub(crate) async fn run_until(
+        &self,
+        h: &EngineHandle,
+        id: TaskId,
+        raw: &str,
+        disk: DiskId,
+        deadline: Instant,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
         self.validate_window(h)?;
-        let raw = url;
         let (url, fingerprint) = request_source(raw)?;
         if Instant::now() >= deadline {
             return Err(HttpError::Timeout);
@@ -364,19 +349,47 @@ impl Client {
             id,
             disk,
             deadline,
+            download: tokio::sync::OnceCell::new(),
         };
         // 持久化失败时，控制器先回复错误再撤销网络。同一轮就绪时保留原始错误。
-        let lease = tokio::select! {
+        let received = tokio::select! {
             biased;
-            res=timeout_at(deadline,self.receive(&job,url))=>res.map_err(|_|HttpError::Timeout)??,
-            _=probe.run().cancelled()=>return Err(HttpError::Cancelled),
+            res=timeout_at(deadline,self.receive(&job,url))=>res.unwrap_or(Err(HttpError::Timeout)),
+            _=probe.run().cancelled()=>Err(HttpError::Cancelled),
+            _=stop.cancelled()=>Err(HttpError::Cancelled),
         };
-        h.complete(&lease).await?;
-        Ok(())
+        // 暂停时写盘可能比取消信号先返回。只有本轮传输凭证失效才按取消处理。
+        let result = match received {
+            Ok(lease) => h.complete(&lease).await.map_err(HttpError::from),
+            Err(error) => {
+                if let Some(lease) = job.download.get()
+                    && !matches!(
+                        error,
+                        HttpError::Kernel(Error::Storage | Error::InvalidStore | Error::Closed)
+                    )
+                    && let Err(e) = h.drain_http(lease).await
+                    && !matches!(e, Error::Stale | Error::Closed)
+                {
+                    return Err(e.into());
+                }
+                Err(error)
+            }
+        };
+        match result {
+            Err(HttpError::Kernel(Error::Stale)) => Err(HttpError::Cancelled),
+            other => other,
+        }
     }
 
     async fn receive(&self, job: &Transfer<'_>, mut url: Url) -> Result<Lease> {
-        let resume = Resume::load(job.h, job.id).await?;
+        let mut resume = job.h.http_layout(job.id).await?;
+        if let Some(layout) = &mut resume {
+            layout.restore(layout.length())?;
+            // 最后一片已经同步，可能只剩完成事务没有提交。
+            if layout.complete() {
+                return job.lease().await;
+            }
+        }
         let mut seen = HashSet::new();
         let mut fresh = false;
         let mut redirects = 0u8;
@@ -391,29 +404,50 @@ impl Client {
             if !seen.insert(representation.clone()) {
                 return Err(HttpError::Redirect);
             }
-            let range = resume
-                .as_ref()
-                .filter(|r| r.representation == representation && !fresh);
+            let previous = resume.as_ref().filter(|layout|
+                !fresh && matches!(&layout.evidence, Evidence::Http{representation: r, ..} if *r == representation));
             let (channel, mut wire) = self.open(job, &url, epoch).await?;
-            let start = range.map_or(0, |r| r.offset);
-            let end = start.saturating_add(self.config.block_size.get() as u64);
-            let end = range.map_or(end, |r| end.min(r.total));
-            let segmented = self.parallelism.get() > 1 && !fresh;
-            let get = if segmented || range.is_some() {
-                Get::Range {
-                    start,
-                    end: segmented.then_some(end),
-                    tag: range.map(|r| r.tag.as_str()),
-                }
+            let block = self.config.block_size.get() as u64;
+            // 探测范围不能跨过第一片的边界。
+            let probe_end = block.min(piece::MIN_PIECE_SIZE);
+            let (start, end, get) = if let Some(layout) = previous {
+                let piece = layout
+                    .pieces
+                    .iter()
+                    .find(|p| p.next < p.end)
+                    .ok_or(Error::InvalidStore)?;
+                let Evidence::Http { strong_etag, .. } = &layout.evidence else {
+                    return Err(Error::InvalidStore.into());
+                };
+                let bounded = self.parallelism.get() > 1 || layout.pieces.len() > 1;
+                (
+                    piece.next,
+                    piece.end,
+                    Get::Range {
+                        start: piece.next,
+                        end: bounded.then_some(piece.end),
+                        tag: Some(strong_etag),
+                    },
+                )
+            } else if self.parallelism.get() > 1 && !fresh {
+                (
+                    0,
+                    probe_end,
+                    Get::Range {
+                        start: 0,
+                        end: Some(probe_end),
+                        tag: None,
+                    },
+                )
             } else {
-                Get::Full
+                (0, block, Get::Full)
             };
             // 头部到齐后归还临时窗口。重定向或 200 可能改变区间，也不能持有窗口等待正文名额。
             let response = tokio::select! {
                 biased;
                 _=channel.cancelled()=>return Err(HttpError::Cancelled),
                 res=async {
-                    let admission = job.reserve(None, start..end).await?;
+                    let admission = job.reserve(None, start..end.min(start.saturating_add(block))).await?;
                     wire.request(&url, get, &admission).await
                 }=>res?,
             };
@@ -437,17 +471,25 @@ impl Client {
                     fresh = true;
                     seen.remove(&representation);
                 }
-                206 if segmented => {
+                206 if !matches!(get, Get::Full) => {
                     let (total, tag) = response.interval(start, Some(end))?;
-                    if let Some(old) = range
-                        && (total != old.total || tag != Some(old.tag.as_str()))
+                    if let Some(old) = previous
+                        && (total != old.length()
+                            || !matches!(&old.evidence,
+                            Evidence::Http {strong_etag,..} if Some(strong_etag.as_str()) == tag))
                     {
                         return Err(HttpError::Range);
                     }
                     if let Some(tag) = tag {
                         let plan = ranges::Plan::new(self, job, &url, epoch, total, tag);
-                        if let Some(lease) =
-                            plan.run(channel, wire, start, response.framing()).await?
+                        if let Some(lease) = plan
+                            .run(
+                                (channel, wire),
+                                response.framing(),
+                                previous,
+                                end.min(total),
+                            )
+                            .await?
                         {
                             return Ok(lease);
                         }
@@ -456,8 +498,9 @@ impl Client {
                     fresh = true;
                     seen.remove(&representation);
                 }
-                200 | 206 => {
-                    let body = response.body(range, representation)?;
+                206 => return Err(HttpError::Range),
+                200 => {
+                    let body = response.body(representation)?;
                     return tokio::select! {
                         biased;
                         result=self.copy(job,&channel,&mut wire,body)=>result,

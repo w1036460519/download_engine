@@ -103,7 +103,7 @@ pub enum Error {
     NoRuntime,
     Storage,      // 数据库或文件操作失败
     InvalidStore, // 非本内核的数据库、格式损坏或版本不匹配
-    FileChanged,  // 文件路径、版本或内容与校验依据不符
+    FileChanged,  // 登记路径不可用或文件不符合访问条件
     /// 待处理工作已达上限，本次请求尚未受理。
     Busy,
     /// 本次正文的适用范围内存在显式禁用。
@@ -134,7 +134,7 @@ impl std::fmt::Display for Error {
             Self::Closed => "下载控制器已关闭",
             Self::Storage => "持久化操作失败",
             Self::InvalidStore => "任务库格式或版本不匹配",
-            Self::FileChanged => "文件已变化，需要重新校验",
+            Self::FileChanged => "无法按登记路径访问文件",
             Self::NoRuntime => "缺少异步运行时",
             Self::Busy => "资源暂不可用或等待队列已满",
             Self::Blocked => "正文传输已禁用",

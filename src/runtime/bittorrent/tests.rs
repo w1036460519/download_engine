@@ -124,6 +124,7 @@ async fn cached_metadata_supports_explicit_layout_while_paused_offline_or_withou
                 limits(),
                 Attachment {
                     bound,
+                    bound_magnet: false,
                     explicit,
                     cached,
                 },
@@ -175,7 +176,7 @@ async fn invalid_cache_never_grants_locations_and_known_private_content_cannot_g
     let db = rusqlite::Connection::open(dir.path().join("kernel.db")).unwrap();
     for (hash, bytes) in cases {
         db.execute(
-            "INSERT INTO bt_metadata(v1,exchange,committed) VALUES(?1,?2,1)",
+            "INSERT INTO task_metadata(v1,exchange,fingerprint) VALUES(?1,?2,hex(?1))",
             rusqlite::params![hash, bytes],
         )
         .unwrap();
@@ -313,7 +314,7 @@ async fn explicit_peers_share_limits_and_survive_layout_binding_but_not_revocati
 }
 
 #[tokio::test]
-async fn tracker_resume_skips_identical_writes_and_retries_failed_changes() {
+async fn task_resume_skips_identical_writes_and_retries_failed_changes() {
     let dir = tempfile::tempdir().unwrap();
     let (h, worker) = open(&dir).await;
     let id = magnet().add(&h, dir.path(), true).await.unwrap().id();
@@ -323,7 +324,9 @@ async fn tracker_resume_skips_identical_writes_and_retries_failed_changes() {
             id,
             false,
             None,
-            vec![url::Url::parse("https://tracker.example/announce").unwrap()],
+            vec![crate::bt::resume::TrackerSite::magnet(
+                url::Url::parse("https://tracker.example/announce").unwrap(),
+            )],
             None,
             [true, false],
         )
@@ -335,7 +338,7 @@ async fn tracker_resume_skips_identical_writes_and_retries_failed_changes() {
     worker.await.unwrap();
     let db = rusqlite::Connection::open(dir.path().join("kernel.db")).unwrap();
     db.execute_batch(
-        "CREATE TRIGGER block_update BEFORE UPDATE ON tracker_resume
+        "CREATE TRIGGER block_update BEFORE UPDATE ON task_resume
          BEGIN SELECT RAISE(ABORT, 'unexpected update'); END;",
     )
     .unwrap();

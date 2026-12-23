@@ -28,7 +28,7 @@ impl SelectionDirectories {
     ) -> Result<Option<Vec<u8>>, Error> {
         let Some((root, raw)): Option<(String, Vec<u8>)> = conn
             .query_row(
-                "SELECT root,paths FROM bt_directories WHERE task=?1",
+                "SELECT root,paths FROM tasks WHERE id=?1 AND root IS NOT NULL",
                 [id.1],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -127,14 +127,17 @@ impl Database {
         {
             return Err(Error::Conflict);
         }
-        self.conn.execute(
-            "INSERT INTO bt_directories(task,root,paths) VALUES(?1,?2,?3)",
+        let changed = self.conn.execute(
+            "UPDATE tasks SET root=?2,paths=?3 WHERE id=?1 AND root IS NULL",
             params![
                 id.1,
                 root.to_str().ok_or(Error::InvalidInput)?,
                 encode(&paths)?
             ],
         )?;
+        if changed != 1 {
+            return Err(Error::Conflict);
+        }
         Ok(())
     }
 
@@ -142,7 +145,7 @@ impl Database {
     pub(super) fn check_new_output(&self, path: &Path) -> Result<(), Error> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM bt_directories WHERE root=?1)")?;
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM tasks WHERE root=?1)")?;
         for parent in path.ancestors().skip(1) {
             if stmt.query_row([parent.to_str().ok_or(Error::InvalidInput)?], |r| {
                 r.get::<_, bool>(0)
@@ -169,7 +172,7 @@ impl Cleanup {
     ) -> Result<Self, Error> {
         let registered: Option<(String, Vec<u8>)> = conn
             .query_row(
-                "SELECT root,paths FROM bt_directories WHERE task=?1",
+                "SELECT root,paths FROM tasks WHERE id=?1 AND root IS NOT NULL",
                 [id.1],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

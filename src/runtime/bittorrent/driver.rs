@@ -1,7 +1,7 @@
 //! 一个实例只有一个调度循环。暂停保留通告时钟，换网重建授权，元数据绑定保留原会话。
 use super::{
     Approval, Attachment, Bound, BtConfig, BtState, Status,
-    peers::{PeerPool, Peers, Transport},
+    peers::{Peers, Transport},
 };
 use crate::{
     Download, EngineHandle, Error, TaskId,
@@ -241,6 +241,7 @@ impl Driver {
             bound,
             explicit,
             cached,
+            ..
         } = attachment;
         let session = bound.session(&config);
         let context = Context {
@@ -270,7 +271,7 @@ impl Driver {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 if let Err(e) = plan.flush(&h, id).await {
-                    bt_log!("tracker.checkpoint task={} error={e:?}", id.1);
+                    bt_log!("bt.checkpoint task={} error={e:?}", id.1);
                 }
             }
         };
@@ -287,40 +288,37 @@ impl Driver {
                 }
                 BtState::Closed
             }
-            result = self.drive() => match result {
+            result = self.drive(&plan) => match result {
                 Ok(()) | Err(Peer(BtError::Kernel(Error::Missing))) => BtState::Removed,
                 Err(e) => BtState::Failed(e),
             }
         };
+        let _guard = h.bt.trackers.configure().await;
         plan.changed();
         if state != BtState::Removed
             && let Err(e) = plan.flush(&h, id).await
         {
-            bt_log!("tracker.checkpoint task={} error={e:?}", id.1);
+            bt_log!("bt.checkpoint task={} error={e:?}", id.1);
         }
         h.bt.trackers.forget(id);
         bt_log!("task.exit task={} state={state:?}", self.context.id.1);
         state
     }
 
-    async fn drive(&mut self) -> Result<()> {
+    async fn drive(&mut self, plan: &tracker::Plan) -> Result<()> {
         let ctx = &self.context;
         let mut changed = Changes::new(&ctx.h);
         let mut epoch = ctx.h.network().epoch();
         let mut metadata = self.cached.take();
-        let mut pool = PeerPool::default();
         loop {
             let (state, _) = ctx.schedule().await?;
             if state == BtState::Removed {
                 return Ok(());
             }
             if epoch != ctx.h.network().epoch() || state == BtState::Completed {
-                if epoch != ctx.h.network().epoch()
-                    && let Some(plan) = ctx.h.bt.trackers.get(ctx.id)
-                {
+                if epoch != ctx.h.network().epoch() {
                     plan.network_changed();
                 }
-                pool = PeerPool::default();
                 self.session = self.bound.session(&ctx.config);
                 epoch = ctx.h.network().epoch();
             }
@@ -348,13 +346,11 @@ impl Driver {
                             ctx.id.1,
                             task.torrent().files().len()
                         );
-                        if let Some(plan) = ctx.h.bt.trackers.get(ctx.id) {
-                            let meta = task.torrent();
-                            plan.promote([
-                                meta.info_hash_v1().is_some(),
-                                meta.info_hash_v2().is_some(),
-                            ]);
-                        }
+                        let meta = task.torrent();
+                        plan.promote([
+                            meta.info_hash_v1().is_some(),
+                            meta.info_hash_v2().is_some(),
+                        ]);
                         self.bound = Bound::Files(task);
                         ctx.status.send_modify(|s| {
                             s.metadata = None;
@@ -412,7 +408,7 @@ impl Driver {
                 &mut self.session,
                 epoch,
                 &mut changed,
-                &mut pool,
+                plan,
             )
             .await;
             match result {
@@ -457,7 +453,7 @@ impl Driver {
         session: &mut Session,
         epoch: u64,
         changed: &mut Changes,
-        pool: &mut PeerPool,
+        plan: &tracker::Plan,
     ) -> Result<Option<Metadata>> {
         ctx.activate(bound, session).await?;
         let transport = match &ctx.config.utp {
@@ -474,7 +470,7 @@ impl Driver {
             epoch,
             transport,
             matches!(bound, Bound::Pending(_)),
-            pool,
+            plan,
         );
         peers.refresh(&live);
         loop {

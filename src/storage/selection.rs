@@ -1,12 +1,10 @@
 //! BT 改选只变更输出归属与有效片。整片文件按首次选中创建，后续改选不移动或删除记录。
 use super::{
-    Database, Entry, Layout, Managed, Manifest, RecoveredTask, TaskState,
-    database::{decode, encode},
-    files,
+    Database, Entry, Layout, Managed, Manifest, RecoveredTask, TaskState, database::encode, files,
     layout::OwnedFile,
 };
 use crate::{Error, Protocol, controller::OperationId};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use std::{path::PathBuf, sync::Arc};
 
 impl Database {
@@ -23,9 +21,6 @@ impl Database {
         }
         let old = state.manifest.take().ok_or(Error::InvalidStore)?;
         self.validate_claims(id, &old)?;
-        previous.check_versions()?;
-        // 命令回放时清理上次未提交的输出。
-        self.clean_selection(op)?;
         let mut created = Vec::new();
         let mut directories = super::directories::SelectionDirectories::default();
         let result = (|| {
@@ -33,76 +28,46 @@ impl Database {
             plan.revision = Some(op);
             let paths = directories.prepare(&self.conn, id, &outputs)?;
             self.choose_files(&mut plan, outputs, &mut created)?;
-            if plan.cross_file.is_none() && plan.crossings().any(|(_, active)| active) {
-                let f = plan.create_parts(id, |p| self.free_path(p))?;
-                created.push(f.clone());
-                plan.cross_file = Some(f);
-            }
+            plan.set_parts_dir(id, &self.parts_root, None)?;
             plan.validate(Protocol::Bt)?;
-            self.conn.execute(
-                "INSERT INTO staged_layouts(operation,manifest) VALUES(?1,?2)",
-                params![op.1, encode(&created)?],
-            )?;
-            let mut units = self.units(id)?;
             let mut removed = Vec::new();
-            units.retain(|u| {
-                let keep = plan.slices(u.range.clone()).any(|(p, _)| p.selected);
-                if !keep {
-                    removed.push(u.range.start);
-                }
-                keep
-            });
-            let disk = Managed::new(plan.clone(), &state.key)?;
+            let disk = previous.reselected(plan.clone(), &state.key)?;
             let mut done = 0;
-            let mut ranges = Vec::with_capacity(units.len());
-            for unit in &units {
+            let mut ranges = Vec::new();
+            for unit in self.restored_units(id, None)? {
+                let unit = unit?;
+                if !plan.slices(unit.range.clone()).any(|(p, _)| p.selected) {
+                    removed.push(unit.range.start);
+                    continue;
+                }
                 if disk.is_crossing(&unit.range)? {
-                    disk.verify(Protocol::Bt, unit, true)?;
+                    disk.verify(Protocol::Bt, &unit, None)?;
                 } else {
-                    disk.inherit_unchanged(previous, unit)?;
+                    disk.inherit_unchanged(previous, &unit)?;
                 }
                 for (part, span) in plan.slices(unit.range.clone()) {
                     if part.selected {
                         done += span.end - span.start;
                     }
                 }
-                ranges.push(unit.range.clone());
+                ranges.push(unit.range);
             }
-            previous.check_versions()?;
-            disk.check_versions()?;
             state.completed = done == plan.selected;
-            if state.completed {
-                disk.finish(None)?;
-            }
             state.manifest = Some(plan.clone());
-            // SQLite 提交前仅写新文件。崩溃时回放同一命令，只处理旧、新布局以外的文件。
+            // 目录、文件清单、有效片和选择状态一并提交。
             let tx = self.conn.transaction()?;
             if let Some(paths) = paths {
                 tx.execute(
-                    "UPDATE bt_directories SET paths=?1 WHERE task=?2",
+                    "UPDATE tasks SET paths=?1 WHERE id=?2",
                     params![paths, id.1],
                 )?;
             }
-            tx.execute("DELETE FROM layout_claims WHERE task=?1", [id.1])?;
-            if plan.single().is_none() {
-                for f in plan.claims() {
-                    tx.execute(
-                        "INSERT INTO layout_claims(task,path) VALUES(?1,?2)",
-                        params![id.1, f.path.to_str()],
-                    )?;
-                }
-            }
-            for start in removed {
-                tx.execute(
-                    "DELETE FROM units WHERE task=?1 AND start=?2",
-                    params![id.1, start.to_be_bytes()],
-                )?;
-            }
+            Self::save_files(&tx, id, &plan)?;
+            Self::remove_progress(&tx, id, &removed)?;
             tx.execute(
                 "UPDATE tasks SET state=?1 WHERE id=?2",
                 params![encode(&state)?, id.1],
             )?;
-            tx.execute("DELETE FROM staged_layouts WHERE operation=?1", [op.1])?;
             tx.commit()?;
             Ok(RecoveredTask {
                 state,
@@ -118,26 +83,6 @@ impl Database {
             directories.rollback();
         }
         result
-    }
-
-    fn clean_selection(&self, op: OperationId) -> Result<(), Error> {
-        let pending: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                "SELECT manifest FROM staged_layouts WHERE operation=?1",
-                [op.1],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(raw) = pending {
-            for file in decode::<Vec<OwnedFile>>(raw)? {
-                self.free_path(&file.path)?;
-                file.unlink()?;
-            }
-            self.conn
-                .execute("DELETE FROM staged_layouts WHERE operation=?1", [op.1])?;
-        }
-        Ok(())
     }
 
     fn choose_files(
@@ -172,7 +117,7 @@ impl Database {
                         .map(|(file, _)| file)
                         .filter(|f| f.path == canonical);
                     if let Some(file) = existing {
-                        // 原清单仍拥有该路径，回放时不能把它当作新建的未登记文件删除。
+                        // 原清单仍拥有该路径，改选失败时不能把它当作新建文件删除。
                         file.restore_missing()?;
                         part.file = Some(file);
                     } else {

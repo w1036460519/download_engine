@@ -36,7 +36,7 @@ impl Hashes {
 
 /// 已验证的 v1、纯 v2 或混合种子。完整任务标识和握手中的 20 字节地址分开保留。
 pub struct Torrent {
-    pub(super) import: Option<Box<super::catalog::Import>>, // 仅在预览与确认之间持有
+    pub(super) import: Option<Box<super::catalog::Import>>, // 只持有到绑定任务，在提交时移交存储层
     pub(super) tiered: bool, // 记录原始种子是否含 announce-list，仅用于目录数据往返
     pub(super) trackers: Vec<Vec<url::Url>>, // 外层 Tracker 分组，不作为可信授权或对外交换的内容
     pub(super) info: std::sync::Arc<[u8]>, // 完整原始字典，供 BEP 9 交换，不包含外部 Tracker 或片层
@@ -92,8 +92,12 @@ impl Torrent {
     /// 从完整 .torrent 字节读取 v1、纯 v2 或混合布局。拒绝非规范编码、链接、路径冲突和不一致的片数。
     /// 输入最多 16 MiB，嵌套不超过 48 层。混合种子的两套布局、片层和真实文件顺序必须一致。
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let root = bencode::decode(bytes)?;
-        Self::from_root(&root)
+        Self::parse_input(bytes, false)
+    }
+
+    /// 库中已存有交换内容，读取时不再产生一份用于添加任务的副本。
+    pub(crate) fn decode_stored(bytes: &[u8]) -> Result<Self> {
+        Self::from_root(&bencode::decode(bytes)?)
     }
 
     pub(super) fn from_root(root: &Value<'_>) -> Result<Self> {
@@ -253,7 +257,7 @@ impl Torrent {
             Hashes::V1(_) => None,
         }
     }
-    pub(super) fn evidence(&self, index: u32) -> Result<crate::storage::Evidence> {
+    pub(crate) fn evidence(&self, index: u32) -> Result<crate::storage::Evidence> {
         use crate::storage::Evidence;
         match &self.hashes {
             Hashes::V1(hashes) => Ok(Evidence::BtV1 {
@@ -297,7 +301,7 @@ impl Torrent {
         Ok(start..self.length.min(start + u64::from(self.size)))
     }
 
-    pub(super) fn span(&self, index: u32) -> Result<Range<u64>> {
+    pub(crate) fn span(&self, index: u32) -> Result<Range<u64>> {
         if index as usize >= self.hashes.len() {
             return Err(super::BtError::Wire);
         }

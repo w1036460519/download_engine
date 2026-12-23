@@ -3,6 +3,12 @@
 use super::*;
 use tokio::net::UdpSocket;
 
+/// 结算发生在发起请求与取到报告之间，按单调时钟验证实际等待秒数。
+fn assert_next_delay(report: &Report, started: Instant, seconds: u64) {
+    let delay = Duration::from_secs(seconds);
+    assert!((started + delay..=Instant::now() + delay).contains(&report.next.unwrap()));
+}
+
 #[tokio::test]
 async fn https_requires_trusted_chain_and_accepts_chunked_dictionary_and_ipv6() {
     let f = Fixture::new().await;
@@ -19,6 +25,7 @@ async fn https_requires_trusted_chain_and_accepts_chunked_dictionary_and_ipv6() 
     drop(session);
     let client = Client::with_trusted_roots(settings(), vec![crate::tls::CERT.to_vec()]).unwrap();
     let mut session = client.session(&task, Swarm::V1).unwrap();
+    let started = Instant::now();
     let (result, ()) = tokio::join!(session.next(Instant::now() + TIME), async {
         let (s, _) = timeout(TIME, l.accept()).await.unwrap().unwrap();
         let mut socket = tls.accept(s).await.unwrap();
@@ -36,6 +43,8 @@ async fn https_requires_trusted_chain_and_accepts_chunked_dictionary_and_ipv6() 
             (b"peers6", bytes(&v6)),
             (b"interval", int(30)),
             (b"min interval", int(200)),
+            (b"complete", int(27)),
+            (b"incomplete", int(0)),
         ]);
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -55,7 +64,14 @@ async fn https_requires_trusted_chain_and_accepts_chunked_dictionary_and_ipv6() 
     let report = result.unwrap();
     assert_eq!(report.peers.len(), 2);
     let traffic = f.h.bandwidth().bt_traffic();
-    let success = statuses(&f.h, task.id())[0].traffic;
+    let status = statuses(&f.h, task.id())[0];
+    assert_eq!(
+        (status.interval, status.min_interval),
+        (Some(30), Some(200))
+    );
+    assert_eq!((status.seeders, status.leechers), (Some(27), Some(0)));
+    assert!(status.last_announce_at.is_some());
+    let success = status.traffic;
     assert_eq!(traffic.total.received, failed.received + success.received);
     assert_eq!(traffic.total.sent, failed.sent + success.sent);
     assert_eq!(traffic.total, traffic.tracker_http);
@@ -63,7 +79,7 @@ async fn https_requires_trusted_chain_and_accepts_chunked_dictionary_and_ipv6() 
     assert_eq!(traffic.body, Default::default());
     assert_eq!(report.peers[0].address(), "127.0.0.1:6999".parse().unwrap());
     assert_eq!(report.peers[1].address(), "[::1]:7881".parse().unwrap());
-    assert!(report.next.unwrap() > Instant::now() + Duration::from_secs(190));
+    assert_next_delay(&report, started, 200);
     let mut cfg = config();
     cfg.expected_peer = Some([8; 20]);
     assert_eq!(
@@ -155,6 +171,7 @@ async fn udp_checks_transactions_forwards_url_data_and_uses_only_v2_prefix() {
     let pending = magnet::add(&f, &link, false).await;
     let client = Client::new(settings()).unwrap();
     let mut session = client.public_magnet(&pending, Swarm::V2).unwrap();
+    let started = Instant::now();
     let (result, ()) = tokio::join!(session.next(Instant::now() + TIME), async {
         let mut buf = [0u8; 1300];
         let (n, source) = timeout(TIME, tracker.recv_from(&mut buf))
@@ -162,6 +179,7 @@ async fn udp_checks_transactions_forwards_url_data_and_uses_only_v2_prefix() {
             .unwrap()
             .unwrap();
         assert_eq!(n, 16);
+        assert!(statuses(&f.h, pending.id())[0].last_announce_at.is_some());
         assert_eq!(&buf[..8], &0x41727101980u64.to_be_bytes());
         assert_eq!(&buf[8..12], &[0; 4]);
         let mut connect = buf[8..16].to_vec();
@@ -187,7 +205,8 @@ async fn udp_checks_transactions_forwards_url_data_and_uses_only_v2_prefix() {
         assert_eq!(&buf[100..n], b"/announce?ticket=abc");
         let mut response = buf[8..16].to_vec();
         response.extend(120u32.to_be_bytes());
-        response.extend([0; 8]);
+        response.extend(13u32.to_be_bytes());
+        response.extend(42u32.to_be_bytes());
         response.extend([127, 0, 0, 1, 0x1a, 0xe1]);
         response[7] ^= 1;
         tracker.send_to(&response, source).await.unwrap();
@@ -197,6 +216,7 @@ async fn udp_checks_transactions_forwards_url_data_and_uses_only_v2_prefix() {
     let report = result.unwrap();
     assert_eq!(report.peers.len(), 1);
     assert_eq!(report.peers[0].address(), "127.0.0.1:6881".parse().unwrap());
+    assert_next_delay(&report, started, 120);
     assert_eq!(
         f.h.bandwidth().control_usage(Upload).messages.transferred,
         2
@@ -204,7 +224,11 @@ async fn udp_checks_transactions_forwards_url_data_and_uses_only_v2_prefix() {
     assert_eq!(f.h.bandwidth().control_usage(Down).messages.transferred, 4);
     // 套接字收到了两个事务号不匹配的包，协议层丢弃后也要计入。
     let traffic = f.h.bandwidth().bt_traffic();
-    assert_eq!(statuses(&f.h, pending.id())[0].traffic, traffic.tracker_udp);
+    let status = statuses(&f.h, pending.id())[0];
+    assert_eq!(status.swarm, Swarm::V2);
+    assert_eq!((status.interval, status.min_interval), (Some(120), None));
+    assert_eq!((status.seeders, status.leechers), (Some(42), Some(13)));
+    assert_eq!(status.traffic, traffic.tracker_udp);
     assert_eq!(traffic.total, traffic.tracker_udp);
     assert_eq!(traffic.total.received, 2 * (16 + 26));
     assert_eq!(
@@ -272,5 +296,137 @@ async fn udp_retries_on_loss_and_renews_expired_connection_id() {
         }
     }
     assert_eq!(job.await.unwrap().unwrap().event, Event::Started);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn retry_in_minutes_delays_only_the_rejected_site() {
+    let f = Fixture::new().await;
+    let (a, b) = (server().await, server().await);
+    let (task, mut session) = setup(&f, &[endpoint(&a), endpoint(&b)], false).await;
+    let denied = dict(&[(b"failure reason", bytes(b"busy")), (b"retry in", int(5))]);
+    let ok = response(&[]);
+    let (report, _, _) = tokio::join!(
+        session.next(Instant::now() + TIME),
+        reply(&a, &denied),
+        async {
+            // 先让拒绝结果结算，避免第二站先返回导致第一站仍在途。
+            timeout(TIME, async {
+                while statuses(&f.h, task.id())[0].failures == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            reply(&b, &ok).await
+        }
+    );
+    assert!(report.is_ok());
+    let rejected = statuses(&f.h, task.id())[0];
+    assert_eq!(rejected.interval, None);
+    assert_eq!(rejected.retry_interval, Some(300));
+    jump(65).await;
+    // 第二站成功后等待 600 秒，此后只有第一站到期。
+    let long = dict(&[(b"interval", int(600)), (b"peers", bytes(&[]))]);
+    let (report, _) = announce(&b, &mut session, &long).await;
+    let remaining = report
+        .next
+        .unwrap()
+        .saturating_duration_since(Instant::now());
+    assert!((230..=235).contains(&remaining.as_secs()));
+    assert_eq!(statuses(&f.h, task.id())[0].requests, 1);
+    assert!(
+        timeout(Duration::from_millis(20), a.accept())
+            .await
+            .is_err()
+    );
+    jump(240).await;
+    let (report, _) = announce(&a, &mut session, &ok).await;
+    assert!(report.peers.is_empty());
+    assert_eq!(statuses(&f.h, task.id())[0].consecutive_failures, 0);
+    assert_eq!(statuses(&f.h, task.id())[0].retry_interval, None);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn rejection_preserves_last_success_and_bad_optional_fields_do_not_drop_peers() {
+    let f = Fixture::new().await;
+    let l = server().await;
+    let (task, mut session) = setup(&f, &[endpoint(&l)], false).await;
+    let ok = dict(&[
+        (b"interval", int(1)),
+        (b"min interval", int(30)),
+        (b"complete", int(17)),
+        (b"incomplete", int(4)),
+        (b"peers", bytes(&[])),
+    ]);
+    let started = Instant::now();
+    let (report, _) = announce(&l, &mut session, &ok).await;
+    assert_next_delay(&report, started, 60);
+    jump(65).await;
+    let denied = dict(&[
+        (b"failure reason", bytes(b"busy")),
+        (b"retry in", bytes(b"5")),
+    ]);
+    let (result, _) = tokio::join!(session.next(Instant::now() + TIME), reply(&l, &denied));
+    assert!(matches!(result, Err(Failure::Rejected)));
+    let rejected = statuses(&f.h, task.id())[0];
+    assert_eq!(
+        (rejected.interval, rejected.min_interval),
+        (Some(1), Some(30))
+    );
+    assert_eq!((rejected.seeders, rejected.leechers), (Some(17), Some(4)));
+    assert_eq!(rejected.retry_interval, Some(300));
+
+    jump(301).await;
+    let invalid = dict(&[
+        (b"interval", int(180)),
+        (b"min interval", bytes(b"bad")),
+        (b"complete", bytes(b"unknown")),
+        (b"incomplete", b"i4294967296e".to_vec()),
+        (b"peers", bytes(&[127, 0, 0, 1, 0x1a, 0xe1])),
+    ]);
+    let started = Instant::now();
+    let (report, _) = announce(&l, &mut session, &invalid).await;
+    assert_next_delay(&report, started, 180);
+    assert_eq!(report.peers.len(), 1);
+    let recovered = statuses(&f.h, task.id())[0];
+    assert_eq!(
+        (recovered.interval, recovered.min_interval),
+        (Some(180), None)
+    );
+    assert_eq!((recovered.seeders, recovered.leechers), (None, None));
+    assert_eq!(recovered.retry_interval, None);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn retry_never_disables_only_this_session() {
+    let f = Fixture::new().await;
+    let l = server().await;
+    let (task, mut session) = setup(&f, &[endpoint(&l)], false).await;
+    let denied = dict(&[
+        (b"failure reason", bytes(b"busy")),
+        (b"retry in", bytes(b"never")),
+    ]);
+    let (result, _) = tokio::join!(session.next(Instant::now() + TIME), reply(&l, &denied));
+    assert!(matches!(result, Err(Failure::Rejected)));
+    assert_eq!(statuses(&f.h, task.id())[0].next_at_ms, None);
+    assert_eq!(statuses(&f.h, task.id())[0].retry_interval, None);
+    jump(604801).await;
+    let _ = session
+        .next(Instant::now() + Duration::from_millis(20))
+        .await;
+    assert!(
+        timeout(Duration::from_millis(20), l.accept())
+            .await
+            .is_err()
+    );
+    drop(session);
+    let mut resumed = Client::new(settings())
+        .unwrap()
+        .session(&task, Swarm::V1)
+        .unwrap();
+    announce(&l, &mut resumed, &response(&[])).await;
     f.close().await;
 }

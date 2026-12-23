@@ -1,6 +1,7 @@
 //! 管理接口只接收用户命令。添加、恢复及文件绑定都经过对应协议的授权入口。
 mod changes;
 mod commands;
+mod config;
 mod status;
 mod tasks;
 use crate::{config::Settings, sources::Sources};
@@ -254,6 +255,9 @@ impl Service {
                     .await?,
             ),
             ("POST", "/v1/bt/outputs") => value(m.bt_outputs(decode::<Task>(body)?.task_id).await?),
+            ("POST", "/v1/config/get") => self.config_get(body).await,
+            ("POST", "/v1/config/set") => self.config_set(body).await,
+            ("POST", "/v1/config/delete") => self.config_delete(body).await,
             ("POST", "/v1/commands") => self.command(body).await,
             ("POST", "/v1/operations") => {
                 #[derive(Deserialize)]

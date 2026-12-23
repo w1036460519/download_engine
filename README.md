@@ -2,6 +2,8 @@
 
 HTTP(S)、BitTorrent 和 ED2K 共用任务调度、连接管理、动态限速和持久化。仓库根目录是唯一的 [Cargo 工作区](Cargo.toml)。正式库独立实现三种协议，libtorrent 仅供可选的互通测试使用。
 
+协议资料见 [BitTorrent 通信协议与事件字典](docs/bt-protocol.md)。日志规划见 [Tracker 收发报文日志设计（草案）](docs/bt-tracker-logs.md)。
+
 ## 构建与接入
 
 在仓库根目录使用 Rust stable 构建。默认构建和测试覆盖三个包。
@@ -34,11 +36,11 @@ cargo test --locked
 
 - **接入**　用 `engine_start` 探测 `{"probe":"kernel"}`，API 5 返回 `65541`。回环 HTTP 路径仍使用 `/v1`。每个 Flutter 会话建立一条鉴权的 `GET /v1/tasks/events` 事件流。
 - **添加**　Flutter 向 `POST /v1/tasks/add` 发送 `link` 和绝对目录 `directory`。本地种子先预览，确认时提交请求摘要、指纹、保存目录和文件选择。Rust 保存[任务输入](native/src/api/tasks/input.rs)、用户意图与实际路径，Flutter 不另存来源或添加、删除待办。
-- **重复添加**　保留任务号、暂停意图、选片、进度、路径与退避。公开磁链可用顶层 `trackers` 增量追加站点，暂停或离线时也会保存。显式提交 `share_ratio` 时更新 P2P 分享倍率，BT 还可更新 `announce_after_complete`。省略则保留原值。
-- **恢复**　打开数据库只加载任务快照。Rust 进入调度后接续未完成的操作，并按实例恢复所需的驱动。启用 `start_offline` 时先等待宿主允许上线。已登记的输出只在实际调度下载或分享时检查是否存在。重启无需重新读取种子或提交链接。
+- **重复添加**　BT 按完整的 v1 或 v2 InfoHash 识别相同内容。同一保存目录且已有清单时保留任务号、进度、选片和暂停意图。导入种子补齐尚无清单的磁链时换实例。更换目录时保留旧输出，用新实例建档并复核可复用的交界片。公开磁链不能覆盖私有种子。HTTP 与 ED2K 沿用来源及目标位置判重。重复添加只合并明确提交的设置。
+- **恢复**　启动时加载已提交的任务快照，待调度时再检查输出并恢复驱动。启用 `start_offline` 时先等待宿主允许上线。重启无需再提交链接或种子，进程退出前尚未完成的命令不会被重放。
 - **刷新**　收到 SSE 的 `ready` 或 `changed` 后用 `POST /v1/tasks/changes` 读取变化。首次或游标失效时使用 `POST /v1/tasks/list`，增量只查询变动实例的 `POST /v1/tasks/inspect`。返回对象就更新，成功返回 `null` 才移除。Rust 在实际变化后合并 100 毫秒内的信号，空闲时 Flutter 不轮询。
 - **命令**　`POST /v1/commands` 单次请求等待最终回执。失败时 `code` 非零。`Resume` 完成表示允许调度，远端传输在后台继续。`POST /v1/operations` 仅供诊断。
-- **删除**　先停止作业并排空资源。`Remove` 保留实际文件。`Purge` 将任务独占根与受管文件清单交叉核对，按目录清理已选输出、历史取消项和 `.parts`，仅移除已登记的空目录。文件清理失败只记日志，继续清理实例和恢复数据。数据库失败通过命令返回。已提交的 BT 交换元数据和用户原件保留。
+- **删除**　先停止作业并排空资源。`Remove` 保留用户文件，`Purge` 按登记的清单清理受管输出和自建空目录。两者都清理该实例的内部跨文件片缓存与恢复数据，保留共享 BT 元数据及用户种子原件。换目录建档有独立的缓存复用规则。
 
 [原生管理协议](native/README.md#管理协议)列出字段、操作号和事件同步顺序。[任务生命周期实施与验收](docs/task-lifecycle-implementation.md)记录调度、恢复与清理边界。[架构审查与第一批治理](docs/architecture-review.md)记录模块职责、依赖和回归条件。
 
@@ -57,8 +59,8 @@ cargo test --locked
 | K3 | [x] | K1 | 三路下载、两路上传共用一个限速器。按需竞争、同权任务轮转、按协议显式封顶、双向合计上限、短写退款、取消、低速与热更新。模拟 I/O 及内存双工流验证 |
 | K4 | [x] | K1–K3 | 按目标串行的控制器、操作编号、取消与收尾回执、全局及协议暂停、任务优先级、活动下载和上传名额。等待远端排队不占下载名额。三协议模拟驱动验证暂停后立即继续、删除中重试和迟到回执 |
 | K5 | [x] | K3–K4 | 任务带权 DRR、任务与 Peer 可选上限、独立控制消息预算、在途请求和内存窗口。模拟慢磁盘、低速和大量连接混跑，其他任务可推进，连接倍增不能提高任务权重 |
-| K6 | [x] | K1、K4 | 独立数据库、持久化实例号、命令去重、文件清单、断点及分享策略。重启从数据库恢复进度，调度时检查文件是否存在，手动停止分享不丢失。崩溃前未同步的字节不能记为可恢复 |
-| K7 | [x] | K2、K5、K6 | 已验证内容与分享授权分开存储，支持未知长度、零长、多文件选择、填充和短片。异步磁盘读写、校验、文件版本变更撤权、分享时长、保留文件与清理文件两种删除。分享读取与改名不得互相越过 |
+| K6 | [x] | K1、K4 | 独立数据库、持久化实例号、会话内命令去重、文件清单、断点及分享策略。重启从数据库恢复进度，调度时检查文件是否存在，手动停止分享不丢失。崩溃前未同步的字节不能记为可恢复 |
+| K7 | [x] | K2、K5、K6 | 已验证内容与分享授权分开存储，支持未知长度、零长、多文件选择、填充和短片。异步磁盘读写、校验、按缺失文件修正进度、分享时长、保留文件与清理文件两种删除。分享读取与删除不得互相越过 |
 | K8 | [x] | K4、K6、K7 | 分离管理查询与命令，存储等待期间返回无关任务快照。共享内容校验和实例组装，验证单槽查询、异常中止、恢复及默认分享意图 |
 | N1 | [x] | K4、K5 | 连接池、入站和拨号额度、代理、协议作用域内的 Peer 去重、通道引用、网络版本和路由回退。模拟直连失败、授权协助成功、撤销、服务离线。失败只淘汰对应路径 |
 
@@ -76,7 +78,7 @@ cargo test --locked
 | 编号 | 状态 | 依赖 | 发布验收 |
 | --- | --- | --- | --- |
 | H2 | [x] | H1 | 不同 URL 独立建档，文件重名自动编号。同一 URL 动态分段、强验证器、HTTP/2 流控。校验 200/206/416 和同一连接多任务隔离 |
-| B2 | [x] | B1、K7 | 纯 v2 的 SHA-256 完整标识、文件树、对齐、16 KiB 叶块、piece layers 校验、哈希请求与证明收发。拒绝错误根和错误证明，验证单文件选择、上传及重启后的按需复核 |
+| B2 | [x] | B1、K7 | 纯 v2 的 SHA-256 完整标识、文件树、对齐、16 KiB 叶块、piece layers 校验、哈希请求与证明收发。拒绝错误根和错误证明，验证单文件选择、上传及重启后的进度恢复 |
 | B3 | [x] | B1、B2 | 混合种子双标识、布局一致性、握手升级及两套网络联合取数。拒绝不一致布局，断点独立保留两套证据，禁止以 v1 成功标记 v2 完成 |
 | B4 | [x] | B1、N1 | MSE/PE 入站与出站。允许、强制、禁用策略分别测试，普通握手、MSE 后明文及 RC4 与参考客户端互通。握手超时有限重试，强制模式禁止回退。每条连接只统计一次协商结果 |
 | B5 | [x] | B2–B4 | v1/v2/混合磁力、元数据、Tracker、DHT、标准 PEX、µTP 与隐私限制。纯 btmh 从零开始找源到做种，v2 寻址截断值不得替代完整身份。私有资源不经公共发现或自有会合 |
@@ -120,14 +122,14 @@ pub async fn pause_task(handle: &EngineHandle, id: TaskId) -> Result<TaskView, E
 }
 ```
 
-- 查询和命令各有容量为 `queue_capacity` 的有界队列，跨队列没有先后保证。即使先发出变更请求，随后的查询也可能读到变更前的状态。需要观察某次变更的最终结果时，等待该操作的回执。持久化引擎仍先完成受理事务，再返回操作号。存储阻塞时后续写命令仍需排队。
+- 查询和命令各有容量为 `queue_capacity` 的有界队列，跨队列没有先后保证。即使先发出变更请求，随后的查询也可能读到变更前的状态。需要观察某次变更的最终结果时，等待该操作的回执。命令队列及回执都在内存中，状态写入完成后发布结果。存储阻塞时后续写命令仍需排队。
 - [控制器](src/controller/worker/queries.rs)等待事务时继续处理稳定状态的查询。已改动且尚未提交的任务、相关暂停范围和增删中的编号列表，在本次数据库调用退出后重新读取。等待者共享唤醒信号。查询方超时取消不会撤销已受理命令。控制器异常退出会关闭查询通道。
-- [任务值类型](src/model.rs)、[运行许可](src/task/run.rs)和[内容身份及校验证据](src/integrity/mod.rs)分别维护。旧的 `storage::Evidence` 与 `ed2k::Publication` 导入路径保持可用。K8 当时未改库格式，A1.1 增加 v4 限速表。
+- [任务值类型](src/model.rs)、[运行许可](src/task/run.rs)和[内容身份及校验证据](src/integrity/mod.rs)分别维护。旧的 `storage::Evidence` 与 `ed2k::Publication` 导入路径保持可用。限速规则随内核配置保存。
 - [故障注入](tests/persistence.rs)验证慢存储期间的查询、命令受理和重启。[单槽测试](src/controller/worker/queries/tests.rs)覆盖事务等待、无关任务、协议暂停和异常退出。详见[架构审查](docs/architecture-review.md)和[上游依据](docs/upstream-regressions.md#k8-管理查询与持久化等待)。
 
 ## A1.1 应用任务库与管理接口
 
-在 Tokio 运行时调用 `EngineHandle::open_trial(config, app_data)`，传入已存在的应用私有目录绝对路径。应用入口使用 [application/db/tasks.sqlite3](src/storage/trial.rs)，Flutter 日志放在 `application/logs/`。下载文件和 `.parts` 随用户授权的保存位置存放。不同用户应使用各自的私有目录。任务输入可能包含敏感地址，请保护数据库和目录权限。
+在 Tokio 运行时调用 `EngineHandle::open_trial(config, app_data)`，传入已存在的应用私有目录绝对路径。应用入口使用 [application/db/tasks.sqlite3](src/storage/trial.rs)，Flutter 日志放在 `application/logs/`。下载文件使用用户授权的保存位置，新的 BT 跨文件片保存在 `application/.parts/`。不同用户应使用各自的私有目录。任务输入可能包含敏感地址，请保护数据库和目录权限。
 
 应用入口仅在固定路径识别出旧引擎 v1–v4 的版本、三张表及外键后，才在独占事务中替换旧表，不导入旧任务。未知或冲突的结构、被占用的数据库、目录或数据库符号链接均拒绝打开，Unix 还拒绝数据库硬链接。独立试用目录、其他文件和原下载内容均保留。直接指定数据库路径的 `EngineHandle::open` 不执行旧表替换。
 
@@ -147,9 +149,9 @@ pub async fn change_limit(manager: &Management, scope: Scope, limit: Limit) -> R
 }
 ```
 
-交互式编辑在打开表单时读取版本，提交时携带原值。首次设置用 `None`，冲突返回 `Conflict`，重新显示当前值。显式解除限速仍保留版本。控制器在配置与最终回执同一事务提交后发布，重启从空桶开始，不恢复排队、余额、用量或 Peer 编号。任务删除时清理对应设置。驱动层 `Bandwidth::set_limit` 只影响本次运行，临时覆盖可在 `current` 和 `saved` 中区分。
+交互式编辑在打开表单时读取版本，提交时携带原值。首次设置用 `None`，冲突返回 `Conflict`，重新显示当前值。显式解除限速仍保留版本。控制器在配置与版本提交后发布回执，重启从空桶开始，不恢复排队、余额、用量或 Peer 编号。任务删除时清理对应设置。驱动层 `Bandwidth::set_limit` 只影响本次运行，临时覆盖可在 `current` 和 `saved` 中区分。
 
-[管理回归](tests/persistence/management.rs)覆盖旧库隔离、版本冲突、事务失败与重放。[上游复核](docs/upstream-regressions.md#a11-配置与限速诊断)列出更新遗漏和计时问题。
+[管理回归](tests/persistence/management.rs)覆盖旧库隔离、版本冲突与事务失败。[上游复核](docs/upstream-regressions.md#a11-配置与限速诊断)列出更新遗漏和计时问题。
 
 ## A1.2.1 HTTP 应用运行时
 
@@ -256,11 +258,11 @@ pub async fn start_ed2k(
 
 ## 驱动接入顺序
 
-1. 运行时组装层在 Tokio 运行时调用 [EngineHandle::open](src/controller/handle.rs) 打开独立任务库。仅使用内存时调用 `EngineHandle::start`。调用方提供并发、消息队列、回执历史和资源窗口上限。控制器独占[任务状态](src/task.rs)。变更调用 `submit` 获得 `Receipt`，区分受理、收尾和终态。超时后用操作号查询，或携相同参数调用 `retry`。已过期的编号拒绝重放。
+1. 运行时组装层在 Tokio 运行时调用 [EngineHandle::open](src/controller/handle.rs) 打开独立任务库。仅使用内存时调用 `EngineHandle::start`。调用方提供并发、消息队列、回执历史和资源窗口上限。控制器独占[任务状态](src/task.rs)。变更调用 `submit` 获得 `Receipt`，区分受理、收尾和终态。仅在当前进程内可用操作号查询，或携相同参数调用 `retry`。已过期的编号拒绝重放。
 2. 按下文 N1 约定取得通道。远端能够提供正文时才申请 `download_ready`。同一任务的多个来源共用下载名额。分享通过 `upload_ready` 申请已获准的区间，每个对端请求占一个上传名额。远端排队时释放名额。降低上限只限制新准入。全局、协议、任务的暂停开关各自独立。
 3. 使用 `ChannelLease::bind` 将正文名额与通道关联，自动绑定同协议的稳定来源编号。离线模拟也可使用 `Lease::with_peer`。调用 [reserve 或 try_reserve](src/transfer/mod.rs) 一次取得区间、请求名额、内存和磁盘作业许可。传入单调时钟截止时间。超过单次允许大小的区间要拆开申请，同一任务的未释放下载区间不能重叠。显式 `Blocked` 禁止新请求和上传预读。发请求或开始预读前用 `check_start` 复核。
 4. 下载时在连接可读后调用 `RequestLease::transfer`。托管文件上传先调用 `read_upload`，连接可写时调用 `UploadBuffer::send`。闭包执行一次非阻塞 I/O，遵守获批长度。按实际字节推进区间，短写或失败归还未使用的令牌。传输结束释放在途请求名额，磁盘作业持有 `RequestLease` 到缓冲不再使用。取消或截止后，协议驱动须终止该请求的收发并释放句柄。控制器等最后一个引用退出才完成暂停或删除。
-5. `Command::AddLayout` 创建的任务用 `write` 写盘，校验层用 `verify_unit` 提交完整单元。`Command::Add` 的单文件任务沿用 `verified` 和 `checkpoint`。原地完成调用 `complete`。已知长度单文件也可以直接提交 `Command::Finalize` 发布到新路径，驱动收到取消后应先释放句柄再等命令终态。
+5. `Command::AddLayout` 创建托管文件。通过 `write` 写盘、`verify_unit` 提交完整单元，完成时调用 `complete`。驱动收到取消后应先释放句柄再等命令终态。
 6. 退出时让工作方响应取消并释放全部句柄。调用 `shutdown` 确认补存结果，随后等待启动时返回的 `JoinHandle`。只需发送关闭请求时可用 `close`。
 
 ## 调度规则
@@ -273,21 +275,29 @@ pub async fn start_ed2k(
 
 ## K6 持久化约定
 
-- [数据库](src/storage/database.rs) 使用 SQLite。应用入口由 `open_trial` 确定路径。底层 `open` 接收显式的绝对路径，父目录必须存在。仅允许一个控制器持有任务库。原生 API 创建的实例将输入存入 `task_inputs`，与任务和创建操作关联，删除时跟随任务清理。
-- [操作回执](src/controller/operation.rs) 带库标识及自增序号。受理命令先持久化，任务意图和终态一起提交。重启后调用 `task_ids` 列出任务，用原编号重查结果。遇到 `Phase::Unconfirmed` 表示控制器无法确认最终提交，重新打开同一任务库并查询该编号。已完成记录只保留配置的最近若干项，已过期编号不能重放。
-- [任务状态](src/task/recovery.rs) 保存任务和分享意图、优先级、上传统计及完成标志。全局暂停、协议暂停和显式修改的并发上限独立保存。正常关机和暂停收尾补存上传统计，运行中每 30 秒检查上传变化。异常退出可能丢失最后一次提交以来的上传计数。活动句柄、在途请求、连接及令牌余额不恢复。
-- [文件与断点](src/storage/manifest.rs) 适用于 `Command::Add` 创建的已知长度单文件任务。提交方须先验证完整协议单元，提供绝对路径、半开区间、验证时计算的本地 SHA-256 与协议证据。同步期间须持有区间所有权。内核同步文件，复核实际字节，再把规范化绝对路径、区间与证据一起提交。重复提交相同断点幂等，重叠区间或混用协议证据返回冲突。`verified` 包含从数据库恢复的已验证区间，`recoverable` 表示已提交断点的字节数。
-- [启动恢复](src/controller/worker/persistence.rs) 从 SQLite 加载任务、清单和断点。查看列表、绑定来源、解除暂停和等待名额不检查已有输出。Rust 管理层进入调度后接续已受理但尚未完成的操作。
-- [调度准备](src/controller/worker/prepare.rs) 只处理本次选中的任务。登记路径有普通文件就沿用进度，即使它被替换或截短。文件缺失先[撤销相关断点](src/storage/missing.rs)，再按原路径补建托管文件。父目录离线、路径被换成符号链接等情况会阻止该任务读写并保留断点。HTTP 续传仍须核对远端表示和强 ETag。
-- [文件发布](src/storage/files.rs) 复核完整性后记录发布意图，在同一文件系统用硬链接创建未占用的目标名，同步目录后移除原名。新发布的目标已占用时保留原文件。中断恢复时，已有目标必须通过完整断点校验才能接管。需要文件系统支持硬链接，不执行跨卷复制。发布会等待读取、写入和预读缓存全部退出。
+[SQLite 任务库 v9](src/storage/schema.sql) 使用五张业务表。每个数据库由一个控制器独占。应用入口使用 `application/db/tasks.sqlite3`，底层 `EngineHandle::open` 也可以指定父目录已存在的绝对路径。
+
+| 表 | 保存内容 |
+| --- | --- |
+| `tasks` | 实例状态、任务输入、BT 导入请求和原始 Tracker 分组、元数据关联、独占目录登记 |
+| `task_files` | 真实文件的编号、逻辑偏移、大小、实际路径和选择状态。未分配路径时留空，填充不占编号 |
+| `task_metadata` | 以完整 InfoHash 共享的 BT 交换材料，以及按任务保存的 ED2K 分片哈希集 |
+| `task_resume` | 每个实例至多一行，`snapshot` 为协议快照，`progress` 为可靠进度，`metrics` 为统计。按列独立更新 |
+| `config` | 内核命名空间及编号预留上限、全局设置、限速和应用配置。任务级限速随实例删除 |
+
+[操作回执](src/controller/operation.rs)只在本次运行中有效。内核预留操作编号，重启后可能跳号。创建任务时，任务状态、首次输入、文件清单、元数据关联和已复核的可复用片在同一事务提交。重启后按任务号、原请求或列表核对结果。未提交的命令和返回值、连接、运行许可及令牌余额均不恢复。
+
+[可靠进度](src/storage/progress.rs)按协议恢复。BT 和 ED2K 有对应元数据时使用位图，HTTP 保存同一资源各个固定分片的已刷盘位置，各片可分别续传。[统计](src/controller/metrics.rs)按任务采样，异常退出可能丢失最近的增量，调度不能用累计流量推断已完成的片。详见[任务加载与数据库](docs/task-loading.md#5-数据库与归属)。
+
+[迁移](src/storage/database/migration.rs)在一个独占事务中将本内核的 v7、v8 升级到 v9。保留已提交任务、来源、托管进度及 BT 站点快照。旧底层非托管单文件保留路径，独立断点不再恢复。旧命令、回执及暂存记录不导入。更早的旧引擎仅由[应用入口](src/storage/trial.rs)按固定位置和结构识别处理。
 
 ## K7 文件布局和分享
 
-HTTP、BT、ED2K 的输出文件和 BT 的 `.parts` 都经由 [OwnedFile::create](src/storage/layout.rs) 创建，从 0 字节开始按偏移写入。定位本身不增加长度，写到文件末尾之外才扩展。逻辑长度、物理占用和已验证进度彼此独立。恢复时沿用已有文件，避免重新分配或截断已验证内容。
+HTTP、BT、ED2K 的用户输出经由 [OwnedFile::create](src/storage/layout.rs) 创建，从 0 字节开始按偏移写入。定位本身不增加长度，写到文件末尾之外才扩展。逻辑长度、物理占用和已验证进度彼此独立。恢复时沿用已有文件，避免重新分配或截断已验证内容。
 
 | 平台 | 写入和降级方式 | 官方依据 |
 | --- | --- | --- |
-| Windows | 在新建的同步句柄上调用一次 `FSCTL_SET_SPARSE`。请求失败时记录警告，继续在原句柄上正常初始化文件。同步断点用可写句柄，写入句柄关闭后再记录修改时间。 | [稀疏属性](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_set_sparse)、[同步权限](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)、[文件时间](https://learn.microsoft.com/en-us/windows/win32/sysinfo/file-times) |
+| Windows | 在新建的同步句柄上调用一次 `FSCTL_SET_SPARSE`。请求失败时记录警告，继续在原句柄上正常初始化文件。同步断点用可写句柄。BT 与其他平台共用写句柄缓存。 | [稀疏属性](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_set_sparse)、[同步权限](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers) |
 | macOS | 直接定位并写入，APFS 可保留整块空洞，其他卷可能补零并分配实际空间。 | [Apple 文件系统指南](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/FileSystemProgrammingGuide/PerformanceTips/PerformanceTips.html) |
 | iOS | 对已授权的普通文件使用相同的按偏移写入流程，卷能力由系统处理。 | [Apple 卷的稀疏文件能力](https://developer.apple.com/documentation/foundation/urlresourcevalues/volumesupportssparsefiles) |
 | Linux | 使用常规定位和写入，文件系统决定实际分配方式，无需调用打孔或预分配接口。 | [lseek(2)](https://man7.org/linux/man-pages/man2/lseek.2.html)、[write(2)](https://man7.org/linux/man-pages/man2/write.2.html) |
@@ -295,9 +305,9 @@ HTTP、BT、ED2K 的输出文件和 BT 的 `.parts` 都经由 [OwnedFile::create
 
 Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告并跳过该次目录同步。此时断电后新目录项的持久性取决于文件系统。实际文件的写入、同步和校验仍须成功，空间不足、只读、权限问题或设备错误会保留失败结果。短写不增加本次请求的进度。详见 [Linux fsync](https://man7.org/linux/man-pages/man2/fsync.2.html)、[Apple fsync](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html) 和[存储诊断](native/README.md#存储诊断)。
 
-显式调用 `EngineHandle::open` 仅可初始化空库或重开当前 [v7 结构](src/storage/schema.sql)，遇到其他版本返回 `InvalidStore`。应用目录的旧库处理见 [A1.1](#a11-应用任务库与管理接口)。任务按规范化的绝对路径登记文件，BT 整片文件按片号、长度、正文顺序保存。参见[实施与验收记录](docs/task-lifecycle-implementation.md)。
+新布局将 [BT 交界片](docs/bt-parts.md)存入私有目录，每片一个文件。显式指定任务库时，`.parts` 放在数据库同级。旧库已登记的单体整片文件继续按原位置读取。
 
-`Command::AddLayout` 需要持久化模式。驱动必须先验证协议元数据并将每个选中的真实文件映射到用户允许的绝对路径，父目录须存在。内核按已登记的绝对路径判重，独占创建新文件。不同绝对路径即使硬链接到同一个文件也分别登记。HTTP 的 `Stream` 和 ED2K 单文件遇到重名自动编号。API 5 在 BT 建档前按完整文件树决定顶层名称，底层直接提交的 BT 布局遇到重复路径报冲突。重放已暂存的建档命令时会检查已登记路径上是否仍为空的普通文件。若进程在创建文件与暂存路径之间退出，可能留下未认领的空文件，重试时沿用上述重名规则。
+`Command::AddLayout` 需要持久化模式。驱动必须先验证协议元数据并将每个选中的真实文件映射到用户允许的绝对路径，父目录须存在。内核按已登记的绝对路径判重，独占创建新文件。不同绝对路径即使硬链接到同一个文件也分别登记。HTTP 的 `Stream` 和 ED2K 单文件遇到重名自动编号。API 5 在 BT 建档前按完整文件树决定顶层名称，底层直接提交的 BT 布局遇到重复路径报冲突。若进程在创建文件与提交清单之间退出，可能留下未认领的空文件，重试时沿用上述重名规则。
 
 | [布局](src/storage/layout.rs) | 存储和计量 | 分享 |
 | --- | --- | --- |
@@ -306,13 +316,14 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 | `Torrent` 的 [整片文件](docs/bt-parts.md) | 与已选文件相交且覆盖多个真实文件的 Piece 完整保存在任务的 `.parts`。全选时也保留，额外副本不计进度 | 全片获授权后从同一条记录读取，禁止从多个输出拼接 |
 | `Files` 中的 `Private` | 底层布局自行指定的私有存储，种子接口不接受此项 | 触及该区间的整片禁止分享 |
 | `Padding` | BT 虚拟零字节，参与哈希，不生成用户文件，不计进度。若属于跨文件片，在整片记录内补零 | 不单独授权，不计上传正文 |
-| `Stream` | HTTP 建档时未知长度，按顺序写入。完整收尾后通过 `complete` 确认长度和摘要。H1 可按响应头补全长度，满足续传条件时持久化前缀，否则完成前仅报告 `written` | 禁止分享 |
+| `Stream` | HTTP 建档时长度未知。确认版本与长度后按片顺序写入，各片独立保存断点。无法续传的响应顺序写入，完成前仅报告 `written`。完整收尾后通过 `complete` 确认长度 | 禁止分享 |
 
-- [读写和校验](src/controller/disk.rs) 使用半开逻辑区间。下载请求收齐后把窗口和数据交给 `write`。受信校验层提供 `Unit` 的完整范围、本地 SHA-256 和协议证据。内核同步并重读文件，核对本地摘要。BT v1 校验 SHA-1，v2 校验片根，混合片同时校验两者。ED2K 校验分片 MD4。成功提交后通过 `units` 查询。已封存的单元拒绝覆盖，重复提交相同单元可重试。
+- [写盘](src/controller/disk.rs) 使用半开逻辑区间。三个协议都通过 `write_chunk` 写入，完整窗口也可使用 `write`。同一任务的多个连接可以并行接收，各次写入按偏移串行使用[共享文件句柄](src/storage/managed/writers.rs)。每个活跃下载任务最多缓存 8 个写句柄，随下载名额释放。等待本任务写入期间不占用全局磁盘并发名额。
+- 受信校验层提供 `Unit` 的完整范围和协议证据。BT v1 校验 SHA-1，v2 校验片根，混合片同时校验两者。ED2K 校验分片 MD4。通过校验并提交后才能计入可靠进度。已封存的单元拒绝覆盖，重复提交相同单元可重试。
 - [进度和授权](src/task/content.rs) 分开维护。`size` 表示协议逻辑大小，`selected_size` 区分未知和零长。`written`、`verified`、`recoverable`、`shareable` 分别统计已写入、已验证、可恢复和获得分享授权的选中内容。跨文件片只要含未授权的真实字节就不能上传整片。
-- [上传保护](src/storage/managed/resume.rs) 在首次读取恢复片时，按请求校验涉及的完整 BT Piece 或 ED2K Part，失败不发送。跨文件片直接从 `.parts` 校验。带宽排队后再次检查文件版本，撤权或失败归还令牌。运行时仍检测文件缺失、长度和修改时间变化。恢复时不以时间或长度判断进度。
+- [进度恢复](src/controller/worker/prepare.rs) 在开始或继续下载时，按普通输出和私有交界片是否存在修正完成位图。传输中不监测文件长度、修改时间或内容变化。上传按已授权区间读取，若用户修改或替换同名文件，可能分享修改后的字节。
 - [分享时长](src/task/service.rs) 使用单调时钟。默认无限制，`SharePolicy::Seconds` 按完成后实际可提供分享的累计秒数停止。全局、协议和任务暂停、手动停分享、离线、撤权、禁止上传正文及进程停机均不计时。上传名额降为零后已有上传可收尾，无在途上传时停止计时。普通限速、下载受限或单个 Peer 受限不停止计时。网络管理器用 `set_online` 更新状态。服务时间和上传量一起保存，异常退出可能丢失上次提交后的增量。
-- [任务移除](src/controller/worker/commands.rs) 会先停止作业、排空连接和在途读写。`Remove` 保留全部输出和 `.parts`。`Purge` 核对数据库归属后逐项尝试清理登记路径上的普通文件，包含仍在管理的历史取消项、`.parts` 和同路径换入的普通文件。已缺失文件直接跳过，遇到被占用、权限不足、目录或链接时记录存储日志并继续。只尝试删除已登记的自建空目录，不跟随链接或递归删除。个别文件失败不阻止任务和恢复数据清理，也不留下重试清单。数据库失败仍通过原操作报告。两种操作均保留已提交的 BT 交换元数据和用户种子原件。
+- [任务移除](src/controller/worker/commands.rs) 会先排空连接和在途读写。两种用户删除均清理新布局的内部片缓存。`Remove` 保留用户输出，`Purge` 还按清单逐项尝试清理选中文件、仍受管的历史取消项及旧布局登记的整片文件。同路径换入的普通文件也可能被删除。仅移除已登记的自建空目录，不跟随链接或递归删除。用户文件清理失败会记录日志并继续，内部缓存或数据库操作失败可返回错误。重启不重放清理。
 
 ## N1 连接与来源管理
 
@@ -331,11 +342,11 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 
 ## H1 单源 HTTP 和 HTTPS
 
-1. 使用带持久化库的 `EngineHandle::open`，按 N1 配置网络，调用 `bandwidth().set_control` 设置上下行控制消息预算。应用提供 [http::Config](src/http/mod.rs)，选择每次写入的字节数、重定向上限、空闲超时和访问策略。块大小必须同时满足内存上限与单盘高水位。策略先审核 URL，再审核 DNS 返回的每个候选地址，实际拨号只使用获准的地址。重定向会重复审核。
+1. 使用带持久化库的 `EngineHandle::open`，按 N1 配置网络，调用 `bandwidth().set_control` 设置上下行控制消息预算。应用提供 [http::Config](src/http/mod.rs)，选择请求窗口大小、重定向上限、空闲超时和访问策略。窗口大小必须同时满足内存上限与单盘高水位。策略先审核 URL，再审核 DNS 返回的每个候选地址，实际拨号只使用获准的地址。重定向会重复审核。
 2. `Client::new(config)` 使用 WebPKI 根证书。`Client::with_trusted_roots(config, certificates)` 以指定的 DER 根证书替换默认信任集。两者都核验证书链和主机名。拒绝 URL 中的用户凭据和 HTTPS 降级。HTTP(S) 目前只支持直连。配置强制代理时在 DNS 查询前退出。
 3. `client.add(&handle, url, absolute_path, paused).await` 返回任务号。父目录须存在，输出文件由内核独占创建。任务键按规范化后的原始请求地址计算 SHA-256 摘要。通过 API 5 新建时，Rust 另将恢复所需的地址写入任务输入。调度方调用 `client.run(&handle, id, url, disk, deadline).await` 启动一次传输，传入磁盘编号和 Tokio 单调截止时间。暂停与删除使用控制器命令并等待回执。继续或重启后，调度方用同一地址、任务号和新截止时间再次调用 `run`。调用方负责一般失败后的重试。
 4. [连接驱动](src/http/connect.rs) 申请网络通道，HTTPS 通过 rustls 建立 TLS。HTTP/1.1 每次请求独占连接并发送 `Connection: close`。两个版本都只请求未压缩的表示。发出 GET 前先预留首个区间、在途请求、内存和磁盘窗口。等待响应头时不占下载名额。响应头到齐后归还预留窗口，再按响应确定的实际区间调度正文，避免占着窗口等待名额。头部上限为 32 KiB，协议预读缓冲区为 8 KiB。[响应解析器](src/http/wire.rs) 接受固定长度、[分块传输](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1) 和连接关闭定界，拒绝冲突的长度声明。头部和分块元数据走控制预算。[正文](src/http/body.rs) 申请请求、内存及磁盘窗口，数据就绪后逐次竞争共享下载令牌，再将已获准的字节移入写盘缓冲。
-5. 最终 URL 摘要匹配、总长度已知、强 ETag 一致且已有连续的已验证前缀时，发送 `Range` 和 [`If-Range`](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5)。单流模式下 `206` 必须覆盖整个剩余区间，且总长度、强 ETag 和声明的正文长度均须匹配。`200` 先在事务中作废旧断点，提交成功后才截断文件。`416` 允许一次无条件重取。无法证明版本一致时从零开始。最后一个块须等响应正常结束并提交完整文件摘要后才计入完成。
+5. 最终 URL 摘要匹配、总长度已知、强 ETag 一致且已有分片断点时，发送 `Range` 和 [`If-Range`](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5)。单流模式下 `206` 必须覆盖整个剩余区间，且总长度、强 ETag 和声明的正文长度均须匹配。`200` 先在事务中作废旧断点，提交成功后才截断文件。`416` 允许一次无条件重取。无法证明版本一致时从零开始。最后一个块须等响应正常结束并确认最终长度后才计入完成。
 
 ## H2 同一 URL 并行分段与 HTTP/2
 
@@ -343,22 +354,23 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 
 [存储层](src/storage/layout.rs) 先查登记表，再独占创建。目标已占用时依次尝试 `movie (1).mp4`、`movie (2).mp4`。删除只处理任务实际登记路径上的普通文件。[命名测试](tests/http/names.rs) 覆盖并发建档、原文件移走后重启、删除及相同内容的地址隔离。
 
-**并行调度。** 默认每个任务单流。设置 `client.with_parallelism(max_ranges)` 时传入 `NonZeroUsize` 类型的并发上限。上限大于 1 时，[区间调度器](src/http/ranges.rs) 按以下流程工作。
+**分片和请求。** App 的[原生配置](native/src/config.rs)为每个 HTTP 任务启用最多 10 个独立请求。低层 `Client::new` 默认单流，可用 `with_parallelism` 指定上限。任务只占一个下载名额。并发数还受连接、请求、内存、磁盘预算限制。
 
-1. 先发一个不超过 `block_size` 的 Range 请求。仅在 `206` 证明区间、总长和[强 ETag](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.1) 后才并行请求余下部分。新任务若缺少强 ETag，改用一次完整 GET。已有断点收到不一致的 `206` 时拒绝拼接。
-2. 各区间只访问同一最终 URL，并携带 `If-Range`。并行度受网络、请求、内存和磁盘窗口共同限制。按偏移申请窗口，乱序到达的块保留窗口直到前面各块提交。暂停丢弃未提交的块，重启后按数据库记录复用连续前缀，调度时若文件缺失则从零开始。
-3. 后续收到完整的 `200` 时先撤销其他区间，再作废旧断点并从零写入。收到 `416` 时撤销其他区间，最多再发一次无条件 GET。[区间测试](tests/http/ranges.rs) 还覆盖单连接预算、热改限速、错误区间和版本变化。
+1. 第一次用 Range 探测，App 请求前 64 KiB。只有 `206` 能确认区间、总长及[强 ETag](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.1) 时才启用多片。探测正文写到第一片，后续请求从已提交位置接着下载。缺少强验证器时改发一次普通 GET。直接返回 `200` 时使用该响应顺序下载。
+2. [固定分片](src/http/piece.rs)数量为文件字节数除以 1 MiB 向下取整，最少 1 片，最多为配置上限且不超过 10。余数均摊到靠前的片。各片用文件内的绝对位置表示，满足 `start <= next <= written <= end`，区间不含 `end`。后续请求针对最终 URL，带上 `If-Range`，每个请求从 `next` 下载到片尾。完成的片不会再被调度。
+3. [接收正文](src/http/body.rs)时，每读一批就按偏移写入共享文件，成功后更新 `written`。同一片累积 512 KiB、响应正常结束、网络失败、任务暂停或运行时正常退出时同步尾部。同步期间暂停读取该连接。只有同步成功才推进本片的 `next` 并提交到 `task_resume.progress`。最后一段还须确认响应正常结束。进程异常退出后，各片从已提交位置恢复，未确认的尾部可能重下。
+4. [并发下载](src/http/ranges.rs)时，各片独立落盘，末片先完成也不会把中间空洞计入进度。某片断线后其他请求可以继续，重试时只取未完成区间。返回完整 `200` 时先停止其他区间，等待已启动的写入结束，再作废断点并从头写。收到 `416` 最多再尝试一次无条件 GET。区间或强 ETag 不一致的 `206` 会被拒绝。
 
-**传输和限速。** HTTPS 通过 ALPN 协商 `h2` 或 HTTP/1.1，明文仅支持 HTTP/1.1。Rust [h2](https://docs.rs/h2/latest/h2/) 负责帧、头部压缩和流控。[连接管理](src/http/mux.rs) 限定同一客户端及其克隆在相同来源、信任配置和网络策略下复用连接。每个任务独立持有响应流，暂停只取消该任务的流，最后一个使用者退出时关闭连接。
+**连接和限速。** HTTPS 通过 ALPN 协商 HTTP/2 或 HTTP/1.1，明文只用 HTTP/1.1。两个版本均为每个请求单独建立连接，重定向和重试也会重新建连。HTTP/1.1 发送 `Connection: close`。[HTTP/2 驱动](src/http/mux.rs)随请求释放，仅在等待响应头或读取正文时驱动连接。流接收窗口最大 16 KiB，按获批字节返还接收额度。系统套接字和协议库仍可能暂存字节，这些字节不计入写入进度。
 
-[正文读取](src/http/exchange.rs) 与 BT、ED2K 共用限速器。HTTP/2 逐流接收窗口最大 16 KiB，连接窗口按允许的并发流数计算。数据进入任务缓冲后按实际获批字节[返还接收额度](https://docs.rs/h2/latest/h2/struct.FlowControl.html#method.release_capacity)。正文只计量一次，控制预算按解压后的字段列表估算，无法对应到每个 TLS 包的实际字节数。运行前已设置 `Blocked` 时拒绝启动，运行中禁用则等待解禁、撤销或截止时间。[多路复用测试](tests/http/multiplex.rs) 通过本机 TLS 服务核对[连接与流两级窗口](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.2)、单任务暂停、跨任务限速隔离与同连接分段。
+[正文读取](src/http/exchange.rs)与 BT、ED2K 共用限速器。正文只计量一次，控制预算按解压后的字段列表估算。启动前已禁用流量时拒绝启动，运行期间禁用则等待解禁、撤销或截止时间。[分片测试](tests/http/pieces.rs)和 [HTTP/2 测试](tests/http/multiplex.rs)通过本机服务核对独立连接、乱序落盘、限速、暂停、版本切换及重启续传。
 
 ## B1 指定对端的 BT v1
 
 1. 按 N1 设置资源上限，和 H1 共用同一 `EngineHandle`、任务库及控制消息预算。用 [Torrent::parse](src/bt/meta.rs) 读取完整种子。[bencode 解码器](src/bt/bencode.rs) 检查字典键顺序、重复键、十进制表示和尾随数据。上限为 16 MiB 输入、48 层嵌套和 262144 个值。[BEP 3](https://www.bittorrent.org/beps/bep_0003.html) 握手使用原始 `info` 字典字节的 SHA-1，内核用同一字节范围的 SHA-256 隔离任务。纯 v2 和混合种子的处理分别见 B2、B3。
 2. 按 `torrent.files()` 顺序提供 `Vec<Entry>`。选中的文件传 `Selected`，给出父目录已存在的绝对路径。未选文件传 `Skip(length)`，至少选中一个真实文件。种子提供的文件名只用于展示和选择，禁止符号链接。按 [BEP 47](https://www.bittorrent.org/beps/bep_0047.html) 处理以 `attr=p` 标识的片尾填充，映射到 `Padding`。单段填充最多 64 MiB。调用 [torrent.add(&handle, entries, paused)](src/bt/pieces.rs) 得到任务。该底层入口重启时由调用方重新提供种子对象和相同映射。API 5 导入从数据库取回元数据和布局，不读取种子原件。重复添加保留原暂停意图及当前文件选择。显式传入分享倍率时更新倍率。仅选零长文件或仅缺完成回执时可调用 `task.finish_if_ready()`。通过 `Command::SelectBt { task, expected, outputs }` 改选，按非填充文件顺序提供绝对路径或 `None`。后续恢复使用改选后的映射。
 3. 用 [bt::Config](src/bt/mod.rs) 指定本地 Peer ID、可选预期对端 ID、磁盘编号和空闲超时。调用 [task.connect(address, config, deadline)](src/bt/connect.rs) 连接已批准的地址，或用 `task.accept(stream, config, deadline)` 接管已筛选的入站连接。截止时间使用 Tokio 单调时钟。每个 TCP 会话独占套接字，握手拒绝错误种子、自连接和预期 ID 不符的对端。Peer ID 不能用作经过认证的身份。私有种子按 [BEP 27](https://www.bittorrent.org/beps/bep_0027.html) 限制来源，B1 禁止手工连接。B5.2 仅允许使用当前受信 Tracker 的出站候选。
-4. [会话](src/bt/session.rs) 处理位图、HAVE、兴趣、阻塞、请求、取消和保活接收。每个对端同时只请求一个块，上限为 16 KiB，按窗口和文件边界进一步缩小。不同对端可以并行领取不同的整片。发请求前必须取得名额和窗口，收到匹配的块头后才按可读字节竞争令牌。取消、掉线和坏片释放选片权。校验时本地补零，只有整片的 SHA-1 和本地 SHA-256 通过且断点已提交才发布。未选和禁止分享的真实内容会阻止其所在的整片发布。
+4. [会话](src/bt/session.rs) 处理位图、HAVE、兴趣、阻塞、请求、取消和保活接收。每条连接同时只领取一片。片内的请求窗口初始为 2，按响应时间调整到 1～32 个块，每个块最多 16 KiB，按窗口和文件边界进一步缩小。响应按请求位置匹配，每次读取后直接按偏移写入，乱序到达的块不等待前面的块。不同对端可以并行领取不同的整片。发请求前必须取得名额和窗口，收到匹配的块头后才按可读字节竞争令牌。断线或暂停后，下一位 Peer 可[接力下载](docs/bt-parts.md#peer-断开后如何接力)，复用完整写入的块。校验时本地补零，整片通过协议校验且断点已提交后才发布。未选和禁止分享的真实内容会阻止其所在的整片发布。
 5. [上传](src/bt/upload.rs) 在独立方向申请授权，单连接最多排队 64 个块请求。拨号与入站共用连接额度。下载过程中同一 TCP 连接双向传输需要两个方向的逻辑通道。无法取得上传通道时维持 choke 并继续下载。完成后有授权的上传仍可运行，其他对端也可重新连接。虚拟零占用线上下载或上传时计入共享带宽，不增加有效上传倍率。
 6. 暂停、删除、手动停止分享和设置倍率使用 `task.id()` 及现有控制器命令。恢复时由调度方重新连接。会话正常关闭只代表本次连接结束，文件是否完成通过 `handle.snapshot(task.id())` 查询。持续分享需要上层保持入站服务或调度后续连接。
 
@@ -377,9 +389,9 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 ### 校验、分享和重启
 
 1. [Merkle 校验](src/integrity/merkle.rs) 以 16 KiB 为叶块。末块仅哈希实际字节，文件边界外的缺失叶子使用 32 字节全零摘要。短单片文件按自身树高计算，多片文件的短尾片保留标准片层高度。磁盘窗口可以小于叶块。
-2. [对端证明](src/bt/proof.rs) 通过 21、22、23 号消息请求哈希、返回哈希或拒绝请求。片层已经是叶层时直接使用种子。否则按组请求叶块及通向文件根的证明，逐字段关联响应，拒绝错配、未请求的响应和错误证明。对端明确拒绝时，仍须通过已认证的片层校验才可发布。对端在请求后发出 choke 时，仍须收齐对应的 piece 或 16 号 reject 消息。
+2. [对端证明](src/bt/proof.rs) 通过 21、22、23 号消息请求哈希、返回哈希或拒绝请求。片层已经是叶层时直接使用种子。否则按组请求叶块及通向文件根的证明，逐字段关联响应，拒绝错配、未请求的响应和错误证明。证明消息独立检查。无论对端是否提供叶证明，正文都在整片写完后从磁盘回读并对照元数据校验。对端在请求后发出 choke 时，仍须收齐对应的 piece 或 16 号 reject 消息。
 3. [上传证明](src/bt/proof_upload.rs) 可在 choke 状态下处理，受上传授权、控制预算和磁盘资源限制。仅允许查询已验证且准许分享的片。按需构造叶层，任务最多缓存最近一片的已校验摘要树。只把实际文件正文计入分享量。每次请求支持叶层或片层，起点按数量对齐，数量为 2 到 512 之间的二次幂。控制预算应同时容纳位图和最大哈希帧，可按 17,429 字节为哈希帧预留上限。请求字段的边界检查参考 [libtorrent 的校验实现](https://github.com/arvidn/libtorrent/blob/RC_2_0/src/hash_picker.cpp#L54-L87)，数量上限采用 BEP 52 建议值。
-4. [存储层](src/storage/managed.rs) 在首次提交和恢复片首次上传读取时，从磁盘重算本地 SHA-256 及分片 Merkle 根。断点保存真实区间、片根和高度。重新绑定种子时核对证据，实际读取时若发现坏片则撤销授权。
+4. [存储层](src/storage/managed.rs) 在新片首次提交前，从磁盘重算分片 Merkle 根。具备完整种子时从元数据恢复片根和高度。重新绑定种子时核对证据。
 
 [元数据与选择测试](tests/bt/v2/metadata.rs)、[哈希消息测试](tests/bt/v2/proofs.rs) 和[互传与恢复测试](tests/bt/v2/exchange.rs) 使用独立构造的报文、两套临时任务库和真实回环 TCP。
 
@@ -388,7 +400,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 1. `Torrent::parse` 分别解析 v1 列表与 v2 文件树。[布局检查](src/bt/hybrid.rs) 按路径组件比对真实文件的顺序、名称、长度和非空文件偏移。零长文件保留索引。v1 片尾填充必须精确补齐，最后一片可省略填充。缺失任一侧必要字段、两种路径编码存在歧义或片层不完整时拒绝建档。
 2. `files()` 返回 v2 文件树中的真实条目。每项提供一个 `Selected` 或 `Skip`，无需为填充传路径。两套网络共用一个任务、一张[选片表](src/bt/pieces.rs)、一份分享计数和相同的动态限速器。填充不落盘，v1 线上发送的虚拟零消耗带宽，不计入分享倍率。
 3. `info_hash_v1()` 和 `info_hash_v2()` 分别返回原始 `info` 的 SHA-1 和完整 SHA-256。任务指纹为 `bt-hybrid:` 加完整 SHA-256。`info_hash()` 返回默认的 v1 握手地址。按 [BEP 52](https://www.bittorrent.org/beps/bep_0052.html#upgrade-path)，[task.connect](src/bt/connect.rs) 用 v1 地址发起并声明可升级，收到匹配的 v2 地址时仅升级当前连接。已知 v2 来源用 `task.connect_via(Swarm::V2, address, config, deadline)`，拒绝回落到 v1。入站先核对地址和本地元数据。只有 v2 会话交换哈希证明。
-4. [片校验](src/storage/managed.rs) 一次读取真实内容，v1 按声明补零计算 SHA-1，v2 按文件边界计算 Merkle 根。两者同时通过且断点提交成功才向两套网络发布。仅一种通过时终止当前会话并返回 `BtError::HashConflict(片号)`，不会按单版本完成该片。恢复时按任务指纹限制证据类型，重新绑定种子时核对原始片摘要、根、树高和填充长度。首次上传读取恢复片时再复核内容。
+4. [片校验](src/storage/managed.rs) 一次读取真实内容，v1 按声明补零计算 SHA-1，v2 按文件边界计算 Merkle 根。两者同时通过且断点提交成功才向两套网络发布。仅一种通过时终止当前会话并返回 `BtError::HashConflict(片号)`，不会按单版本完成该片。恢复时按任务指纹限制证据类型，重新绑定种子时核对原始片摘要、根、树高和填充长度。
 
 [布局及大文件恢复](tests/bt/hybrid/metadata.rs)、[握手与联合取数](tests/bt/hybrid/sessions.rs) 和[损坏、选片与暂停](tests/bt/hybrid/integrity.rs) 的验证条件见[上游问题与回归测试](docs/upstream-regressions.md)。该批使用完整种子和指定对端。磁力、Tracker、DHT 和独立客户端互通分别见 B5、T2。
 
@@ -432,7 +444,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 2. 已有种子用 `client.session(&task, swarm)`。外层 `announce-list` 优先于 `announce`，按 [BEP 12](https://www.bittorrent.org/beps/bep_0012.html) 分组，同层打乱顺序，优先使用当前成功站点。公开混合任务允许两种寻址版本分别建会话，同一版本只允许一个。两个版本共用网络层的单任务 10 个 Tracker 名额。
 3. 只有明确允许公开发现的磁力任务才用 `client.public_magnet(&pending, swarm)`。从报告中的候选调用 `peer.fetch(config, deadline)`，按 B5.1 选择并授权文件。用 `session.bind(metadata, entries)` 获得原任务和仍有效的候选，保留通告密钥及重询时间。通过 `peer.connect(config, deadline)` 下载和分享，握手使用通告时的本机 Peer ID。
 4. 调用方循环等待 [session.next(deadline)](src/bt/tracker/session.rs)，每次返回一个成功通告或本轮错误。首次发开始事件，后续按重询时间等待。任务完成、策略停传、恢复和换网会触发状态复核。公开任务的种子内置站点、磁链站点和追加站点统一按各自的到期时间排队，任一请求结束就提交结果并继续调度。开始写入正文后仍持续查询到期站点。每站仍遵守自己的重询间隔，已有授权不会延期。某个站点成功返回空列表也不会阻塞其他站点。仅私有任务保留单站授权和故障切换。获取报告后由上层决定连接哪些候选。销毁会话会撤销授权及关联连接。正常退出或删除前如需通知站点，应先等待 `session.stop(deadline)`，再释放会话。直接暂停、强制删除和关闭引擎只撤销网络操作，避免暂停期间额外发包。
-5. `left` 包含未选文件中尚未验证的真实字节，排除虚拟填充。磁力解析前使用 1 避免宣称做种。启动即完整和仅完成部分选择均不发整种完成事件。Tracker 上下行统计读取本次运行的任务正文计数，独立于持久化的分享倍率。Runtime 通过任务库恢复各站点的下次可通告时间、退避次数、独立流量统计和完成后通告策略。原生服务从实例输入和导入记录恢复原始站点，显式新增的公开地址按任务保存完整 URL。Tracker ID、临时连接和来源授权不持久化。
+5. `left` 包含未选文件中尚未验证的真实字节，排除虚拟填充。磁力解析前使用 1 避免宣称做种。启动即完整和仅完成部分选择均不发整种完成事件。Tracker 上下行统计读取本次运行的任务正文计数，独立于持久化的分享倍率。[BT 任务恢复数据](src/bt/resume.rs)按站点保存完整 URL、来源和种子分层。同一站点下的 V1、V2 通告各自记录间隔、下次时间、失败退避和流量。恢复时从任务输入重新核对原始站点，公开任务再合并手动追加项。Tracker ID、临时连接和来源授权不持久化。
 
 [私有资源](https://www.bittorrent.org/beps/bep_0027.html) 必须先有完整可信种子，并由策略确认种子内的 Tracker。单个任务在两个寻址版本之间也只允许一个通告会话。仅当前站点失败才切换，切换时撤销旧候选和连接。普通登记接口自行标记私有也无法获准。当前只开放私有出站及其双向传输，手工入站、公共补源和外部会合均关闭。只有磁力链接且不能确认隐私时不进行公开发现。
 
@@ -534,7 +546,7 @@ B5 勾选范围为本机协议验收。应用层调度、持久化发现开关�
 2. 与 HTTP、BT 共用持久化的 `EngineHandle`。用 [link.add(&handle, output, paused)](src/ed2k/task.rs) 指定已批准的绝对输出路径。规范化链接的摘要和请求路径共同决定任务，文件大小与哈希用于校验内容。原生管理层重启后按实例恢复输入和授权，保留暂停状态与分享策略。已保存的哈希集可独立恢复。空文件或只缺完成回执时调用 `task.finish_if_ready()`。
 3. 通过 [ed2k::Config](src/ed2k/mod.rs) 指定本机用户哈希、TCP 端口、可选的预期对端哈希、磁盘编号、空闲超时、Peer TCP 混淆策略和压缩开关。对已批准的地址调用 [task.connect(address, config, deadline)](src/ed2k/connect.rs)，未完成的任务发起下载，已完成的任务提供分享。用 `task.accept(stream, config, deadline)` 接管已筛选的入站连接，提供当前任务的上传。BT 和 ED2K 共用[直连准入](src/network/direct.rs)。[握手](src/ed2k/hello.rs) 核对用户哈希并协商能力，用户哈希不能证明身份。截止时间使用 Tokio 单调时钟，覆盖整场会话。断线重试由上层安排。
 4. [文件协商](src/ed2k/session/control.rs) 按文件名、分片状态、缺失的哈希集和上传队列推进。通过 `task.peers()` 查询连接阶段和远端排队名次。远端排队期间不占下载名额或数据窗口。每个对端最多有一个在途块，每个实际数据片同时只有一个下载方负责。单块最多 180 KiB。[上传队列](src/ed2k/upload.rs) 报告初始名次，受共享调度器控制。每条请求可含三个互不重叠的区间，每个对端最多缓存九个待处理区间。停止分享后隐藏分片状态。只有已验证且仍获授权的片可读。
-5. 每片 9,728,000 字节。非空文件恰好整除时，空片 MD4 参与哈希集校验，下载只请求实际数据。哈希集必须与文件根相符。[存储层](src/storage/managed.rs) 写后复核分片 MD4 和本地 SHA-256，整片成功后才发布断点。恢复片首次用于上传时再复核。边界处理对照 [aMule 3.2.0 文件哈希实现](https://github.com/amule-org/amule/blob/3.2.0/src/KnownFile.cpp#L339-L367)。
+5. 每片 9,728,000 字节。非空文件恰好整除时，空片 MD4 参与哈希集校验，下载只请求实际数据。哈希集必须与文件根相符。换来源时，[会话](src/ed2k/session.rs) 在内存中交接已完整写入的连续 Block，未收完的块重新请求。[存储层](src/storage/managed.rs) 写后复核分片 MD4。若校验失败且继承过数据，当前来源只补下继承的前缀一次。仍失败就重新领取整片。只有整片校验成功才发布重启可用的断点。上传已恢复的片时只读取请求区间。边界处理对照 [aMule 3.2.0 文件哈希实现](https://github.com/amule-org/amule/blob/3.2.0/src/KnownFile.cpp#L339-L367)。
 6. [块传输](src/ed2k/block.rs) 支持 32 位和 64 位偏移、分帧正文及 zlib 压缩。通过共享限速器按实际传输的正文计量上传、下载及分享倍率，解压范围受请求窗口约束。压缩输出需要额外窗口，空间不足或压缩无收益时发送原文。本地排队和令牌等待受总截止时间约束。帧头走控制消息预算，普通控制帧载荷上限 64 KiB，哈希集帧载荷上限 1 MiB。控制预算的单条上限要容纳整个哈希集和帧头，共 `24 + 16 × 哈希数` 字节。
 
 线格式核对了 aMule 3.2.0 的 [TCP 操作码](https://github.com/amule-org/amule/blob/3.2.0/src/include/protocol/ed2k/Client2Client/TCP.h#L26-L97)、[握手能力](https://github.com/amule-org/amule/blob/3.2.0/src/BaseClient.cpp#L1268-L1330)及[请求与压缩块处理](https://github.com/amule-org/amule/blob/3.2.0/src/DownloadClient.cpp#L746-L915)。E1 限于指定对端的直接 TCP 传输。Server、Kad2、来源交换、回调、队列重询、混淆和安全识别归入 E2。
@@ -744,7 +756,7 @@ settings.user_hash = user;
 
 [任务](tests/tasks.rs)、[控制器](tests/controller.rs)、[正文竞争](tests/bandwidth.rs)、[控制消息](tests/control.rs)和[窗口](tests/windows.rs)使用模拟驱动、内存流、虚拟时间及多线程运行时。测试覆盖同任务 100 个来源、每秒 1 字节下的带权竞争，以及四线程上 96 个来源的并发收尾。测试参数只用于构造负载。
 
-[持久化测试](tests/persistence.rs) 使用临时 SQLite 库和实际文件，覆盖子进程异常退出、事务故障注入、改名中断、同名替换、区间损坏和操作重放。[调度恢复回归](tests/storage/recovery.rs) 验证重启和排队期间保留数据库进度、实际调度时纠正缺失文件的位图、首次上传拦截坏片。尚需跨平台和真实断电测试。
+[持久化测试](tests/persistence.rs) 使用临时 SQLite 库和实际文件，与[存储单测](src/storage/database/tests.rs)共同覆盖旧库升级、失败回滚、未完成命令丢弃及重启后的进度恢复。[调度恢复回归](tests/storage/recovery.rs) 验证重启和排队期间保留数据库进度、实际调度时纠正缺失文件的位图、存在的文件沿用已提交进度。尚需跨平台和真实断电测试。
 
 [存储测试](tests/storage.rs) 覆盖跨文件短片、零长输出、未知长度流、权限与归属损坏、预读撤销、限速等待、两种删除和建档及清理中断恢复。ED2K 使用实际 MD4 校验，BT v2 Merkle 证明与混合布局由 B2 和 B3 验证。
 

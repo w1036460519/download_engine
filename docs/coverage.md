@@ -1,5 +1,7 @@
 # 下载内核覆盖率与回归测试
 
+本页保留测量时的结果。v9 任务库移除了文件发布重放，本文未重新统计覆盖率。当前迁移和重启用例见[持久化测试](../tests/persistence/migration.rs)。
+
 同一台 macOS arm64 主机、Rust 1.100.1 和随工具链安装的 LLVM 23.1.5。基线与本轮完整测量均运行含独立 libtorrent 客户端的测试。未加覆盖率统计的 Debug 和 Release 各 600 项通过，普通测试 594 项，显式启用的互通测试 6 项。覆盖率在额外的调试构建中测量。
 
 | LLVM 指标 | 基线，509 项 | 本轮完整，600 项 | 本轮默认，594 项 |
@@ -39,7 +41,7 @@ python3 scripts/coverage.py --include-ignored
 | 错误传播 | 0 | 6 | [超时与取消分类、底层原因、失败片号、重试等待和敏感文本](../tests/errors.rs) |
 | HTTP | 45 | 56 | [HTTP/1.1 分帧](../tests/http/framing.rs)、[HTTP/2 尾部和空帧](../tests/http/multiplex/framing.rs)、[创建试用库前检查重试配置](../tests/http/runtime.rs) |
 | 网络 | 29 | 39 | [入站身份、策略与额度变更、回调撤销、跨控制器误用](../tests/network/admission.rs) |
-| 持久化 | 25 | 33 | [文件发布中断模拟、重名、断点缺口及路径归属异常](../tests/persistence/publication.rs) |
+| 持久化 | 25 | 33 | 当时的 `tests/persistence/publication.rs` 等用例，覆盖文件发布中断、重名、断点缺口及路径归属异常 |
 | 文件存储 | 18 | 34 | [校验证据、交叠区间、私有尾片](../tests/storage/evidence.rs)和[事务中断、重启复核、文件被替换或改写](../tests/storage/recovery.rs) |
 | 控制报文、混跑、任务、窗口 | 33 | 33 | 原有用例全部复跑 |
 | **合计** | **509** | **600** | 完整模式包含 6 项独立 libtorrent 互通测试 |
@@ -67,6 +69,6 @@ HTTP/1.1 分块响应先发送 `abc`，再在尾部添加 `Content-Encoding: gzi
 | 运行时 | 92.45% | 92.75% | 141 |
 | 控制器 | 95.53% | 95.67% | 94 |
 
-总计仍有 1,360 行可执行代码未覆盖。表中按模块列举主要项目，总数另包含公共模型、任务和传输窗口等文件。重点改善的文件包括 [ED2K 能力协商](../src/ed2k/hello.rs) 82.05% → 97.80%、[Kad 来源解码](../src/ed2k/kad/wire/source.rs) 84.32% → 98.38% 和[文件发布与恢复](../src/storage/manifest.rs) 86.73% → 90.48%。
+总计仍有 1,360 行可执行代码未覆盖。表中按模块列举主要项目，总数另包含公共模型、任务和传输窗口等文件。重点改善的文件包括 [ED2K 能力协商](../src/ed2k/hello.rs) 82.05% → 97.80%、[Kad 来源解码](../src/ed2k/kad/wire/source.rs) 84.32% → 98.38% 和当时的文件发布与恢复模块 `src/storage/manifest.rs` 86.73% → 90.48%。
 
 后续优先补 [µTP 端点](../src/network/utp/mod.rs)和 [BT DHT 请求](../src/bt/dht/rpc.rs)的异常退出、[BT 运行时](../src/runtime/bittorrent/driver.rs)并发撤销、磁盘真实短写及满盘恢复。现有本机回环无法替代独立 eMule 或 aMule 互通、跨平台文件系统和长时间高并发验收。

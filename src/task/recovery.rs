@@ -7,17 +7,6 @@ impl Engine {
         self.tasks.get(&id).is_some_and(|t| t.needs_prepare)
     }
 
-    pub(crate) fn block_checkpoints(
-        &mut self,
-        id: TaskId,
-        reason: RecoveryBlock,
-    ) -> Result<(), Error> {
-        let task = self.task_mut(id)?;
-        let completed = task.progress.lock().unwrap().completed_size.is_some();
-        task.deferred_completion = Some((reason, completed));
-        self.invalidate_file(id)
-    }
-
     pub(crate) fn directory_unavailable(&self, id: TaskId) -> bool {
         self.tasks.get(&id).is_some_and(|t| {
             !t.deleting
@@ -55,21 +44,6 @@ impl Engine {
                 (std::mem::take(&mut p.upload_dirty) || p.since.is_some()).then_some(id)
             })
             .collect()
-    }
-
-    pub(crate) fn invalidate_file(&mut self, id: TaskId) -> Result<(), Error> {
-        let task = self.task_mut(id)?;
-        task.stop();
-        task.verified = Ranges::default();
-        task.verified_by_part = Box::default();
-        task.authorized = Ranges::default();
-        task.stream_end = None;
-        task.http_length = None;
-        let mut p = task.progress.lock().unwrap();
-        p.completed_size = None;
-        p.service(false);
-        task.durable = Ranges::default();
-        Ok(())
     }
 
     pub(crate) fn ids(&self) -> Vec<TaskId> {
@@ -133,7 +107,7 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn check_checkpoint(
+    pub(crate) fn check_unit_range(
         &mut self,
         run: &Run,
         range: &Range<u64>,
@@ -155,41 +129,5 @@ impl Engine {
             run.events.publish();
         }
         Ok(was_empty && t.authorized.bytes != 0)
-    }
-
-    pub(crate) fn begin_finalize(&mut self, id: TaskId) -> Result<(), Error> {
-        let t = self.task_mut(id)?;
-        t.require_recovery()?;
-        if t.managed
-            .as_ref()
-            .is_some_and(|d| d.manifest.single().is_none())
-        {
-            return Err(Error::Unsupported);
-        }
-        if t.progress.lock().unwrap().completed_size.is_some() {
-            return Err(Error::Completed);
-        }
-        if (t.size == 0 && t.managed.is_none()) || t.durable.bytes != t.size {
-            return Err(Error::NotVerified);
-        }
-        t.finalizing = true;
-        t.stop();
-        Ok(())
-    }
-
-    pub(crate) fn end_finalize(
-        &mut self,
-        id: TaskId,
-        dest: Option<std::path::PathBuf>,
-    ) -> Result<(), Error> {
-        let t = self.task_mut(id)?;
-        t.finalizing = false;
-        if let Some(path) = dest {
-            if let Some(old) = &t.managed {
-                t.managed = Some(Arc::new(old.relocated(path)?));
-            }
-            Self::mark_complete(t);
-        }
-        Ok(())
     }
 }
