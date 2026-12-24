@@ -78,7 +78,7 @@ jobs:
       - if: startsWith(matrix.name, 'linux-')
         run: |
           python3 -m pip install --upgrade cargo-zigbuild
-          cargo zigbuild --version
+          python3 -m pip show cargo-zigbuild
           python3 -m ziglang version
       - if: runner.os != 'Windows'
         run: python3 -B scripts/build_native.py ${{ matrix.name }} $BUILD_ARGS

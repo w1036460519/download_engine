@@ -1,8 +1,10 @@
 //! 文件同步和复核始终在数据库事务外执行。只访问任务明确提供的单个普通文件。
 use super::{RecoveryBlock, RecoveryError, StorageResult};
 use crate::Error;
+#[cfg(unix)]
+use std::fs::File;
 use std::{
-    fs::{self, File, Metadata},
+    fs::{self, Metadata},
     io,
     path::{Path, PathBuf},
 };
