@@ -227,7 +227,10 @@ async fn sx_reply_only_lists_live_serving_peers_and_limits_repeat_requests() {
     assert_eq!(read(&mut s).await.1, 0x54);
     assert_eq!(read(&mut s).await.1, 0x83);
     s.write_all(&packet(BASE, 0x55, &[])).await.unwrap();
-    assert_eq!(read(&mut s).await.1, 0x47);
+    // 读完并发的三个请求，关闭测试套接字时避免未读数据触发 TCP 重置。
+    for _ in 0..3 {
+        assert_eq!(read(&mut s).await.1, 0x47);
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut p = TcpStream::connect(listener.local_addr().unwrap())
         .await

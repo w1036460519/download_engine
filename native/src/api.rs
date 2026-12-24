@@ -22,6 +22,12 @@ use tokio::sync::Mutex;
 type FileSpecs = Arc<[(usize, u64)]>;
 type LayoutJobs = HashMap<TaskId, tokio::task::JoinHandle<Result<(), Error>>>;
 
+#[derive(Default, Clone)]
+pub struct Logs {
+    pub storage: StorageLog,
+    pub transfers: download_kernel::diagnostics::TransferLog,
+}
+
 pub struct Service {
     pub events: tokio::sync::watch::Receiver<()>,
     changes: Arc<Mutex<changes::Changes>>,
@@ -33,7 +39,7 @@ pub struct Service {
     pub settings: Settings,
     pub kernel: Runtime,
     sources: Sources,
-    storage_log: StorageLog,
+    logs: Logs,
     inbound: Value,
     /// 系统网络事件可变化，只有显式设置才能解除用户禁网。
     network_policy: Mutex<NetworkPolicy>,
@@ -69,7 +75,7 @@ fn receipt(r: Receipt) -> Result<Value, Error> {
 }
 
 impl Service {
-    pub async fn open(settings: Settings, storage_log: StorageLog) -> Result<Self, i32> {
+    pub async fn open(settings: Settings, logs: Logs) -> Result<Self, i32> {
         let sources = Sources::new(&settings)?;
         let mut kernel = Runtime::open_trial(settings.runtime()?, &settings.document_path)
             .await
@@ -88,7 +94,7 @@ impl Service {
             adding: Arc::default(),
             inbound,
             network_policy: Mutex::default(),
-            storage_log,
+            logs,
             settings,
             kernel,
             sources,
@@ -106,9 +112,23 @@ impl Service {
                 "msg":error.to_string(),"error":error,"data":null}),
         };
         // 异步写盘故障也随下一次已鉴权的请求送到宿主。诊断不影响业务结果。
-        let events = self.storage_log.drain();
+        let events = self.logs.storage.drain();
         if !events.is_empty() {
             response["storage_events"] = json!(events);
+        }
+        for event in self.logs.transfers.drain() {
+            use download_kernel::Protocol;
+            let key = match event.protocol {
+                Protocol::Ed2k => "ed2k_events",
+                Protocol::Bt => "bt_events",
+                Protocol::Http => "http_events",
+            };
+            if response.get(key).is_none() {
+                response[key] = json!([]);
+            }
+            if let Some(events) = response[key].as_array_mut() {
+                events.push(json!(event));
+            }
         }
         response.to_string().into_bytes()
     }

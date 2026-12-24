@@ -71,7 +71,7 @@ impl Driver {
             r = self.drive() => match r {
                 Ok(()) | Err(Ed2kError::Kernel(Error::Missing)) => State::Removed,
                 Err(Ed2kError::Kernel(Error::Closed)) => State::Closed,
-                Err(error) => State::Failed(error),
+                Err(error) => {self.error("task_failed",error);State::Failed(error)},
             },
         }
     }
@@ -80,11 +80,6 @@ impl Driver {
         if self.status.send_if_modified(|s| {
             let changed = s.state != state;
             s.state = state;
-            s.client = files
-                .server
-                .as_ref()
-                .map(|v| Arc::downgrade(&v.client))
-                .unwrap_or_default();
             s.server = files
                 .server
                 .as_ref()
@@ -97,14 +92,31 @@ impl Driver {
                 .unwrap_or_default();
             changed
         }) {
+            crate::ed2k::diagnostics::record(
+                Some(self.task.id()),
+                "state",
+                false,
+                format_args!(
+                    "state={state:?} server={} kad={} direct={}",
+                    self.config.server.is_some(),
+                    self.config.kad.is_some(),
+                    self.config.direct.len()
+                ),
+            );
             self.h.events.publish();
         }
     }
-    fn error(&self, e: Ed2kError) {
+    fn error(&self, stage: &'static str, e: Ed2kError) {
         if self
             .status
             .send_if_modified(|s| s.last_error.replace(e) != Some(e))
         {
+            crate::ed2k::diagnostics::record(
+                Some(self.task.id()),
+                stage,
+                true,
+                format_args!("reason={e:?}"),
+            );
             self.h.events.publish();
         }
     }
@@ -151,6 +163,8 @@ impl Driver {
         let mut sources = self.task.changes();
         let mut epoch = self.h.network().epoch();
         let mut files = Files::default();
+        let mut slot = None;
+        let mut waiting = None;
         let mut peers = Peers::default();
         let mut next = None;
         let mut retry = None;
@@ -184,8 +198,25 @@ impl Driver {
                 retry = None;
                 epoch = current;
             }
+            if state != State::Downloading {
+                waiting = None;
+                slot = None;
+            } else if slot.is_none() {
+                self.publish(State::Queued, &files);
+                // 保留排队顺序，收到网络或管理事件时先重新检查任务状态。
+                let acquire =
+                    waiting.get_or_insert_with(|| Box::pin(self.services.downloads.acquire()));
+                tokio::select! {
+                    permit=acquire => {
+                        slot=Some(permit.map_err(|_|Error::Closed)?);
+                        waiting=None;
+                    }
+                    r=changed.changed()=>r?,
+                }
+                continue;
+            }
             if !matches!(state, State::Downloading | State::Sharing) {
-                // 暂停不丢失同一网络上的查源时钟。
+                // 暂停只撤销当前文件的查源权限，保留共享登录和重询时钟。
                 next = None;
                 peers = Peers::default();
                 self.publish(state, &files);
@@ -207,7 +238,7 @@ impl Driver {
             if files
                 .server
                 .as_ref()
-                .is_some_and(|s| s.client.snapshot() == server::State::Closed)
+                .is_some_and(|s| s.tracking.server_state() == server::State::Closed)
             {
                 files.server = None;
                 retry = None;
@@ -218,7 +249,7 @@ impl Driver {
                     .activate(&mut files, &self.h, &self.task, &self.config)
                     .await
                     .map(|e| {
-                        self.error(e);
+                        self.error("discovery", e);
                         Instant::now() + Duration::from_secs(5)
                     });
             }
@@ -242,7 +273,7 @@ impl Driver {
                 ) {
                     Ok(at) => at,
                     Err(e) => {
-                        self.error(e);
+                        self.error("candidates", e);
                         Some(Instant::now() + Duration::from_secs(1))
                     }
                 }
@@ -261,7 +292,7 @@ impl Driver {
                         match r {
                             Ok(report) if matches!(report.action,kad::Action::Search) => k.report = Some(report),
                             Ok(_) | Err(Ed2kError::Timeout) => {},
-                            Err(e) => self.error(e),
+                            Err(e) => self.error("kad",e),
                         }
                     }
                 }
@@ -269,7 +300,7 @@ impl Driver {
                     match e {
                         Ed2kError::Kernel(Error::Storage|Error::InvalidStore|Error::FileChanged|Error::IdExhausted|Error::Closed) => return Err(e),
                         Ed2kError::Cancelled|Ed2kError::Network(NetworkError::RetryAt(_) | NetworkError::Capacity | NetworkError::Stale) => {},
-                        _ => self.error(e),
+                        _ => self.error("peer",e),
                     }
                 }
             }

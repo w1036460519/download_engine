@@ -79,7 +79,45 @@ Flutter 将诊断写入 `application/logs/log_YYYY-MM-DD.txt`。检索 `[引擎�
 
 **日志容量**　存储事件在 Rust 侧使用紧凑 JSON。以一次回归中的 28 条 `[storage]` 事件为样本，按 UTF-8 计入相同前缀和单个换行，保留全部字段后共 3,933 字节。相同事件改用空格分隔的 `key=value`（保留空值）为 3,263 字节。两者相差约 24 字节/条。此对比只衡量序列化格式，不包含回环 HTTP 封装或 Flutter 中文日志的时间戳与描述。BT 调试事件已有独立的文本格式。
 
-## BT 诊断
+## 下载诊断
+
+Flutter 在 `application/logs/log_YYYY-MM-DD.txt` 中按 `[HTTP]`、`[BT]` 和 `[ED2K]` 标记协议。先按 `task` 关联同一任务。行首是 Flutter 收到日志的本地时间，`ms` 是事件发生时距本次内核启动的毫秒数，重启后重新计时。
+
+三种协议共用最近 128 条事件的缓冲区，连续相同事件合并为 `count`。事件随下一次已鉴权的管理响应分别通过 `http_events`、`bt_events`、`ed2k_events` 返回。退出前未取走的事件可能丢失。日志不包含链接、文件名、路径、内容哈希、令牌或远端地址。
+
+### HTTP
+
+| 事件 | 如何判断 |
+| --- | --- |
+| `dns_failed`、`address_rejected` | 区分解析失败和没有地址通过本机策略。 |
+| `response` | 查看状态码、重定向次数、请求起点。elapsed_ms 是连接就绪后等待请求窗口、发送和接收响应头的耗时。 |
+| `ranges`、`full`、`fallback` | resumed_bytes 是可复用的已同步字节总量。回退时检查是否缺少强 ETag、区间被拒绝或收到完整响应。 |
+| `range_failed`、`http_retry`、`http_wait` | offset 和 end 表示本次请求的半开区间。retry_ms 是本次等待时长，server_ms 是服务端要求的等待时长。连接额度等本地等待不扣自动重试次数。 |
+| `task_failed`、`manual_retry` | 本轮停止后可按任务编号检查手动重试，以及下一轮能否复用断点。 |
+
+### ED2K
+
+用 `generation` 关联共享登录、用 `source` 关联单次节点会话。两者只在本次运行中有效。
+
+| 事件 | 如何判断 |
+| --- | --- |
+| `state` | 查阅任务阶段、是否配置 Server 和 Kad、直连来源数。Downloading 包含查源和等待 Peer 的时间。 |
+| `login`、`server_failure`、`server_wait` | server 为从 0 开始的候选序号。结合 Low ID、错误原因和重试等待时间定位登录问题。 |
+| `query`、`sources` | credit 是发送后剩余的查源额度。received 为回复条目数，candidates 为协议处理后的候选数，任务仍需审核地址及回连条件。 |
+| `query_timeout`、`query_rejected` | 超过 30 秒未收到有效回复，或服务器明确拒绝查询。空列表单独记为 sources。常规重询间隔为 800 秒。 |
+| `queue`、`accepted` | rank=None 表示还没有明确名次。retry_s 是下一次询问排位的等待秒数，不能据此预测何时获得许可。 |
+| `interrupted`、`resume`、`verify_failed` | 对照分片编号、在途请求数、接力字节数及校验结果，确认中断后继承了哪些进度。 |
+
+### BT
+
+| 事件 | 如何判断 |
+| --- | --- |
+| `tracker`、`dht` | Tracker 首次结算、状态或候选数变化时记录站点编号和结果。Empty 表示列表为空，Filtered 表示筛选后没有可用地址。DHT 记录响应和发布数量。 |
+| `peer_attempt`、`bt_error` | 首次及每 64 次拨号记录一次候选数，结合握手或协议错误判断是否卡在连接阶段。 |
+| `metadata`、`layout`、`first_verified` | 依次代表磁链元数据已校验、布局已绑定和首个新增片校验成功。直接添加种子时可跳过磁链阶段。 |
+| `piece_timeout`、`resume`、`verify_failed` | 检查片号、在途数、继承字节及校验失败后的重下策略。 |
+
+## BT 详细调试
 
 在启动宿主进程前设置环境变量 `DOWNLOAD_KERNEL_BT_LOG=1` 即可把诊断写到标准错误。默认关闭，首次使用时读取一次。调试结束后移除该变量并重启宿主。日志包含相对时间、任务序号和阶段统计，省略原始链接、名称、路径、哈希、访问参数和远端地址。
 
@@ -209,7 +247,7 @@ try {
 2. 若 `reset=false`，仅对 `task_ids` 中的实例调用 `POST /v1/tasks/inspect`。返回对象就按任务号新增或更新。只有 `code=0` 且 `data=null` 才从列表移除该任务。文件访问受阻、超时、鉴权错误和业务错误都不能作为删除依据。
 3. 整批读取与解析成功后再替换视图并推进内存游标。每个观察者独立维护游标，服务最多保留 4096 条进程内变更记录，单批按任务号去重。
 
-[管理层](src/api/changes.rs)在首个管理、驱动、连接或流量变化后开启 100 毫秒合并窗口，窗口内的多次变化只发送一次通知。没有变化时不定时扫描任务。单纯的做种计时增长不产生任务差异，读取游标也不会再触发推送。
+[管理层](src/api/changes.rs)收到添加、暂停、继续或删除等管理操作的变更通知时立即唤醒订阅者。驱动、连接、写入和流量变化首次合并 100 毫秒，持续变化时约每 500 毫秒推送一次，最后一次变化也会送达。单纯的做种计时增长不产生任务差异，读取游标也不会再次触发推送。
 
 连接变化和正文结算可以独立触发对应任务的详情更新，即使写入量没有改变也会通知。仅 BT 套接字流量变化时，`task_ids` 可以为空，游标也可以不变。直接更新 `bt_traffic`，无需请求任何任务详情。单独发生这些变化时，内核按实例号记录变更，不遍历任务列表。
 
@@ -228,13 +266,15 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 - 下载目录临时离线或权限不足时，恢复目录后可对该任务点“继续”。内核等到下次获准调度才查文件。链接替换、元数据损坏等异常仍保留隔离。
 - `view.task.written` 为用户所选内容去重写入量，`verified` 和 `recoverable` 包含从数据库恢复的已验证量和断点量，数值不代表本次启动已读盘复核。正文流量读取 `/v1/traffic` 的同一任务层 `usage.transferred`，单位为字节，计入重试，内核重启清零。上传累计量 `view.task.uploaded` 可跨重启保留。连接和控制报文单独统计。
 
-详情的 `metrics` 提供[跨会话统计](../src/controller/metrics.rs)，与当前运行的 `session_body` 分开。统计按任务采样，重启时从 `task_resume.metrics` 恢复。异常退出可能漏掉最近一次提交后的增量。恢复进度依据 `task_resume.progress` 和任务完成状态。
+列表和详情的 `view.download_rate`、`view.upload_rate` 是当前正文速率，`view.max_download_rate`、`view.max_upload_rate` 是历史峰值，单位均为字节每秒。HTTP、BT 和 ED2K 共用控制器的采样逻辑。每个方向独立汇总同一任务所有连接的流量，约每 500 毫秒计算最近四个区间的总字节数除以实际总用时。断流时速率随窗口平滑回落，归零也会触发变更通知。暂停时结算最后一段，完成下载后仍可独立统计分享速率。
+
+详情的 `metrics` 提供[跨会话统计](../src/controller/metrics.rs)，与当前运行的 `session_body` 分开。控制器通常每 5 秒批量保存变化的统计。重启时从 `task_resume.metrics` 恢复峰值和历史，重新建立测速窗口。异常退出可能漏掉最近一次提交后的增量。恢复进度依据 `task_resume.progress` 和任务完成状态。
 
 | 字段 | 含义 |
 | --- | --- |
 | `total_size`、`selected_size`、`total_done` | 真实文件总大小、已选大小和已提交的选中内容字节数。BT 的总大小包含未选文件，排除协议填充。尚未解析的大小可为 `null` |
 | `total_download`、`total_upload` | 累计收发正文，单位为字节。下载包含重试和跨文件片带来的额外字节 |
-| `max_download_rate`、`max_upload_rate` | 以采样周期计算的最高平均速度，单位为字节每秒 |
+| `max_download_rate`、`max_upload_rate` | 平滑速率的历史峰值，单位为字节每秒 |
 | `download_duration_ms`、`share_duration_ms` | 下载、可分享的累计时长，单位为毫秒 |
 | `started_at_ms`、`completed_at_ms`、`updated_at_ms` | 统计记录的开始、完成及最近更新时间，使用 Unix 毫秒。开始和完成时间可缺省 |
 | `speed_history` | 最多 100 个变化点，每项包含 Unix 毫秒 `at_ms` 及字节每秒 `download`、`upload`。相同的连续速度只记录一次，保留最近 50 个变化点，较早的点逐步合并 |

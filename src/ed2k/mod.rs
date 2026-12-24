@@ -2,6 +2,8 @@
 mod block;
 mod callback;
 mod connect;
+pub(crate) mod diagnostics;
+pub use diagnostics::Ed2kLog;
 mod hello;
 mod ident;
 pub(crate) mod inbound;

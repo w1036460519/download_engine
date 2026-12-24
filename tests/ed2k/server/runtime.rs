@@ -264,3 +264,100 @@ async fn shared_listener_routes_low_id_without_consuming_unrelated_hello() {
     }
     let _bound = TcpListener::bind(local).await.unwrap();
 }
+
+#[tokio::test]
+async fn ten_tasks_share_one_login_and_the_next_waits_for_a_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = app::runtime_config();
+    options.controller.slots.downloads = 12;
+    let rt = download_kernel::runtime::Runtime::open_trial(options, dir.path())
+        .await
+        .unwrap();
+    let server = listen().await;
+    let cfg = Arc::new(enabled(&server));
+    let mut socket = None;
+    let mut tasks = Vec::new();
+    for i in 0..10u8 {
+        let data = [i];
+        tasks.push(
+            rt.add_ed2k(
+                app::link(&data),
+                dir.path().join(i.to_string()),
+                cfg.clone(),
+                false,
+            )
+            .await
+            .unwrap(),
+        );
+        if i == 0 {
+            let mut s = login(&server).await;
+            assign(&mut s).await;
+            socket = Some(s);
+        }
+        app::wait(&mut tasks[i as usize], Ed2kState::Downloading).await;
+        // 同一连接前五次允许连续查源，之后每二十秒恢复一次额度。
+        if i >= 5 {
+            elapse(21).await;
+        }
+        query(socket.as_mut().unwrap(), digest(&data), 1).await;
+    }
+    let mut next = rt
+        .add_ed2k(app::link(b"next"), dir.path().join("next"), cfg, false)
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), server.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(next.state(), Ed2kState::Queued);
+    rt.management()
+        .submit(Command::Pause(Target::Task(tasks[0].id())))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    app::wait(&mut next, Ed2kState::Downloading).await;
+    let mut s = socket.unwrap();
+    elapse(21).await;
+    query(&mut s, digest(b"next"), 4).await;
+    rt.shutdown().await.unwrap();
+    eof(&mut s).await;
+}
+
+#[tokio::test]
+async fn removing_last_task_does_not_close_the_runtime_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = app::open(&dir).await;
+    let server = listen().await;
+    let cfg = Arc::new(enabled(&server));
+    let mut first = rt
+        .add_ed2k(
+            app::link(b"first"),
+            dir.path().join("first"),
+            cfg.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+    let mut s = login(&server).await;
+    assign(&mut s).await;
+    query(&mut s, digest(b"first"), 5).await;
+    rt.management()
+        .submit(Command::Remove(first.id()))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    app::wait(&mut first, Ed2kState::Removed).await;
+    drop(first);
+    quiet(&mut s).await;
+    rt.add_ed2k(app::link(b"second"), dir.path().join("second"), cfg, false)
+        .await
+        .unwrap();
+    query(&mut s, digest(b"second"), 6).await;
+    rt.shutdown().await.unwrap();
+    eof(&mut s).await;
+}

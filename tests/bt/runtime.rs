@@ -400,6 +400,8 @@ async fn gates_reuse_announce_until_network_rotation_and_removal_blocks_late_res
 
 #[tokio::test]
 async fn pasted_magnet_downloads_from_next_tracker_after_empty_announce() {
+    let log = download_kernel::diagnostics::TransferLog::default();
+    log.attach_worker();
     let dir = tempfile::tempdir().unwrap();
     let app = open(&dir).await;
     let (empty, site) = (server().await, server().await);
@@ -465,6 +467,20 @@ async fn pasted_magnet_downloads_from_next_tracker_after_empty_announce() {
     assert_eq!(quality.metadata.pending, 0);
     assert_eq!(quality.direct.delivered, 1);
     assert_eq!(quality.rates, Default::default());
+    let events = serde_json::to_value(log.drain()).unwrap();
+    let rows = events.as_array().unwrap();
+    for op in ["metadata", "layout", "first_verified"] {
+        assert!(rows.iter().any(|e| e["op"] == op), "{op}: {events}");
+    }
+    for state in ["Empty", "Available"] {
+        assert!(
+            rows.iter()
+                .any(|e| e["op"] == "tracker" && e["detail"].as_str().unwrap().contains(state))
+        );
+    }
+    for private in ["127.0.0.1", "magnet:", &hex::encode(hash)] {
+        assert!(!events.to_string().contains(private));
+    }
     // 两站均已 Started，即使候选为空也必须独立收尾。
     finished(&empty).await;
     let (result, (), ()) = tokio::join!(app.shutdown(), stopped(&site), stopped(&empty));

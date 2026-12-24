@@ -64,16 +64,19 @@ fn start(bytes: &[u8]) -> Result<u16, i32> {
         running.listener = Engine::listen(auth_token, &running.service, &running.runtime)?;
         return Ok(running.listener.port());
     }
-    let storage_log = download_kernel::storage::StorageLog::default();
-    let worker_log = storage_log.clone();
+    let logs = api::Logs::default();
+    let worker_log = logs.clone();
     let runtime = Builder::new_multi_thread()
-        .on_thread_start(move || worker_log.attach_worker())
+        .on_thread_start(move || {
+            worker_log.storage.attach_worker();
+            worker_log.transfers.attach_worker();
+        })
         .worker_threads(3)
         .enable_all()
         .thread_name("download-kernel")
         .build()
         .map_err(|_| -1)?;
-    let service = Arc::new(runtime.block_on(Service::open(settings, storage_log))?);
+    let service = Arc::new(runtime.block_on(Service::open(settings, logs))?);
     let listener = match Engine::listen(auth_token, &service, &runtime) {
         Ok(listener) => listener,
         Err(code) => {

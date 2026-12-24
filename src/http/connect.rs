@@ -104,7 +104,11 @@ impl Client {
         let port = url.port_or_known_default().ok_or(HttpError::Address)?;
         let resolved = timeout(self.config.idle_timeout, lookup_host((host.as_str(), port)))
             .await
-            .map_err(|_| HttpError::Timeout)??;
+            .map_err(|_| HttpError::Timeout)
+            .and_then(|r| r.map_err(HttpError::from))
+            .inspect_err(|e| {
+                crate::diagnostics::http(job.id, "dns_failed", true, format_args!("reason={e:?}"))
+            })?;
         let mut approved = Vec::new();
         for addr in resolved {
             if (self.config.policy)(url, Some(addr)) && !approved.contains(&addr) {
@@ -115,6 +119,7 @@ impl Client {
             }
         }
         if approved.is_empty() {
+            crate::diagnostics::http(job.id, "address_rejected", true, format_args!("approved=0"));
             return Err(HttpError::Policy);
         }
         let tls = if url.scheme() == "https" {

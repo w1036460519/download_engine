@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 
-fn runtime_config() -> download_kernel::runtime::Config {
+pub(super) fn runtime_config() -> download_kernel::runtime::Config {
     let mut network = common::limits();
     network.inbound = 5;
     network.callback_reserve = 1;

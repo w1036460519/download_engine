@@ -1,25 +1,23 @@
-//! 按任务批量保存变化的统计，不覆盖同一行的协议快照及位图。
+//! 启动时批量读取统计，运行时只保存有变化的统计，不覆盖同一行的协议快照及断点。
 use super::{
     Database,
     database::{decode, encode},
 };
-use crate::{
-    Error, TaskId,
-    controller::{TaskMetrics, metrics::Samples},
-};
+use crate::{Error, TaskId, controller::TaskMetrics};
 use rusqlite::params;
+use std::collections::HashMap;
 
 impl Database {
-    pub(crate) fn load_metrics(&self) -> Result<Samples, Error> {
+    pub(super) fn load_metrics(&self) -> Result<HashMap<TaskId, TaskMetrics>, Error> {
         let mut stmt = self
             .conn
             .prepare("SELECT task,metrics FROM task_resume WHERE metrics IS NOT NULL")?;
         let mut rows = stmt.query([])?;
-        let mut samples = Samples::default();
+        let mut metrics = HashMap::new();
         while let Some(row) = rows.next()? {
-            samples.restore(TaskId(self.namespace, row.get(0)?), decode(row.get(1)?)?);
+            metrics.insert(TaskId(self.namespace, row.get(0)?), decode(row.get(1)?)?);
         }
-        Ok(samples)
+        Ok(metrics)
     }
 
     pub(crate) fn save_metrics(&mut self, changes: &[(TaskId, TaskMetrics)]) -> Result<(), Error> {

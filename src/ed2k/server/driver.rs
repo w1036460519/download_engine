@@ -100,6 +100,7 @@ pub(super) async fn run(
             backoff: None,
         })
         .collect();
+    let mut waiting = None;
     while !lease.cancel.is_cancelled() {
         changes.borrow_and_update();
         if lease.paused() {
@@ -115,6 +116,21 @@ pub(super) async fn run(
         let (index, link) = match plan(lease, settings, &candidates, fits, transport::fits(bw)) {
             Ok(Plan::Dial(index, link)) => (index, link),
             Ok(Plan::Wait(retry_at, server, reason)) => {
+                // 本地额度不足时每秒重新评估，只记原因变化。
+                if waiting != Some((server, reason)) {
+                    waiting = Some((server, reason));
+                    crate::ed2k::diagnostics::record(
+                        None,
+                        "server_wait",
+                        true,
+                        format_args!(
+                            "reason={reason:?} retry_ms={}",
+                            retry_at
+                                .saturating_duration_since(Instant::now())
+                                .as_millis()
+                        ),
+                    );
+                }
                 state.send_replace(State::Waiting {
                     server,
                     reason,
@@ -129,6 +145,7 @@ pub(super) async fn run(
             Err(NetworkError::Stale) => continue,
             Err(_) => break,
         };
+        waiting = None;
         let candidate = &mut candidates[index];
         let result = tokio::select! {
             biased;
@@ -136,6 +153,7 @@ pub(super) async fn run(
             result = async {
                 let (socket, session) = sign_in(&link, candidate.target, &login, bw, state, workers).await?;
                 link.connected()?;
+                crate::ed2k::diagnostics::record(None,"login",false,format_args!("server={index} generation={} low_id={}",session.generation,session.low_id()));
                 let pace = budgets.entry(*candidate.target.server.ip()).or_insert_with(Pace::default);
                 Online { link: &link, catalog, bw, state, idle: settings.keep_alive }
                     .serve(socket, session, pace).await
@@ -146,6 +164,15 @@ pub(super) async fn run(
         {
             let stable = matches!(*state.borrow(), State::Online(s) if s.since.elapsed() >= STABLE);
             candidate.failed(reason, stable);
+            crate::ed2k::diagnostics::record(
+                None,
+                "server_failure",
+                true,
+                format_args!(
+                    "server={index} generation={} failures={} reason={reason:?}",
+                    link.generation, candidate.failures
+                ),
+            );
         }
     }
 }

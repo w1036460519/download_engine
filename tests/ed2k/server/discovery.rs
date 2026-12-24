@@ -354,3 +354,42 @@ async fn server_and_sx_merge_the_endpoint_but_keep_distinct_grants() {
     client.shutdown().await;
     f.close().await;
 }
+
+#[tokio::test]
+async fn silent_query_and_empty_answer_have_distinct_diagnostics_without_early_reask() {
+    let log = download_kernel::ed2k::Ed2kLog::default();
+    log.attach_worker();
+    let f = Fixture::new().await;
+    let task = f.small(b"private-file").await;
+    let hash = digest(b"private-file");
+    let server = listen().await;
+    let client = Client::start(&f.h, settings(&server)).await.unwrap();
+    let mut socket = authorized(&server, &client, 1).await;
+    let tracked = client.track(&task, local()).await.unwrap();
+    query(&mut socket, hash, 12).await;
+    elapse(31).await;
+    quiet(&mut socket).await;
+    let events = serde_json::to_value(log.drain()).unwrap();
+    let events = events.as_array().unwrap();
+    assert!(events.iter().any(|e| e["op"] == "query_timeout"
+        && e["task"] == task.id().sequence()
+        && e["warn"] == true));
+    assert!(!events.iter().any(|e| e["op"] == "sources"));
+    elapse(770).await;
+    query(&mut socket, hash, 12).await;
+    socket.write_all(&found(hash, &[])).await.unwrap();
+    report(&tracked, |r| r.answered.is_some()).await;
+    let events = serde_json::to_value(log.drain()).unwrap();
+    assert!(events.as_array().unwrap().iter().any(|e| {
+        e["op"] == "sources"
+            && e["detail"]
+                .as_str()
+                .unwrap()
+                .contains("received=0 candidates=0")
+    }));
+    for private in ["private-file", "127.0.0.1", &hex::encode(hash)] {
+        assert!(!events.to_string().contains(private));
+    }
+    client.shutdown().await;
+    f.close().await;
+}

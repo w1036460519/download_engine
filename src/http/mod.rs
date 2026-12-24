@@ -443,6 +443,7 @@ impl Client {
                 (0, block, Get::Full)
             };
             // 头部到齐后归还临时窗口。重定向或 200 可能改变区间，也不能持有窗口等待正文名额。
+            let started = Instant::now();
             let response = tokio::select! {
                 biased;
                 _=channel.cancelled()=>return Err(HttpError::Cancelled),
@@ -451,6 +452,17 @@ impl Client {
                     wire.request(&url, get, &admission).await
                 }=>res?,
             };
+            crate::diagnostics::http(
+                job.id,
+                "response",
+                response.status >= 400,
+                format_args!(
+                    "status={} offset={start} redirects={redirects} elapsed_ms={} ranged={}",
+                    response.status,
+                    started.elapsed().as_millis(),
+                    !matches!(get, Get::Full)
+                ),
+            );
             match response.status {
                 301 | 302 | 303 | 307 | 308 => {
                     if redirects >= self.config.max_redirects {
@@ -467,6 +479,12 @@ impl Client {
                     redirects += 1;
                 }
                 416 if !matches!(get, Get::Full) => {
+                    crate::diagnostics::http(
+                        job.id,
+                        "fallback",
+                        true,
+                        format_args!("reason=RangeRejected"),
+                    );
                     // 只允许一次无条件重取，不能把拒绝区间直接当作下载完成。
                     fresh = true;
                     seen.remove(&representation);
@@ -494,12 +512,31 @@ impl Client {
                             return Ok(lease);
                         }
                     }
+                    let reason = if tag.is_none() {
+                        "NoStrongEtag"
+                    } else {
+                        "RangeRejected"
+                    };
+                    crate::diagnostics::http(
+                        job.id,
+                        "fallback",
+                        false,
+                        format_args!("reason={reason}"),
+                    );
                     // 无强验证器或后续区间被拒绝。先退掉整组请求，再无条件取完整表示。
                     fresh = true;
                     seen.remove(&representation);
                 }
                 206 => return Err(HttpError::Range),
                 200 => {
+                    if previous.is_some() {
+                        crate::diagnostics::http(
+                            job.id,
+                            "fallback",
+                            true,
+                            format_args!("reason=FullResponse offset={start}"),
+                        );
+                    }
                     let body = response.body(representation)?;
                     return tokio::select! {
                         biased;

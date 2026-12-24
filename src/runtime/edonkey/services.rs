@@ -1,4 +1,4 @@
-//! 服务随最后一个使用者释放。任务独立登记，换网时不得把旧候选带进新会话。
+//! 运行时持有 Server 登录，任务只登记自己要查找的文件，换网时不得把旧候选带进新会话。
 use super::{Ed2kConfig, Result, Task};
 use crate::{
     EngineHandle, Error,
@@ -8,7 +8,7 @@ use std::{
     net::SocketAddrV4,
     sync::{Arc, Weak},
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Semaphore, watch};
 
 pub struct Ed2kServer {
     pub settings: server::Settings,
@@ -19,15 +19,52 @@ pub struct Ed2kKad {
     pub settings: kad::Settings,
 }
 
-struct Slot<C, T> {
-    config: Arc<C>,
-    identity: ([u8; 16], crate::ed2k::PeerCrypt),
-    live: Mutex<Weak<T>>,
+/// 同一运行时只登录一次。任务通过弱引用调用查源，不能关闭或接管连接。
+struct Server {
+    config: Arc<Ed2kServer>,
+    live: Mutex<Option<(u64, server::Client)>>,
 }
-impl<C, T> Slot<C, T> {
+impl Server {
+    async fn discover(
+        &self,
+        h: &EngineHandle,
+        task: &Task,
+        allow: crate::ed2k::PeerPolicy,
+    ) -> Result<ServerFile> {
+        // 只串行化启动与登记，网络查询和重试由 Server 驱动异步完成。
+        let mut live = self.live.lock().await;
+        let epoch = h.network().epoch();
+        if let Some((old, client)) = live.as_ref()
+            && (*old != epoch || client.snapshot() == server::State::Closed)
+        {
+            client.shutdown().await;
+            *live = None;
+        }
+        if live.is_none() {
+            let client = server::Client::start_with_policy(
+                h,
+                self.config.settings.clone(),
+                self.config.policy.clone(),
+            )
+            .await?;
+            *live = Some((epoch, client));
+        }
+        let (_, client) = live.as_ref().unwrap();
+        let tracking = Arc::new(client.track(task, allow).await?);
+        let changed = tracking.changes();
+        Ok(ServerFile { tracking, changed })
+    }
+}
+
+struct Kad {
+    config: Arc<Ed2kKad>,
+    identity: ([u8; 16], crate::ed2k::PeerCrypt),
+    live: Mutex<Weak<kad::Node>>,
+}
+impl Kad {
     fn reserve(
         slot: &mut Weak<Self>,
-        config: &Option<Arc<C>>,
+        config: &Option<Arc<Ed2kKad>>,
         identity: ([u8; 16], crate::ed2k::PeerCrypt),
     ) -> Result<Option<Arc<Self>>> {
         let Some(config) = config else {
@@ -49,45 +86,60 @@ impl<C, T> Slot<C, T> {
     }
 }
 
-type Server = Slot<Ed2kServer, server::Client>;
-type Kad = Slot<Ed2kKad, kad::Node>;
+// 限制同时查源、排队和下载的任务数。完成后的分享走上传调度。
+const MAX_DOWNLOAD_TASKS: usize = 10;
 
-#[derive(Default)]
 pub(super) struct Pool {
-    server: Weak<Server>,
+    downloads: Arc<Semaphore>,
+    server: Option<Arc<Server>>,
     kad: Weak<Kad>,
 }
+impl Default for Pool {
+    fn default() -> Self {
+        Self {
+            downloads: Arc::new(Semaphore::new(MAX_DOWNLOAD_TASKS)),
+            server: None,
+            kad: Weak::new(),
+        }
+    }
+}
 pub(super) struct Services {
-    server: Option<Arc<Server>>,
+    pub downloads: Arc<Semaphore>,
+    server: Option<Weak<Server>>,
     kad: Option<Arc<Kad>>,
 }
 impl Pool {
     pub fn reserve(&mut self, cfg: &Ed2kConfig) -> Result<Services> {
         let identity = (cfg.connection.user_hash, cfg.connection.crypt);
+        let kad = Kad::reserve(&mut self.kad, &cfg.kad, identity)?;
+        let server = if let Some(config) = &cfg.server {
+            if let Some(current) = &self.server
+                && !Arc::ptr_eq(&current.config, config)
+            {
+                // 仍有任务使用旧配置时，不能把它们的文件哈希发给另一个 Server。
+                if Arc::weak_count(current) > 0 {
+                    return Err(Error::Conflict.into());
+                }
+                self.server = None;
+            }
+            let service = self.server.get_or_insert_with(|| {
+                Arc::new(Server {
+                    config: config.clone(),
+                    live: Mutex::default(),
+                })
+            });
+            Some(Arc::downgrade(service))
+        } else {
+            None
+        };
         Ok(Services {
-            server: Slot::reserve(&mut self.server, &cfg.server, identity)?,
-            kad: Slot::reserve(&mut self.kad, &cfg.kad, identity)?,
+            downloads: self.downloads.clone(),
+            server,
+            kad,
         })
     }
 }
 
-impl Server {
-    async fn open(&self, h: &EngineHandle) -> Result<Arc<server::Client>> {
-        let mut saved = self.live.lock().await;
-        if let Some(client) = saved.upgrade() {
-            if client.snapshot() != server::State::Closed {
-                return Ok(client);
-            }
-            client.shutdown().await;
-        }
-        let c = &self.config;
-        let client = Arc::new(
-            server::Client::start_with_policy(h, c.settings.clone(), c.policy.clone()).await?,
-        );
-        *saved = Arc::downgrade(&client);
-        Ok(client)
-    }
-}
 impl Kad {
     async fn open(&self, h: &EngineHandle) -> Result<Arc<kad::Node>> {
         let mut saved = self.live.lock().await;
@@ -107,7 +159,6 @@ impl Kad {
 pub(super) struct ServerFile {
     pub tracking: Arc<server::Tracking>,
     pub changed: watch::Receiver<()>,
-    pub client: Arc<server::Client>,
 }
 pub(super) struct KadFile {
     pub tracking: Arc<kad::Tracking>,
@@ -127,17 +178,15 @@ impl Services {
         task: &Task,
         cfg: &Ed2kConfig,
     ) -> Result<Option<ServerFile>> {
-        let Some(slot) = &self.server else {
+        let Some(server) = &self.server else {
             return Ok(None);
         };
-        let client = slot.open(h).await?;
-        let tracking = Arc::new(client.track(task, cfg.allow.clone()).await?);
-        let changed = tracking.changes();
-        Ok(Some(ServerFile {
-            tracking,
-            changed,
-            client,
-        }))
+        server
+            .upgrade()
+            .ok_or(Error::Closed)?
+            .discover(h, task, cfg.allow.clone())
+            .await
+            .map(Some)
     }
     async fn kad(
         &self,

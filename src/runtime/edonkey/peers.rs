@@ -106,7 +106,7 @@ impl Round<'_> {
         };
         let c = cfg.connection;
         if let Some(s) = &files.server
-            && matches!(s.client.snapshot(), server::State::Online(session) if !session.low_id())
+            && matches!(s.tracking.server_state(), server::State::Online(session) if !session.low_id())
         {
             for peer in s.tracking.report()?.peers {
                 if !matches!(peer.endpoint(), server::Endpoint::LowId { .. })

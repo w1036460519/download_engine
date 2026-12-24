@@ -40,7 +40,7 @@ async fn fixture() -> (
         Store::open(crate::storage::StorePath::Explicit(dir.path().join("db")))
             .await
             .unwrap();
-    worker.recover(store, recovery).await.unwrap();
+    worker.recover(store, recovery).unwrap();
     (handle, worker, receiver, dir)
 }
 

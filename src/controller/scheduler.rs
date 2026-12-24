@@ -1,5 +1,5 @@
 //! 只对已就绪的正文操作分配名额。远端排队和后台发现不进入本队列。
-use super::{Slots, Target};
+use super::{Slots, Target, metrics::Samples};
 use crate::storage::TaskWriters;
 use crate::{Direction, Engine, Error, Protocol, Run, TaskId};
 use std::{
@@ -340,7 +340,7 @@ impl Scheduler {
     }
 
     /// 只有真正轮到、且有空闲名额的任务才进入文件准备。完成后重新检查队列中的授权。
-    pub fn dispatch(&mut self, e: &mut Engine) -> Option<TaskId> {
+    pub fn dispatch(&mut self, e: &mut Engine, metrics: &mut Samples) -> Option<TaskId> {
         self.prune(e);
         while let Some(i) = self.pick() {
             let task = self.waiting[i].request.task;
@@ -407,6 +407,10 @@ impl Scheduler {
                 });
                 slot
             });
+            // 在交出正文许可前建立基线，避免快速传输早于首次定时采样。
+            if new_slot {
+                metrics.begin(task, direction);
+            }
             if reply
                 .send(Ok(Lease {
                     run,
@@ -494,6 +498,7 @@ mod tests {
             Arc::new(Notify::new()),
             pool,
         );
+        let mut metrics = Samples::default();
         let mut acquire = |task| {
             let (reply, mut rx) = oneshot::channel();
             scheduler.enqueue(
@@ -504,7 +509,7 @@ mod tests {
                     reply,
                 },
             );
-            scheduler.dispatch(&mut engine);
+            scheduler.dispatch(&mut engine, &mut metrics);
             rx.try_recv().unwrap().unwrap()
         };
         let a = acquire(task);

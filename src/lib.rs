@@ -5,6 +5,7 @@ mod backoff;
 mod bandwidth;
 pub mod bt;
 pub mod controller;
+pub mod diagnostics;
 pub mod ed2k;
 pub mod http;
 mod integrity;

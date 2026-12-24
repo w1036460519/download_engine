@@ -419,6 +419,18 @@ impl<'a> Peers<'a> {
             let epoch = self.epoch;
             self.attempts = self.attempts.saturating_add(1);
             let attempt = self.attempts;
+            // 大型种子可能有成千上万个 Peer，只记录首次拨号和低频进度。
+            if attempt == 1 || attempt.is_multiple_of(64) {
+                crate::diagnostics::bt(
+                    self.task,
+                    "peer_attempt",
+                    false,
+                    format_args!(
+                        "attempt={attempt} metadata={resolving} candidates={}",
+                        self.candidates.len()
+                    ),
+                );
+            }
             if entry.priority != Priority::Ordinary || attempt <= 4 || attempt.is_multiple_of(16) {
                 bt_log!(
                     "peer.attempt task={} metadata={resolving} attempt={attempt} swarm={:?} candidates={} priority={:?} explicit={} direct_retry_ms={direct_retry_ms}",

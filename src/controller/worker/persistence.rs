@@ -27,8 +27,8 @@ impl Worker {
         });
         rx
     }
-    pub(crate) async fn recover(&mut self, store: Store, recovered: Recovery) -> Result<(), Error> {
-        self.metrics = store.call(|db| db.load_metrics()).await?;
+
+    pub(crate) fn recover(&mut self, store: Store, mut recovered: Recovery) -> Result<(), Error> {
         self.store = Some(store);
         self.engine
             .set_global_sharing(!recovered.settings.sharing_disabled);
@@ -41,6 +41,12 @@ impl Worker {
         for task in recovered.tasks {
             let id = task.state.id;
             let priority = task.state.priority;
+            let uploaded = task.state.uploaded;
+            if let Some(data) = recovered.metrics.remove(&id) {
+                self.metrics.restore(id, data, uploaded);
+            } else if uploaded != 0 {
+                self.metrics.restore(id, Default::default(), uploaded);
+            }
             self.engine.restore(task)?;
             self.scheduler.priority.insert(id, priority);
             self.engine.bandwidth().priority(id, priority);
@@ -48,14 +54,16 @@ impl Worker {
         self.restore_limits(recovered.limits)
     }
 
-    pub(super) async fn drain_pending(&mut self) -> Result<(), Error> {
+    /// 正常退出时先等操作收尾，再结算不足一个采样周期的正文。
+    pub(super) async fn flush_before_exit(&mut self) -> Result<(), Error> {
         while !self.pending.is_empty() {
             self.advance_commands().await?;
             if !self.pending.is_empty() {
                 self.changed.notified().await;
             }
         }
-        Ok(())
+        self.metrics.stop(&self.engine, Target::All)?;
+        self.flush().await
     }
 
     pub(super) fn saved(&self, id: TaskId) -> Result<TaskState, Error> {
@@ -77,17 +85,25 @@ impl Worker {
             .collect()
     }
 
+    /// 写库只消费已采样的结果，不在 5 秒边界打断当前测速窗口。
+    pub(super) async fn flush_metrics(&mut self) -> Result<(), Error> {
+        let changed = self.metrics.changes();
+        if !changed.is_empty() {
+            self.database(Change::Stable, move |db| db.save_metrics(&changed))
+                .await?;
+            self.metrics.saved();
+        }
+        Ok(())
+    }
+
     pub(super) async fn flush(&mut self) -> Result<(), Error> {
         if self.store.is_some() {
-            for id in self.engine.ids() {
-                self.metrics.sample(&self.engine, id)?;
-            }
-            let changed = self.metrics.take_changes();
-            if !changed.is_empty() {
-                self.database(Change::Stable, move |db| db.save_metrics(&changed))
-                    .await?;
-            }
             let tasks = self.changed_uploads()?;
+            // 即使没有上传流量，可分享时长也会独立增长。
+            for state in &tasks {
+                self.metrics.refresh(&self.engine, state.id)?;
+            }
+            self.flush_metrics().await?;
             if !tasks.is_empty() {
                 self.database(Change::Stable, move |db| db.save(&tasks))
                     .await?;
@@ -101,6 +117,19 @@ impl Worker {
         p: &mut Pending,
         result: Result<Outcome, Error>,
     ) -> Result<(), Error> {
+        if result.is_ok() {
+            match p.command {
+                Command::Pause(target) => self.metrics.stop(&self.engine, target)?,
+                Command::Sharing(id, false) | Command::Policy(id, _) => {
+                    self.metrics.refresh(&self.engine, id)?
+                }
+                Command::GlobalSharing(false) => self.metrics.refresh_active(&self.engine)?,
+                Command::ReplaceBt(id) | Command::Remove(id) | Command::Purge(id) => {
+                    self.metrics.remove(id)
+                }
+                _ => {}
+            }
+        }
         if self.store.is_none() {
             return Ok(());
         };
@@ -160,17 +189,18 @@ impl Worker {
                 }
             }
         }
-        if let Some(id) = commit.remove {
-            self.metrics.remove(id);
-        }
         for state in &commit.tasks {
-            self.metrics.sample(&self.engine, state.id)?;
+            self.metrics.refresh(&self.engine, state.id)?;
         }
         let change = match (result, commit.remove) {
             (Ok(Outcome::Added(id)), _) | (_, Some(id)) => Change::Membership(id),
             _ if matches!(p.command, Command::SetLimit { .. }) => Change::Stable,
             _ => p.command.target().map_or(Change::Stable, Change::State),
         };
-        self.database(change, move |db| db.finish(commit)).await
+        self.database(change, move |db| db.finish(commit)).await?;
+        if result.is_ok() && matches!(p.command, Command::Pause(_)) {
+            self.flush_metrics().await?;
+        }
+        Ok(())
     }
 }

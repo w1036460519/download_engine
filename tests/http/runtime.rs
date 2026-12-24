@@ -659,6 +659,8 @@ async fn restored_output_is_not_created_by_listing_binding_or_resuming_offline()
 
 #[tokio::test]
 async fn automatic_recovery_after_interrupted_get_reuses_only_synced_bytes() {
+    let log = download_kernel::diagnostics::TransferLog::default();
+    log.attach_worker();
     let dir = tempfile::tempdir().unwrap();
     let app = open(&dir).await;
     let (url, requests) = server(vec![resume::PARTIAL, resume::REST]).await;
@@ -666,6 +668,18 @@ async fn automatic_recovery_after_interrupted_get_reuses_only_synced_bytes() {
     let mut task = app.add_http(&url, path.clone(), DISK, false).await.unwrap();
     wait(&mut task, HttpState::Completed).await;
     let headers = requests.await.unwrap();
+    let events = serde_json::to_value(log.drain()).unwrap();
+    let rows = events.as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|e| e["op"] == "http_retry" && e["warn"] == true)
+    );
+    assert!(
+        rows.iter()
+            .any(|e| e["op"] == "ranges"
+                && e["detail"].as_str().unwrap().contains("resumed_bytes=8"))
+    );
+    assert!(!events.to_string().contains("127.0.0.1"));
     assert!(headers[1].contains("\r\nRange: bytes=8-\r\nIf-Range: \"v1\"\r\n"));
     assert_eq!(fs::read(path).unwrap(), b"abcdefghijkl");
     app.shutdown().await.unwrap();

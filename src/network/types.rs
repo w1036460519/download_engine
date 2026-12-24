@@ -20,6 +20,11 @@ pub struct Source {
     pub(super) peer: Option<PeerRef>,
 }
 impl Source {
+    /// 仅用于关联本次运行中的会话日志，不暴露节点地址或用户哈希。
+    pub(crate) fn serial(self) -> u64 {
+        self.serial
+    }
+
     /// 返回关联任务实例，删除后重加不沿用。
     pub fn task(self) -> TaskId {
         self.task

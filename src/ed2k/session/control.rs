@@ -43,6 +43,18 @@ impl Session<'_> {
         self.reask = Some(retry_at);
         self.stage = Stage::Queue;
         self.peer.set(PeerState::Queued(rank));
+        if reset || rank.is_some() {
+            crate::ed2k::diagnostics::record(
+                Some(self.task.id()),
+                "queue",
+                false,
+                format_args!(
+                    "source={} rank={rank:?} retry_s={}",
+                    self.peer.source.serial(),
+                    retry_at.saturating_duration_since(Instant::now()).as_secs()
+                ),
+            );
+        }
         // 回调仍在本连接上按时重询。不能把远端临时端口交给 TCP/UDP 直连队列。
         if self.caps.callback {
             return Ok(());
@@ -142,10 +154,19 @@ impl Session<'_> {
                 if let Some(sx) = &self.peer.sx {
                     sx.active(self.peer.source, self.caps);
                 }
+                crate::ed2k::diagnostics::record(
+                    Some(self.task.id()),
+                    "accepted",
+                    false,
+                    format_args!(
+                        "source={} callback={}",
+                        self.peer.source.serial(),
+                        self.caps.callback
+                    ),
+                );
                 self.stage = Stage::Active
             }
             OUT if self.stage == Stage::Active && frame.data.is_empty() => {
-                self.pending = None;
                 self.work = None;
                 if let Some(sx) = &self.peer.sx {
                     sx.withdraw(self.peer.source);

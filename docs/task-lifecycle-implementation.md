@@ -58,7 +58,7 @@ BT 调度时按[交界片索引](bt-parts.md)检查已提交片是否存在。�
 
 启动探测返回 `65541`。每个[命令](../native/src/api/commands.rs)只发一次 `POST /v1/commands`，请求直接返回最终结果。失败时 `code` 非零。`/v1/operations` 仅用于诊断。
 
-[事件流测试](../loopback/src/events/tests.rs)覆盖鉴权、首次就绪、连续变更合并、保活注释、主动断开、慢客户端、订阅容量和停止释放。订阅使用 `GET /v1/tasks/events`。收到 `ready` 或 `changed` 才同步任务，无需定时轮询。[通知层](../native/src/api/changes.rs)合并首次变化后 100 毫秒内的信号。
+[事件流测试](../loopback/src/events/tests.rs)覆盖鉴权、首次就绪、连续变更合并、保活注释、主动断开、慢客户端、订阅容量和停止释放。订阅使用 `GET /v1/tasks/events`。收到 `ready` 或 `changed` 才同步任务，无需定时轮询。[通知层](../native/src/api/changes.rs)对管理操作立即通知，对进度变化首次合并 100 毫秒，连续变化时约每 500 毫秒通知一次。
 
 本轮本机 [loopback 测试](../loopback/src/lib.rs) 7 项通过，[原生冒烟测试](../scripts/smoke_native.py) 27 项通过。覆盖嵌套文件改选、重名目录保留、旧版本拒绝、优先级重启恢复、读取不触发推送、HTTP 首个 64 KiB 块落盘和下载完成分别唤醒订阅方、命令直接返回结果、重复添加时离线更新 Tracker、独立游标、删除中排空 HTTP，以及文件删除失败后仍清理任务。以上为本机接口回归，公网互通需单独验证。
 

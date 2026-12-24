@@ -35,7 +35,17 @@ fn respond<T>(
 impl Worker {
     fn task_view(&self, id: TaskId) -> Result<TaskView, Error> {
         let task = self.engine.snapshot(id)?;
+        let mut rates = self.metrics.rates(id);
+        if !self.online
+            || task.deleting
+            || task.paused
+            || self.scheduler.gates.blocked(task.protocol)
+        {
+            rates.download_rate = 0;
+            rates.upload_rate = 0;
+        }
         Ok(TaskView {
+            rates,
             needs_prepare: self.engine.needs_prepare(id),
             task,
             recovery_blocked: self.engine.recovery_blocked(id)?,

@@ -70,6 +70,7 @@ pub struct Report {
 /// 每个任务实例限一个登记。丢弃时撤销本任务的后续查源、发布和候选拨号。
 #[must_use]
 pub struct Tracking {
+    state: tokio::sync::watch::Receiver<super::State>, // 只读登录状态，不延长连接寿命
     pub(super) catalog: Arc<Catalog>,
     pub(super) task: Task,
     pub(super) allow: PeerPolicy,
@@ -89,6 +90,7 @@ impl Client {
         }
         self.catalog.add(task)?;
         let tracking = Tracking {
+            state: self.state.clone(),
             catalog: self.catalog.clone(),
             task: task.clone(),
             allow,
@@ -109,6 +111,14 @@ impl Drop for Tracking {
 }
 
 impl Tracking {
+    pub(crate) fn server_state(&self) -> super::State {
+        if self.cancel.is_cancelled() || self.state.has_changed().is_err() {
+            super::State::Closed
+        } else {
+            *self.state.borrow()
+        }
+    }
+
     pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.catalog.changed.subscribe()
     }

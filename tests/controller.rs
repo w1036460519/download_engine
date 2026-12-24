@@ -735,3 +735,159 @@ async fn service_time_excludes_downloading_gates_manual_stop_and_offline() {
     assert_eq!(t.download, Download::Completed);
     finish(h, w).await;
 }
+
+/// 时钟由测试推进。先让控制器处理到期的采样，再读任务快照。
+async fn tick_rates() {
+    tokio::time::advance(Duration::from_millis(500)).await;
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rates_follow_actual_bytes_for_all_protocols_and_decay_without_io() {
+    let (h, w) = start(3, 1);
+    let mut leases = Vec::new();
+    for protocol in [Http, Bt, Ed2k] {
+        let id = task(&h, protocol, "speed").await;
+        let lease = h.download_ready(id).await.unwrap();
+        let mut request = lease.try_reserve(DiskId(1), 0..8, deadline()).unwrap();
+        request.transfer(8, Ok).await.unwrap();
+        leases.push((id, lease));
+    }
+    for expected in [16, 8, 5, 4, 0] {
+        tick_rates().await;
+        for (id, _) in &leases {
+            let view = h.snapshot(*id).await.unwrap();
+            assert_eq!(view.rates.download_rate, expected);
+            assert_eq!(view.rates.max_download_rate, 16);
+            assert_eq!(view.rates.upload_rate, 0);
+            let data = h.management().task_metrics(*id).await.unwrap();
+            assert_eq!(data.total_download, 8);
+            assert_eq!(data.total_done, 0);
+            assert_eq!(data.speed_history.last().unwrap().download, expected);
+        }
+    }
+    drop(leases);
+    finish(h, w).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rates_do_not_inflate_peaks_when_tasks_start_just_before_a_tick() {
+    let (h, w) = start(2, 0);
+    let a = task(&h, Http, "early").await;
+    let b = task(&h, Http, "late").await;
+    let first = h.download_ready(a).await.unwrap();
+    tokio::time::advance(Duration::from_millis(499)).await;
+    let second = h.download_ready(b).await.unwrap();
+    second
+        .try_reserve(DiskId(1), 0..10, deadline())
+        .unwrap()
+        .transfer(10, Ok)
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(h.snapshot(b).await.unwrap().rates.max_download_rate, 0);
+    tick_rates().await;
+    let rates = h.snapshot(b).await.unwrap().rates;
+    assert_eq!(rates.download_rate, 19); // 10 字节 / 501 毫秒，向下取整。
+    assert_eq!(rates.max_download_rate, rates.download_rate);
+    drop((first, second));
+    finish(h, w).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rates_share_one_window_across_http_peers_and_restart_after_pause() {
+    let (h, w) = start(1, 0);
+    let id = task(&h, Http, "split").await;
+    let first = h.download_ready(id).await.unwrap();
+    first
+        .try_reserve(DiskId(1), 0..4, deadline())
+        .unwrap()
+        .transfer(4, Ok)
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(250)).await;
+    let second = h.download_ready(id).await.unwrap();
+    second
+        .try_reserve(DiskId(1), 4..10, deadline())
+        .unwrap()
+        .transfer(6, Ok)
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(250)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(h.snapshot(id).await.unwrap().rates.download_rate, 20);
+    drop((first, second));
+    h.submit(Pause(Task(id)))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(h.snapshot(id).await.unwrap().rates.download_rate, 0);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    h.submit(Resume(Task(id)))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let next = h.download_ready(id).await.unwrap();
+    next.try_reserve(DiskId(1), 0..2, deadline())
+        .unwrap()
+        .transfer(2, Ok)
+        .await
+        .unwrap();
+    tick_rates().await;
+    let view = h.snapshot(id).await.unwrap();
+    assert_eq!(view.rates.download_rate, 4);
+    assert_eq!(view.rates.max_download_rate, 20);
+    let data = h.management().task_metrics(id).await.unwrap();
+    assert_eq!(data.total_download, 12);
+    assert_eq!(data.download_duration_ms, 1000);
+    drop(next);
+    finish(h, w).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rates_finish_short_download_but_continue_upload() {
+    for protocol in [Bt, Ed2k] {
+        let (h, w) = start(1, 1);
+        let id = task(&h, protocol, "short").await;
+        let down = h.download_ready(id).await.unwrap();
+        down.try_reserve(DiskId(1), 0..10, deadline())
+            .unwrap()
+            .transfer(10, Ok)
+            .await
+            .unwrap();
+        h.verified(&down, 0..10).await.unwrap();
+        let up = h.upload_ready(id, 0..10).await.unwrap();
+        let mut window = up.try_reserve(DiskId(1), 0..10, deadline()).unwrap();
+        window.transfer(4, Ok).await.unwrap();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        h.complete(&down).await.unwrap();
+        drop(down);
+        let done = h.snapshot(id).await.unwrap();
+        assert_eq!(done.rates.download_rate, 0);
+        assert_eq!(done.rates.max_download_rate, 40);
+        window.transfer(6, Ok).await.unwrap();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        tokio::task::yield_now().await;
+        let sharing = h.snapshot(id).await.unwrap();
+        assert_eq!(sharing.rates.upload_rate, 20);
+        assert_eq!(sharing.rates.download_rate, 0);
+        let data = h.management().task_metrics(id).await.unwrap();
+        assert_eq!((data.total_download, data.total_upload), (10, 10));
+        assert_eq!(data.speed_history.first().unwrap().download, 40);
+        assert_eq!(data.speed_history.last().unwrap().upload, 20);
+        drop((window, up));
+        h.submit(Sharing(id, false))
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(h.snapshot(id).await.unwrap().rates.upload_rate, 0);
+        finish(h, w).await;
+    }
+}

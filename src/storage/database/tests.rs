@@ -320,6 +320,50 @@ fn partial_torrent(root: &Path, id: TaskId) -> (Vec<u8>, TaskState, crate::stora
 }
 
 #[test]
+fn startup_restores_speed_history_without_replacing_newer_piece_progress() {
+    use crate::controller::{SpeedSample, TaskMetrics};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("metrics.db");
+    let mut db = Database::open(&path).unwrap();
+    let id = TaskId(db.namespace, 1);
+    let (bytes, task, first) = partial_torrent(&root, id);
+    db.remember_metadata(bytes.into()).unwrap();
+    db.save(&[task]).unwrap();
+    db.task_resume(id, Some(vec![0x19])).unwrap();
+    let bitmap = progress::encode_progress(&db.conn, id, vec![first]).unwrap();
+    progress::save(&db.conn, id, &bitmap).unwrap();
+    assert!(db.recover().unwrap().metrics.is_empty());
+
+    // 上次采样时还没有提交第一片，恢复应采用已经写入的位图。
+    let stats = TaskMetrics {
+        total_download: 9,
+        speed_history: vec![SpeedSample {
+            at_ms: 500,
+            download: 18,
+            upload: 0,
+        }],
+        ..Default::default()
+    };
+    db.save_metrics(&[(id, stats)]).unwrap();
+    drop(db);
+
+    let mut db = Database::open(&path).unwrap();
+    let recovered = db.recover().unwrap();
+    assert_eq!(db.task_resume(id, None).unwrap(), Some(vec![0x19]));
+    assert_eq!(
+        recovered.tasks[0].ranges.as_slice(),
+        std::slice::from_ref(&(0..4))
+    );
+    assert_eq!(recovered.metrics.len(), 1);
+    let metrics = &recovered.metrics[&id];
+    assert_eq!(metrics.total_done, 0);
+    assert_eq!(metrics.total_download, 9);
+    assert_eq!(metrics.speed_history[0].download, 18);
+}
+
+#[test]
 fn old_torrent_keeps_validated_pieces_and_its_own_tracker_data() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

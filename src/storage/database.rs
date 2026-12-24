@@ -405,6 +405,7 @@ impl Database {
             settings,
             limits: self.limits()?,
             tasks,
+            metrics: self.load_metrics()?,
         })
     }
 }

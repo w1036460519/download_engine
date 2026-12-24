@@ -7,7 +7,7 @@ use crate::{
     Download, EngineHandle, Error, TaskId,
     bt::{
         BtError, Metadata, Swarm, bt_log, dht,
-        discovery::{ExplicitPeers, Failure, Session, Source},
+        discovery::{ExplicitPeers, Failure, Report, Session, Source},
         tracker,
     },
     network::{Limits, NetworkError},
@@ -39,6 +39,7 @@ impl Context {
             changed
         }) {
             self.h.events.publish();
+            crate::diagnostics::bt(self.id, "state", false, format_args!("state={state:?}"));
             bt_log!("task.state task={} state={state:?}", self.id.1);
         }
     }
@@ -55,6 +56,14 @@ impl Context {
                     at.saturating_duration_since(Instant::now()).as_millis()
                 );
             } else {
+                if !temporary(error) {
+                    crate::diagnostics::bt(
+                        self.id,
+                        "bt_error",
+                        true,
+                        format_args!("reason={error:?}"),
+                    );
+                }
                 bt_log!("task.error task={} error={error:?}", self.id.1);
             }
             self.h.events.publish();
@@ -301,6 +310,9 @@ impl Driver {
             bt_log!("bt.checkpoint task={} error={e:?}", id.1);
         }
         h.bt.trackers.forget(id);
+        if let BtState::Failed(reason) = state {
+            crate::diagnostics::bt(id, "task_failed", true, format_args!("reason={reason:?}"));
+        }
         bt_log!("task.exit task={} state={state:?}", self.context.id.1);
         state
     }
@@ -345,6 +357,12 @@ impl Driver {
                             "layout.bound task={} entries={}",
                             ctx.id.1,
                             task.torrent().files().len()
+                        );
+                        crate::diagnostics::bt(
+                            ctx.id,
+                            "layout",
+                            false,
+                            format_args!("files={}", task.torrent().files().len()),
                         );
                         let meta = task.torrent();
                         plan.promote([
@@ -423,8 +441,20 @@ impl Driver {
                         files.iter().filter(|f| f.padding).count(),
                         m.torrent().piece_length()
                     );
+                    crate::diagnostics::bt(
+                        ctx.id,
+                        "metadata",
+                        false,
+                        format_args!("bytes={} files={}", bytes.len(), files.len()),
+                    );
                     // 只有已验证的最小种子可以跨任务复用。缓存写入失败仍可完成本次显式绑定。
                     if let Err(e) = ctx.h.remember_metadata(ctx.id, bytes.clone()).await {
+                        crate::diagnostics::bt(
+                            ctx.id,
+                            "metadata_cache_failed",
+                            true,
+                            format_args!("reason={e:?}"),
+                        );
                         bt_log!("metadata.cache.write task={} error={e:?}", ctx.id.1);
                     }
                     metadata = Some(m);
@@ -553,6 +583,7 @@ impl Driver {
                 event = live.changed() => {
                     peers.refresh(&live);
                     match event {
+                        Ok(Report::Dht{responses,announced,..})=>crate::diagnostics::bt(ctx.id,"dht",false,format_args!("responses={responses} announced={announced}")),
                         Ok(_) | Err(Failure::Tracker(tracker::Failure::Closed) | Failure::Dht(dht::Failure::Closed)) => {}
                         Err(error) => ctx.error(error),
                     }

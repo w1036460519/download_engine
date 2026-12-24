@@ -5,6 +5,7 @@ use super::{
     transport::{Output, Transport},
     wire::{self, Event},
 };
+use crate::ed2k::diagnostics::record;
 use crate::{
     Bandwidth, Direction,
     ed2k::{Ed2kError, Hash, Result, wire::CONTROL_MAX},
@@ -107,6 +108,19 @@ impl Outgoing {
                 pace.replenish(now);
                 pace.credit -= 1;
                 let group = index.files.get_mut(&hash).unwrap();
+                for m in group.members.iter().filter(|m| m.query.is_some()) {
+                    record(
+                        Some(m.id),
+                        "query",
+                        false,
+                        format_args!(
+                            "generation={} credit={} reask_s={}",
+                            self.session.generation,
+                            pace.credit,
+                            REASK.as_secs()
+                        ),
+                    );
+                }
                 group.due = now + REASK;
                 group.answer = None;
                 index.last = Some(Command::Query(hash));
@@ -145,7 +159,29 @@ fn plan(catalog: &Catalog, pace: &mut Pace, idle: Option<Duration>, bw: &Bandwid
     };
     let now = Instant::now();
     pace.replenish(now);
-    index.pending.retain(|_, p| p.until > now);
+    // 应答超时与常规重询是两个时钟。及时清理过期请求，同时遵守服务器的重询间隔。
+    let Index { files, pending, .. } = &mut *index;
+    pending.retain(|hash, p| {
+        if p.until > now {
+            return true;
+        }
+        if let Some(group) = files.get(hash).filter(|g| g.accepts(p)) {
+            for m in group.members.iter().filter(|m| m.query.is_some()) {
+                record(
+                    Some(m.id),
+                    "query_timeout",
+                    true,
+                    format_args!(
+                        "generation={} timeout_s={} retry_s={}",
+                        session.generation,
+                        REPLY.as_secs(),
+                        group.due.saturating_duration_since(now).as_secs()
+                    ),
+                );
+            }
+        }
+        false
+    });
     if let Some(r) = index.callbacks.next(&index) {
         return Next::Send(Outgoing {
             session,
@@ -153,7 +189,7 @@ fn plan(catalog: &Catalog, pace: &mut Pace, idle: Option<Duration>, bw: &Bandwid
             action: Action::Callback(r),
         });
     }
-    let mut wake = None;
+    let mut wake = index.pending.values().map(|p| p.until).min();
     let mut wait = |at| wake = Some(wake.map_or(at, |old: Instant| old.min(at)));
     let mut first = None;
     let mut records = Vec::new();
@@ -329,7 +365,23 @@ async fn reader(
                     && let Some(group) = index.files.get_mut(&hash)
                     && group.accepts(&pending)
                 {
-                    group.answer = Some((now, session.candidates(catalog, list)));
+                    let received = list.len();
+                    let candidates = session.candidates(catalog, list);
+                    for m in group.members.iter().filter(|m| m.query.is_some()) {
+                        record(
+                            Some(m.id),
+                            "sources",
+                            false,
+                            format_args!(
+                                "generation={} received={} candidates={} elapsed_ms={}",
+                                session.generation,
+                                received,
+                                candidates.len(),
+                                now.duration_since(pending.sent).as_millis()
+                            ),
+                        );
+                    }
+                    group.answer = Some((now, candidates));
                 }
                 // 旧请求已收尾，等待同哈希的恢复或重加任务可以立即重询。
                 catalog.changed.send_replace(());
@@ -352,7 +404,19 @@ async fn reader(
                 // 在线 REJECT 没有请求编号。仅回退最近一条命令的状态，保留原频率限制。
                 match index.last.take() {
                     Some(Command::Query(hash)) => {
-                        index.pending.remove(&hash);
+                        if let Some(pending) = index.pending.remove(&hash)
+                            && let Some(group) =
+                                index.files.get(&hash).filter(|g| g.accepts(&pending))
+                        {
+                            for m in group.members.iter().filter(|m| m.query.is_some()) {
+                                record(
+                                    Some(m.id),
+                                    "query_rejected",
+                                    true,
+                                    format_args!("generation={}", session.generation),
+                                );
+                            }
+                        }
                     }
                     Some(Command::Offer(hashes)) => {
                         for hash in hashes {

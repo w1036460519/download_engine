@@ -38,14 +38,8 @@ enum Stage {
 struct Work {
     part: Arc<Part>,      // 异步写盘和校验期间，其他 Peer 不能领取同一片
     lease: Option<Lease>, // 一片共用本轮下载名额和写句柄，排队时不占用
-    remaining: Range<u64>,
-    inherited: Range<u64>, // 上一个 Peer 已完整写入的连续前缀
-}
-
-impl Drop for Work {
-    fn drop(&mut self) {
-        self.part.remember(self.remaining.start);
-    }
+    inherited: Vec<Range<u64>>,
+    pending: Vec<Pending>, // 当前连接独有，断线直接释放窗口和解码缓存
 }
 
 enum Prepared {
@@ -66,7 +60,7 @@ struct Session<'a> {
     stage: Stage,
     remote: Vec<bool>,
     work: Option<Work>,
-    pending: Option<Pending>,
+    cursor: usize,
     changes: watch::Receiver<()>,
     availability: watch::Receiver<()>,
     deadline: Instant,
@@ -99,17 +93,34 @@ pub(super) async fn run(
         stage: Stage::Serving,
         remote: vec![false; task.file.parts()],
         work: None,
-        pending: None,
+        cursor: 0,
         changes: task.changes(),
         availability: task.h.bandwidth().availability(),
         deadline,
         phase_end: Instant::now() + config.idle_timeout,
         reask: None,
     };
-    tokio::select! {
+    let result = tokio::select! {
         result = session.drive(&mut input, first) => result,
         result = upload::serve(task, config, writer, rx, busy, deadline) => result,
+    };
+    if let Err(reason) = result
+        && reason != Cancelled
+        && let Some(work) = &session.work
+    {
+        crate::ed2k::diagnostics::record(
+            Some(task.id()),
+            "interrupted",
+            true,
+            format_args!(
+                "source={} piece={} inflight={} reason={reason:?}",
+                session.peer.source.serial(),
+                work.part.index,
+                work.pending.len()
+            ),
+        );
     }
+    result
 }
 
 impl Session<'_> {
@@ -129,17 +140,19 @@ impl Session<'_> {
     }
 
     fn plan(&mut self) -> Result<Option<Range<u64>>> {
-        if self.stage != Stage::Active || self.pending.is_some() {
+        if self.stage != Stage::Active || self.work.as_ref().is_some_and(|w| w.pending.len() >= 3) {
             return Ok(None);
         }
         if self.blocked(Download) {
-            if let Some(work) = self.work.as_mut() {
+            if let Some(work) = self.work.as_mut()
+                && work.pending.is_empty()
+            {
                 work.lease = None;
             }
             return Ok(None);
         }
         if self.work.is_none() {
-            let Some(part) = self.task.claim(&self.remote) else {
+            let Some(part) = self.task.claim(&self.remote, &mut self.cursor) else {
                 if self.task.needed(&self.remote) {
                     return Ok(None);
                 }
@@ -147,18 +160,36 @@ impl Session<'_> {
             };
             self.peer.set(PeerState::Transferring(part.index as u16));
             let span = self.task.file.span(part.index);
+            let inherited = part.inherited(span);
+            if !inherited.is_empty() {
+                let bytes: u64 = inherited.iter().map(|r| r.end - r.start).sum();
+                crate::ed2k::diagnostics::record(
+                    Some(self.task.id()),
+                    "resume",
+                    false,
+                    format_args!(
+                        "source={} piece={} inherited_bytes={bytes}",
+                        self.peer.source.serial(),
+                        part.index
+                    ),
+                );
+            }
             self.work = Some(Work {
-                inherited: span.start..part.offset,
-                remaining: part.offset..span.end,
+                inherited,
+                pending: Vec::new(),
                 part: Arc::new(part),
                 lease: None,
             });
         }
-        let remaining = &self.work.as_ref().ok_or(Wire)?.remaining;
+        let work = self.work.as_ref().ok_or(Wire)?;
+        // 请求按偏移递增，响应可以乱序。只从最后一条在途请求之后找空缺。
+        let after = work.pending.last().map_or(0, |p| p.window.interval().end);
         let block = BLOCK_SIZE.min(self.task.h.max_request_bytes()) as u64;
-        Ok(Some(
-            remaining.start..remaining.end.min(remaining.start + block),
-        ))
+        if work.part.full() {
+            let end = self.task.file.span(work.part.index).end;
+            return Ok(Some(end..end));
+        }
+        Ok(work.part.next(after, block))
     }
 
     async fn issue(&mut self, prepared: Prepared) -> Result<bool> {
@@ -177,14 +208,24 @@ impl Session<'_> {
                 other => other?,
             }
         }
-        self.work.as_mut().ok_or(Wire)?.lease = Some(window.owner().clone());
-        self.pending = Some(Pending::new(window));
+        let work = self.work.as_mut().ok_or(Wire)?;
+        work.lease = Some(window.owner().clone());
+        work.pending.push(Pending::new(window));
         self.phase_end = Instant::now() + self.config.idle_timeout;
         Ok(false)
     }
 
     async fn receive(&mut self, frame: Frame, input: &mut Input) -> Result<bool> {
-        let pending = self.pending.as_mut().ok_or(Wire)?;
+        let work = self.work.as_mut().ok_or(Wire)?;
+        let start = frame
+            .file(self.task.file.hash)?
+            .offset(matches!(frame.op, SEND64 | ZPART64))?;
+        let index = work
+            .pending
+            .iter()
+            .position(|p| p.window.interval().contains(&start))
+            .ok_or(Wire)?;
+        let pending = &mut work.pending[index];
         let read = pending.read(
             &frame,
             input,
@@ -202,9 +243,8 @@ impl Session<'_> {
         if !done {
             return Ok(false);
         }
-        let Pending { window, data, .. } = self.pending.take().ok_or(Wire)?;
+        let Pending { window, data, .. } = work.pending.remove(index);
         let lease = window.owner().clone();
-        let work = self.work.as_mut().ok_or(Wire)?;
         let bytes = data.len();
         // 同一 Block 可能被拆成多个帧，压缩块还要等 zlib 校验结束。写入成功才允许下一个 Peer 继承。
         let (window, _) = self
@@ -212,9 +252,11 @@ impl Session<'_> {
             .h
             .write_chunk(window, data, bytes, work.part.clone())
             .await?;
-        work.remaining.start = window.interval().end;
+        Arc::get_mut(&mut work.part)
+            .ok_or(Wire)?
+            .written(window.interval())?;
         drop(window);
-        if !work.remaining.is_empty() {
+        if !work.part.full() {
             return Ok(false);
         }
         self.commit(lease).await
@@ -228,8 +270,6 @@ impl Session<'_> {
                 part: work.part.expected,
             },
         };
-        // 补完继承的前缀后，后半片仍在盘上。若在校验或提交时断线，下一来源直接重试提交。
-        work.remaining = unit.range.end..unit.range.end;
         match self
             .task
             .h
@@ -238,9 +278,22 @@ impl Session<'_> {
         {
             Ok(()) => {}
             Err(Error::NotVerified) => {
-                // 只补一次上一轮留下的前缀。本轮独自下载仍校验失败时，整片重新领取。
-                work.remaining = std::mem::take(&mut work.inherited);
-                if work.remaining.is_empty() {
+                crate::ed2k::diagnostics::record(
+                    Some(self.task.id()),
+                    "verify_failed",
+                    true,
+                    format_args!(
+                        "source={} piece={} retry_inherited={}",
+                        self.peer.source.serial(),
+                        work.part.index,
+                        !work.inherited.is_empty()
+                    ),
+                );
+                let span = self.task.file.span(work.part.index);
+                if !Arc::get_mut(&mut work.part)
+                    .ok_or(Wire)?
+                    .retry(std::mem::take(&mut work.inherited), span)
+                {
                     return Err(Ed2kError::Integrity(work.part.index as u16));
                 }
                 work.lease = Some(lease);
@@ -304,7 +357,8 @@ impl Session<'_> {
                 }
             };
             let until = if self.stage == Stage::Queue
-                || (self.stage == Stage::Active && self.pending.is_none())
+                || (self.stage == Stage::Active
+                    && self.work.as_ref().is_none_or(|w| w.pending.is_empty()))
                 || (self.stage == Stage::Serving && *self.uploading.borrow())
             {
                 deadline

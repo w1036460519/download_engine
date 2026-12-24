@@ -393,3 +393,31 @@ async fn blocking_the_task_stalls_all_pieces_and_unblocking_uses_the_same_reques
     s.check_file(&f);
     f.close().await;
 }
+
+#[tokio::test]
+async fn retry_after_overrides_a_broken_piece_and_releases_other_requests() {
+    let f = open(tempfile::tempdir().unwrap()).await;
+    let s = FileServer::new(&f, 3).await;
+    let job = s.run(&f);
+    let [mut a, mut b, c] = s.batch().await;
+    a.send_prefix(17).await;
+    drop(a);
+    s.wait_piece(&f, 0, WINDOW + 17, WINDOW + 17).await;
+    b.socket
+        .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 4\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(3), job).await.unwrap().unwrap(),
+        Err(HttpError::RetryAfter {
+            status: 429,
+            delay: Duration::from_secs(4)
+        })
+    );
+    c.expect_closed().await;
+    assert_eq!(
+        f.h.snapshot(s.id).await.unwrap().task.recoverable,
+        (WINDOW + 17) as u64
+    );
+    f.close().await;
+}

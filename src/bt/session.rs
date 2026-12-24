@@ -7,7 +7,7 @@ use super::{
     extension::{self, Extensions},
     mse::{Mode, Negotiated},
     pex,
-    pieces::Piece,
+    pieces::Reservation,
     proof::Query,
     proof_upload, upload,
     wire::{Bits, Block, Event, Reader, frame},
@@ -22,7 +22,7 @@ use crate::{
 };
 use lifecycle::Cancelled;
 pub(super) use lifecycle::{Gate, Progress};
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::{Instant, sleep, sleep_until, timeout},
@@ -41,15 +41,6 @@ impl Clock {
             Self::Managed(_) => Instant::now() + idle,
         }
     }
-}
-
-/// 只登记在途请求。开始读正文时取走窗口，保留请求头供半帧暂停时发送 Cancel。
-struct Pending {
-    sent: Instant,
-    block: Block,
-    slot: usize, // 片内请求序号，在响应完整写入后才登记完成。
-    window: Option<RequestLease>,
-    deadline: Instant,
 }
 
 enum Plan {
@@ -94,9 +85,9 @@ struct Session<'a> {
     choked: bool,
     peer_choked: bool,
     requested: bool, // 每条连接只记录一次正文请求
-    /// 同一片内可并行请求，收到响应按位置移除，队首始终是最早未完成的请求。
-    pending: std::collections::VecDeque<Pending>,
-    piece: Option<Piece>,
+    // 每个连接独立选片，未领取前不持有请求窗口。
+    cursor: usize,
+    piece: Option<Arc<Reservation>>,
     /// 根据响应速度加性增长、慢响应减半，仍受全局窗口约束。
     depth: usize,
 }
@@ -171,7 +162,7 @@ pub(super) async fn run(
         peer_choked: true,
         requested: false,
         piece: None,
-        pending: Default::default(),
+        cursor: 0,
         depth: 2,
     };
     super::bt_log!(
@@ -233,6 +224,22 @@ impl Task {
 }
 
 impl Session<'_> {
+    fn pending_count(&self) -> usize {
+        self.piece.as_ref().map_or(0, |p| p.pending_count())
+    }
+
+    fn position(&self, block: Block) -> Option<usize> {
+        self.piece.as_ref()?.requests().position(|b| b == block)
+    }
+
+    // 仅在写盘和校验过程中临时共享凭证，返回后由连接独占修改。
+    fn piece_mut(&mut self) -> Result<&mut Reservation> {
+        self.piece
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .ok_or(BtError::Wire)
+    }
+
     fn blocked(&self, direction: crate::Direction) -> bool {
         self.task.blocked(self.link.source, direction)
     }
@@ -368,24 +375,25 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// 在当前片内补充请求。发送位置由 Piece 记录，与响应返回的先后无关。
+    /// 在当前片内补充请求。发送位置由本次领取的游标记录，与响应返回的先后无关。
     async fn plan(&mut self) -> Result<Option<Plan>> {
         if self.parked
             || self.gate.changed()
             || self.link.direction != Download
             || self.asking.is_some()
-            || self.pending.len() >= self.depth
+            || self.pending_count() >= self.depth
         {
             return Ok(None);
         }
         let blocked = self.blocked(Download);
         if blocked {
-            if !self.pending.is_empty() {
+            if self.pending_count() != 0 {
                 return Ok(None);
             }
             self.piece = None;
         }
-        let want = !blocked && (self.piece.is_some() || self.task.interested(&self.remote));
+        let want =
+            !blocked && (self.piece.is_some() || self.task.interested(&self.remote, self.cursor));
         if self.interested != want {
             self.control(frame(if want { 2 } else { 3 }, &[])).await?;
             self.interested = want;
@@ -394,13 +402,13 @@ impl Session<'_> {
             return Ok(None);
         }
         if self.piece.is_none() {
-            self.piece = self.task.claim(&self.remote);
+            self.piece = self.task.claim(&self.remote, &mut self.cursor);
         }
-        let Some(piece) = self.piece.as_mut() else {
+        let Some(piece) = self.piece.as_ref() else {
             return Ok(None);
         };
-        let Some(range) = piece.next() else {
-            return if self.pending.is_empty() {
+        let Some(range) = piece.next(self.task.h.max_request_bytes()) else {
+            return if self.pending_count() == 0 {
                 Ok(Some(Plan::Verify(piece.unit()?)))
             } else {
                 Ok(None)
@@ -411,7 +419,7 @@ impl Session<'_> {
         if self.swarm == Swarm::V2
             && let Some(query) = piece.proof.needed(meta, block)?
         {
-            if !self.pending.is_empty() {
+            if self.pending_count() != 0 {
                 return Ok(None);
             }
             self.send(
@@ -438,11 +446,13 @@ impl Session<'_> {
         if let Some((query, _)) = self.asking.take() {
             self.cancelled.proof = Some(query);
         }
-        if !self.pending.is_empty() {
+        if let Some(piece) = &self.piece
+            && piece.pending_count() != 0
+        {
             self.cancelled.blocks.clear();
-            for pending in self.pending.drain(..) {
-                self.cancelled.blocks.push(pending.block);
-                frames.extend(pending.block.header(8));
+            for block in piece.requests() {
+                self.cancelled.blocks.push(block);
+                frames.extend(block.header(8));
             }
         }
         self.piece = None;
@@ -487,7 +497,7 @@ impl Session<'_> {
     async fn next(&mut self, reader: &mut Reader) -> Result<Event> {
         let task = self.task;
         // 对端请求已排队时，允许它等待本机的上传名额、窗口和令牌。
-        // 反向下载已有请求时仍由该请求的截止时间约束首帧，控制帧不会延长它。
+        // 下载有在途数据时按整片的最后进度计时，控制帧不会延长期限。
         let upload = self.uploads.last_pending();
         let idle = self.config.idle_timeout;
         let expired = async move {
@@ -511,7 +521,6 @@ impl Session<'_> {
             let channel = self.link.main.clone();
             let disk = self.config.disk;
             let deadline = self.clock.deadline(idle);
-            let request_timeout = idle.min(std::time::Duration::from_secs(30));
             let progress = self.progress;
             let reserve = async {
                 let Some(plan) = plan else {
@@ -538,11 +547,12 @@ impl Session<'_> {
                 let window = lease.reserve(disk, span, deadline).await?;
                 Ok(Prepared::Request(b, window))
             };
-            // 只有已经发出的请求计入对端等待。控制消息不能延长该期限。
+            // 申请本地窗口时不计对端超时。所有在途请求共享一个分片停滞期限。
             let until = self
-                .pending
-                .front()
-                .map(|p| p.deadline)
+                .piece
+                .as_ref()
+                .and_then(|p| p.stall_deadline(idle))
+                .map(|at| at.min(deadline))
                 .or(self.asking.map(|(_, until)| until));
             let up = self.link.up.clone();
             let upload_stopped = async {
@@ -561,6 +571,11 @@ impl Session<'_> {
                 }
                 state=self.gate.next()=> self.gate_changed(state?).await?,
                 _ = async{if let Some(at)=until {sleep_until(at).await}}, if until.is_some() => {
+                    if let Some(p) = &self.piece {
+                        crate::diagnostics::bt(self.task.id,"piece_timeout",true,format_args!("piece={} inflight={} elapsed_ms={}",p.index,p.pending_count(),p.started_at.elapsed().as_millis()));
+                        super::bt_log!("piece.timeout task={} piece={} pending={} elapsed_ms={}",
+                            self.task.id.1, p.index, p.pending_count(), p.started_at.elapsed().as_millis());
+                    }
                     // 反向上传可能仍持有写锁。超时即将关闭连接时，不能再等半帧写完才收回下载窗口。
                     if self.uploads.last_pending().is_none() {
                         self.cancel().await?;
@@ -602,14 +617,7 @@ impl Session<'_> {
                         self.requested = true;
                         super::bt_log!("peer.first_request task={} piece={}", self.task.id.1, block.index);
                     }
-                    let slot = self.piece.as_mut().ok_or(BtError::Wire)?.advance(block.length);
-                    self.pending.push_back(Pending {
-                        sent: Instant::now(),
-                        block,
-                        slot,
-                        window: Some(window),
-                        deadline: deadline.min(Instant::now()+request_timeout),
-                    });
+                    self.piece_mut()?.sent(block, window);
                 }
             }
         }
@@ -647,21 +655,18 @@ impl Session<'_> {
     }
 
     async fn receive(&mut self, block: Block, reader: &mut Reader) -> Result<bool> {
-        let Some(index) = self.pending.iter().position(|p| p.block == block) else {
+        let Some(index) = self.position(block) else {
             if self.cancelled.take(block) {
                 return self.discard(reader, block.length as usize).await;
             }
             return Err(BtError::Wire);
         };
-        let pending = &mut self.pending[index];
-        let response = pending.sent.elapsed();
-        let slot = pending.slot;
-        let window = pending.window.take().ok_or(BtError::Wire)?;
+        let (response, window) = self.piece_mut()?.response(index)?;
         let lease = window.owner().clone();
         let mut left = block.length as usize;
         let result = self.read_body(reader, window, &mut left).await;
         if left == 0 {
-            self.pending.remove(index);
+            self.piece_mut()?.remove_request(index);
         }
         let local_wait = match result {
             Ok(wait) => wait,
@@ -680,22 +685,22 @@ impl Session<'_> {
         };
 
         // 半帧、写盘失败或任务撤销都不会走到这里。已收字节数不能替代整块完成标识。
-        let piece = self.piece.as_mut().ok_or(BtError::Wire)?;
-        piece.written(slot, self.mode == Mode::Plain);
+        let plain = self.mode == Mode::Plain;
+        self.piece_mut()?
+            .written(block.begin..block.begin + block.length, plain)?;
         if response < Duration::from_secs(1) {
             self.depth = (self.depth + 1).min(32);
         } else if response > Duration::from_secs(3) {
             self.depth = (self.depth / 2).max(1);
         }
-        if !self.pending.is_empty() {
-            // 等令牌和写盘期间无法继续读取下一帧，不能把本地等待算作远端停滞。
-            for p in &mut self.pending {
-                p.deadline += local_wait;
-                p.sent += local_wait;
-            }
+        let limit = self.task.h.max_request_bytes();
+        let piece = self.piece_mut()?;
+        if piece.pending_count() != 0 {
+            // 本地令牌和写盘等待只从响应速度统计中扣除。
+            piece.exclude_local_wait(local_wait);
             return Ok(false);
         }
-        if piece.next().is_some() {
+        if piece.next(limit).is_some() {
             // 收到 choke 后仍接收先前请求对应的块，随后把未完成的片让给其他对端。
             if self.choked {
                 self.piece = None;
@@ -746,7 +751,7 @@ impl Session<'_> {
                     (window, buf) = self
                         .task
                         .h
-                        .write_chunk(window, buf, n, piece.reservation.clone())
+                        .write_chunk(window, buf, n, piece.clone())
                         .await?;
                 }
                 Err(_) if window.owner().is_cancelled() => return Err(BtError::Cancelled),
@@ -765,14 +770,22 @@ impl Session<'_> {
         let result = self
             .task
             .h
-            .verify_holding(&lease, unit, piece.reservation.clone())
+            .verify_holding(&lease, unit, piece.clone())
             .await;
         drop(verifying);
         match result {
             Ok(()) => {}
             Err(Error::NotVerified) => {
-                if !piece.retry_inherited() {
-                    piece.discard_blocks();
+                let owned = Arc::get_mut(&mut piece).ok_or(BtError::Wire)?;
+                let retry = owned.retry_inherited();
+                crate::diagnostics::bt(
+                    self.task.id,
+                    "verify_failed",
+                    true,
+                    format_args!("piece={} retry_inherited={retry}", owned.index),
+                );
+                if !retry {
+                    owned.reset();
                     return Err(BtError::Integrity(piece.index));
                 }
                 // 保留当前连接和它已写完的块。继承标识已清空，不会再次补同一批块。
@@ -782,7 +795,7 @@ impl Session<'_> {
                 return Ok(false);
             }
             Err(Error::HashConflict) => {
-                piece.discard_blocks();
+                Arc::get_mut(&mut piece).ok_or(BtError::Wire)?.reset();
                 return Err(BtError::HashConflict(piece.index));
             }
             Err(error) => return Err(error.into()),
@@ -828,7 +841,7 @@ impl Session<'_> {
         self.publish(true).await?;
         loop {
             match self.next(reader).await? {
-                Event::Eof if !self.pending.is_empty() || self.asking.is_some() => {
+                Event::Eof if self.pending_count() != 0 || self.asking.is_some() => {
                     return Err(BtError::Io(io::ErrorKind::UnexpectedEof));
                 }
                 Event::Eof => return Ok(()),
@@ -839,7 +852,7 @@ impl Session<'_> {
                     // v2 被阻塞时在途请求仍需等 piece 或 reject，不能把匹配的迟到响应当作未请求的数据。
                     if stop
                         && (self.swarm == Swarm::V1
-                            || (self.asking.is_none() && self.pending.is_empty()))
+                            || (self.asking.is_none() && self.pending_count() == 0))
                     {
                         self.cancel().await?;
                     }
@@ -879,26 +892,19 @@ impl Session<'_> {
                     if self.asking.take().map(|(q, _)| q) != Some(query) {
                         return Err(BtError::Wire);
                     }
-                    self.piece
-                        .as_mut()
-                        .ok_or(BtError::Wire)?
-                        .proof
-                        .accept(query, nodes)?;
+                    self.piece_mut()?.proof.accept(query, nodes)?;
                     if self.choked {
                         self.piece = None;
                     }
                 }
                 Event::Reject(block) => {
-                    if !self.pending.iter().any(|p| p.block == block) && self.cancelled.take(block)
-                    {
-                        continue;
-                    }
-                    let i = self
-                        .pending
-                        .iter()
-                        .position(|p| p.block == block)
-                        .ok_or(BtError::Wire)?;
-                    self.pending.remove(i);
+                    let Some(i) = self.position(block) else {
+                        if self.cancelled.take(block) {
+                            continue;
+                        }
+                        return Err(BtError::Wire);
+                    };
+                    self.piece_mut()?.remove_request(i);
                     self.cancel().await?;
                     self.depth = 1;
                     self.remote.clear(block.index);

@@ -141,6 +141,17 @@ impl<'a> Plan<'a> {
                 },
             )
         });
+        let resumed: u64 = layout.pieces.iter().map(|p| p.next - p.start).sum();
+        crate::diagnostics::http(
+            self.job.id,
+            "ranges",
+            false,
+            format_args!(
+                "total={} pieces={} resumed_bytes={resumed}",
+                self.total,
+                layout.pieces.len()
+            ),
+        );
         self.job
             .h
             .prepare_http(
@@ -166,6 +177,12 @@ impl<'a> Plan<'a> {
             Reply::Done => Ok(Some(lease)),
             Reply::Restart => Ok(None),
             Reply::Replace(lane, body) => {
+                crate::diagnostics::http(
+                    self.job.id,
+                    "fallback",
+                    true,
+                    format_args!("reason=FullResponse"),
+                );
                 let (channel, mut wire) = *lane;
                 // pipeline 已经释放其他连接。prepare_http 会等最后一次在途写入结束。
                 tokio::select! {
@@ -226,6 +243,19 @@ impl<'a> Plan<'a> {
                 }
                 Err(e @ (HttpError::Kernel(_) | HttpError::Cancelled)) => return Err(e),
                 Err(e) => {
+                    crate::diagnostics::http(
+                        self.job.id,
+                        "range_failed",
+                        true,
+                        format_args!(
+                            "piece={index} offset={} end={} reason={e:?}",
+                            piece.next, piece.end
+                        ),
+                    );
+                    // 服务器要求等待时立即停止本轮。外层会刷盘，不能让早先的断流覆盖重试期限。
+                    if matches!(e, HttpError::RetryAfter { .. }) {
+                        return Err(e);
+                    }
                     error.get_or_insert(e);
                 }
             }

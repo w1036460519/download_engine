@@ -18,6 +18,7 @@ use tokio::{
 };
 
 struct Entry {
+    id: TaskId,
     source: Source,
     events: crate::task::TaskEvents,
     status: watch::Sender<HttpState>,
@@ -27,8 +28,9 @@ struct Entry {
 }
 
 impl Entry {
-    fn new(source: Source, events: crate::task::TaskEvents) -> Self {
+    fn new(id: TaskId, source: Source, events: crate::task::TaskEvents) -> Self {
         Self {
+            id,
             source,
             events,
             status: watch::channel(HttpState::Queued).0,
@@ -51,6 +53,63 @@ impl Entry {
             *old = state;
             changed
         }) {
+            use crate::diagnostics::http;
+            match state {
+                HttpState::Waiting { until, reason } => {
+                    let ms = until.saturating_duration_since(Instant::now()).as_millis();
+                    if let HttpError::RetryAfter { status, delay } = reason {
+                        http(
+                            self.id,
+                            "http_retry",
+                            true,
+                            format_args!(
+                                "retries={} retry_ms={ms} status={status} server_ms={}",
+                                self.retries,
+                                delay.as_millis()
+                            ),
+                        );
+                    } else if matches!(
+                        reason,
+                        HttpError::Network(NetworkError::RetryAt(_) | NetworkError::Capacity)
+                            | HttpError::Kernel(Error::Busy | Error::Blocked | Error::Draining)
+                            | HttpError::Io(std::io::ErrorKind::WouldBlock)
+                    ) {
+                        http(self.id, "http_wait", false, format_args!("retry_ms={ms}"));
+                    } else {
+                        http(
+                            self.id,
+                            "http_retry",
+                            true,
+                            format_args!(
+                                "retries={} retry_ms={ms} reason={reason:?}",
+                                self.retries
+                            ),
+                        );
+                    }
+                }
+                HttpState::Failed(HttpError::RetryAfter { status, delay }) => http(
+                    self.id,
+                    "task_failed",
+                    true,
+                    format_args!(
+                        "retries={} status={status} server_ms={}",
+                        self.retries,
+                        delay.as_millis()
+                    ),
+                ),
+                HttpState::Failed(reason) => http(
+                    self.id,
+                    "task_failed",
+                    true,
+                    format_args!("retries={} reason={reason:?}", self.retries),
+                ),
+                _ => http(
+                    self.id,
+                    "state",
+                    false,
+                    format_args!("state={state:?} retries={}", self.retries),
+                ),
+            }
             self.events.publish();
         }
     }
@@ -102,7 +161,7 @@ struct Dispatcher {
 
 impl Dispatcher {
     // 每一项只读内存中的登记表和 watch，不对控制器发起额外的逐任务请求。
-    fn status(&self, id: TaskId, view: crate::controller::TaskView) -> TaskStatus {
+    fn status(&self, id: TaskId, mut view: crate::controller::TaskView) -> TaskStatus {
         let driver = match view.task.protocol {
             Protocol::Http if view.task.download == Download::Completed => {
                 DriverState::Http(HttpState::Completed)
@@ -121,6 +180,22 @@ impl Dispatcher {
                 Ed2kTask::state,
             )),
         };
+        // 驱动进入等待或失败时立即停止展示速率，控制器仍会结算最后一段正文。
+        if !matches!(
+            driver,
+            DriverState::Http(HttpState::Running)
+                | DriverState::Bt(BtState::Downloading)
+                | DriverState::Ed2k(Ed2kState::Downloading)
+        ) {
+            view.rates.download_rate = 0;
+        }
+        if !matches!(
+            driver,
+            DriverState::Bt(BtState::Downloading | BtState::Seeding)
+                | DriverState::Ed2k(Ed2kState::Downloading | Ed2kState::Sharing)
+        ) {
+            view.rates.upload_rate = 0;
+        }
         TaskStatus { id, view, driver }
     }
 
@@ -145,7 +220,7 @@ impl Dispatcher {
         let disk = source.disk;
         let job = self.jobs.entry(id).or_insert_with(|| {
             self.h.events.publish();
-            Entry::new(source, self.h.events.clone())
+            Entry::new(id, source, self.h.events.clone())
         });
         if job.source.disk != disk {
             return Err(Error::Conflict.into());
@@ -161,6 +236,12 @@ impl Dispatcher {
         if !matches!(*job.status.borrow(), HttpState::Failed(_)) {
             return Err(Error::Conflict.into());
         }
+        crate::diagnostics::http(
+            id,
+            "manual_retry",
+            false,
+            format_args!("retries={}", job.retries),
+        );
         job.retries = 0;
         job.wait = None;
         job.frozen = None;
@@ -389,6 +470,7 @@ mod tests {
     #[test]
     fn offline_and_pause_freeze_one_pending_timer_and_never_wake_early() {
         let mut entry = Entry::new(
+            crate::TaskId(1, 1),
             Source {
                 url: "https://example.invalid/".into(),
                 disk: DiskId(1),

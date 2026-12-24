@@ -321,3 +321,34 @@ async fn truncated_or_overlapping_data_never_becomes_recoverable() {
     );
     f.close().await;
 }
+
+#[tokio::test]
+async fn out_of_order_middle_block_survives_disconnect() {
+    let f = Fixture::new().await;
+    let bytes = vec![7; 2 * BLOCK_SIZE + 4];
+    let root = digest(&bytes);
+    let t = f.small(&bytes).await;
+    let block = BLOCK_SIZE as u32;
+    let (mut s, job) = start(&t, root).await;
+    for (a, b) in [(0, block), (block, 2 * block), (2 * block, 2 * block + 4)] {
+        assert_eq!(read(&mut s).await.2, ranges(root, a, b));
+    }
+    s.write_all(&response(root, block, &bytes[BLOCK_SIZE..2 * BLOCK_SIZE]))
+        .await
+        .unwrap();
+    drop(s);
+    assert!(job.await.unwrap().is_err());
+    let (mut s, job) = start(&t, root).await;
+    assert_eq!(read(&mut s).await.2, ranges(root, 0, block));
+    assert_eq!(read(&mut s).await.2, ranges(root, 2 * block, 2 * block + 4));
+    s.write_all(&response(root, 2 * block, &bytes[2 * BLOCK_SIZE..]))
+        .await
+        .unwrap();
+    s.write_all(&response(root, 0, &bytes[..BLOCK_SIZE]))
+        .await
+        .unwrap();
+    assert_eq!(read(&mut s).await.1, 0x56);
+    job.await.unwrap().unwrap();
+    assert_eq!(f.bytes(), bytes);
+    f.close().await;
+}

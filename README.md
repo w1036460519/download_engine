@@ -38,7 +38,7 @@ cargo test --locked
 - **添加**　Flutter 向 `POST /v1/tasks/add` 发送 `link` 和绝对目录 `directory`。本地种子先预览，确认时提交请求摘要、指纹、保存目录和文件选择。Rust 保存[任务输入](native/src/api/tasks/input.rs)、用户意图与实际路径，Flutter 不另存来源或添加、删除待办。
 - **重复添加**　BT 按完整的 v1 或 v2 InfoHash 识别相同内容。同一保存目录且已有清单时保留任务号、进度、选片和暂停意图。导入种子补齐尚无清单的磁链时换实例。更换目录时保留旧输出，用新实例建档并复核可复用的交界片。公开磁链不能覆盖私有种子。HTTP 与 ED2K 沿用来源及目标位置判重。重复添加只合并明确提交的设置。
 - **恢复**　启动时加载已提交的任务快照，待调度时再检查输出并恢复驱动。启用 `start_offline` 时先等待宿主允许上线。重启无需再提交链接或种子，进程退出前尚未完成的命令不会被重放。
-- **刷新**　收到 SSE 的 `ready` 或 `changed` 后用 `POST /v1/tasks/changes` 读取变化。首次或游标失效时使用 `POST /v1/tasks/list`，增量只查询变动实例的 `POST /v1/tasks/inspect`。返回对象就更新，成功返回 `null` 才移除。Rust 在实际变化后合并 100 毫秒内的信号，空闲时 Flutter 不轮询。
+- **刷新**　收到 SSE 的 `ready` 或 `changed` 后用 `POST /v1/tasks/changes` 读取变化。首次或游标失效时使用 `POST /v1/tasks/list`，增量只查询变动实例的 `POST /v1/tasks/inspect`。返回对象就更新，成功返回 `null` 才移除。管理操作的变更立即通知，进度首次合并 100 毫秒，连续变化约每 500 毫秒通知一次。空闲时 Flutter 不轮询。
 - **命令**　`POST /v1/commands` 单次请求等待最终回执。失败时 `code` 非零。`Resume` 完成表示允许调度，远端传输在后台继续。`POST /v1/operations` 仅供诊断。
 - **删除**　先停止作业并排空资源。`Remove` 保留用户文件，`Purge` 按登记的清单清理受管输出和自建空目录。两者都清理该实例的内部跨文件片缓存与恢复数据，保留共享 BT 元数据及用户种子原件。换目录建档有独立的缓存复用规则。
 
@@ -83,7 +83,7 @@ cargo test --locked
 | B4 | [x] | B1、N1 | MSE/PE 入站与出站。允许、强制、禁用策略分别测试，普通握手、MSE 后明文及 RC4 与参考客户端互通。握手超时有限重试，强制模式禁止回退。每条连接只统计一次协商结果 |
 | B5 | [x] | B2–B4 | v1/v2/混合磁力、元数据、Tracker、DHT、标准 PEX、µTP 与隐私限制。纯 btmh 从零开始找源到做种，v2 寻址截断值不得替代完整身份。私有资源不经公共发现或自有会合 |
 | E2 | [x] | E1、N1 | Server、Kad2 来源查找和发布、SX、TCP/UDP 回调、队列重询、Buddy、混淆和可选 SecureIdent v1。分别关闭 Server 和 Kad2 验证独立找源。测试双 Low ID 失败的明确信息 |
-| E2.1 | [x] | E1、N1 | ED2K Server 共享直连、登录、状态、保活与重拨。验证零 ID、退避、控制预算、暂停和网络授权撤销 |
+| E2.1 | [x] | E1、N1 | ED2K Server 全局直连、登录、状态、保活与重拨。验证零 ID、退避、控制预算、暂停和网络授权撤销 |
 | E2.2 | [x] | E2.1 | 已登录 Server 的 TCP 查源和文件发布，按任务授权、按文件去重。验证限频、重连、部分文件、大文件和过期来源隔离 |
 | E2.3.1 | [x] | E2.1、N1 | Kad2 IPv4 UDP 节点、引导、路由表和迭代节点查找。验证无 Server 引导、控制预算、候选验证、暂停与换网 |
 | E2.3.2 | [x] | E2.3.1、E2.2 | Kad2 直连来源查询、发布和有界索引。验证实际入站握手、来源授权、限频、撤销和关闭 Server 后的独立下载 |
@@ -176,7 +176,7 @@ pub async fn start_http(
 - 创建任务前先解析期望路径的父目录。相同规范化地址和期望路径复用原任务，重复添加不会解除暂停或重置失败次数。不同地址分别创建任务，重名时编号，用 `runtime.http_output(id)` 取得实际路径。重复绑定同一任务时必须沿用本次运行的磁盘编号。
 - 驱动尚未绑定的任务可能处于 `AwaitingSource`。Rust 管理层读取已保存的 URL，调用 `runtime.restore_http(id, url, disk)` 核对地址与实例，保留暂停意图。已完成的 HTTP 任务无需再次绑定，未再调度时保留原进度，即使本地文件已删除。任务库不保存本轮重试次数、定时器和临时失败。
 - [调度循环](src/runtime/dispatch.rs)在管理变更、网络变化、驱动结束和退避到期时重新判断。优先级高的任务先启动，同优先级按创建顺序。并发受 `http_jobs` 和下载名额上限约束，实际传输仍要申请网络、窗口和正文额度。显式禁止时不启动新工作。由 `runtime.set_online(false)` 报告离线，恢复在线后自动重调度。暂停、离线和禁止期间冻结待重试的剩余时间。
-- 只有 GET 的暂时故障进入有限重试，包括连接失败、中断、超时和 HTTP 408、429、500、502、503、504。`max_retries` 不包含首次请求，零表示不自动重试故障。资源暂缺和网络路径冷却不扣次数。退避从 `initial_delay` 开始逐次翻倍，最多 `max_delay`。有效的 `Retry-After` 指定更长等待时按其执行，超过上限则保留错误并停止。每次尝试有独立总时限。显式 `retry_http(id)` 只允许重新启动失败任务，不能跳过正在等待的退避。
+- 只有 GET 的暂时故障进入有限重试，包括连接失败、中断、超时和 HTTP 408、429、500、502、503、504。`max_retries` 不包含首次请求，零表示不自动重试故障。资源暂缺和网络路径冷却不扣次数。退避从 `initial_delay` 开始逐次翻倍，最多 `max_delay`。并行分片收到 `Retry-After` 后停止本轮并同步已有进度，之前其他片的断流不会覆盖该响应。有效的 `Retry-After` 指定更长等待时按其执行，超过上限则保留错误并停止。每次尝试有独立总时限。显式 `retry_http(id)` 只允许重新启动失败任务，不能跳过正在等待的退避。
 - 续传仍核对远端表示及断点范围。地址策略、证书、无效区间、存储错误与永久拒绝均不自动重试。回归见 [HTTP 运行时](tests/http/runtime.rs)、[HTTP/2](tests/http/multiplex.rs) 和[上游记录](docs/upstream-regressions.md#a121-http-自动调度与恢复)。
 
 ## A1.2.2 BT 应用运行时
@@ -234,7 +234,7 @@ pub async fn start_ed2k(
 | 配置或入口 | 行为 |
 | --- | --- |
 | `connection`、`allow`、`direct` | 传入本机身份、监听端口、磁盘和 Peer 策略。最多指定 256 个直连地址，实际使用时仍复核地址。只传空列表也可通过已授权的发现服务下载 |
-| `server`、`kad` | 按任务选择启用的渠道。引擎内共用同一个 `Arc<Ed2kServer>` 和同一个 `Arc<Ed2kKad>`，同一服务的本机身份、端口和混淆能力须一致。任务单独登记查源与发布。可以用 `task.server_state()` 查看登录、Low ID 和重试原因 |
+| `server`、`kad` | 按任务选择启用的渠道。启用 Server 的任务复用同一个 `Arc<Ed2kServer>`。运行时统一登录、保活和重拨，任务调用 `Server::discover` 登记查源。相同文件合并查询，各任务按自己的策略筛选 Peer。Kad 节点仍共用同一个 `Arc<Ed2kKad>`，本机身份、端口和混淆能力须一致。可以用 `task.server_state()` 查看登录、Low ID 和重试原因 |
 | `exchange`、`udp_reask` | 显式启用同文件来源交换或断线后的 UDP 队列重询。保留排位不会自动获得重拨权。TCP 仍连接时沿用会话重询，断线后核实当前来源、排位时钟和 UDP 授权。UDP 超时后按 TCP 时钟重试 |
 | `incoming` | 可选的下载回连交付函数。发出 Server 或 Kad 请求后才向宿主要一条未读 Hello 的 TCP 连接。Kad 需要已有可达性证据。不同回调路径独立退避。与共享监听二选一，两者都未配置时跳过下载回调 |
 | [`runtime.listen_ed2k(listener, config.clone()).await`](src/runtime/inbound.rs) | 在添加或恢复任务之前注册，监听端口须与通告端口一致。同一配置实例共享 TCP 端口。先核对本轮 Server 或 Kad 回连邀请，普通连接按首个文件请求匹配唯一的下载或分享任务。只有匹配的回连能用预留名额建立会话 |
@@ -243,7 +243,8 @@ pub async fn start_ed2k(
 - 用 `Management` 提交暂停、继续、删除、修改限速和分享策略。通过 `task.state()`、`task.wait_for(...)`、`runtime.ed2k_state(id)` 观察驱动。下载阶段的实际连接与排位可查 `task.peers()` 和 `task.queue_positions()`。单条路径出错可查 `task.last_error()`，其他有效路径仍可推进。
 - 驱动处于 `AwaitingSource` 时，Rust 管理层从实例输入取得链接和请求路径，调用 `restore_ed2k(id, link, output, config)` 核对原编号、路径和布局。实际调度时检查输出。任务已删除或路径冲突时拒绝恢复。保留暂停意图与分享策略。
 - `Sharing` 表示完成后仍可分享，默认不限时长或倍率。达到分享目标或停止分享后进入 `Completed`。下载过程中也可以分享已验证且获准的片。观察者释放不会停止任务。使用共享监听时仍需宿主提供绑定好的套接字并配置正的入站额度。`runtime.shutdown()` 关闭监听并回收在途连接。
-- 见[调度循环](src/runtime/edonkey/driver.rs)、[来源与回调](src/runtime/edonkey/peers.rs)、[共享服务](src/runtime/edonkey/services.rs)、[应用回环与重启](tests/ed2k/runtime.rs)及[上游问题复核](docs/upstream-regressions.md#a123-ed2k-查源与回调调度)。
+- 同一运行时最多推进 10 个 ED2K 下载任务，查源和等待远端排队计入这 10 个名额。后续任务处于 `Queued`。暂停、离线、阻塞、移除或转入分享后归还名额。实际传输仍受引擎下载和网络预算约束。
+- 见[调度循环](src/runtime/edonkey/driver.rs)、[来源与回调](src/runtime/edonkey/peers.rs)、[任务服务](src/runtime/edonkey/services.rs)、[应用回环与重启](tests/ed2k/runtime.rs)及[上游问题复核](docs/upstream-regressions.md#a123-ed2k-查源与回调调度)。
 
 ## A1.2.4 三协议应用调度
 
@@ -545,20 +546,20 @@ B5 勾选范围为本机协议验收。应用层调度、持久化发现开关�
 1. [Link::parse](src/ed2k/link.rs) 解析文件链接，校验转义、文件大小、MD4、可选的 `p=` 哈希集和 `h=` 提示。输入上限 2 MiB，单文件上限 256 GiB。文件名只供展示，`sources` 中的 IP 和端口只供上层筛选。每个任务本轮至多保留 256 个来源提示，内核不会自动拨号。AICH 局部修复留给 M3。
 2. 与 HTTP、BT 共用持久化的 `EngineHandle`。用 [link.add(&handle, output, paused)](src/ed2k/task.rs) 指定已批准的绝对输出路径。规范化链接的摘要和请求路径共同决定任务，文件大小与哈希用于校验内容。原生管理层重启后按实例恢复输入和授权，保留暂停状态与分享策略。已保存的哈希集可独立恢复。空文件或只缺完成回执时调用 `task.finish_if_ready()`。
 3. 通过 [ed2k::Config](src/ed2k/mod.rs) 指定本机用户哈希、TCP 端口、可选的预期对端哈希、磁盘编号、空闲超时、Peer TCP 混淆策略和压缩开关。对已批准的地址调用 [task.connect(address, config, deadline)](src/ed2k/connect.rs)，未完成的任务发起下载，已完成的任务提供分享。用 `task.accept(stream, config, deadline)` 接管已筛选的入站连接，提供当前任务的上传。BT 和 ED2K 共用[直连准入](src/network/direct.rs)。[握手](src/ed2k/hello.rs) 核对用户哈希并协商能力，用户哈希不能证明身份。截止时间使用 Tokio 单调时钟，覆盖整场会话。断线重试由上层安排。
-4. [文件协商](src/ed2k/session/control.rs) 按文件名、分片状态、缺失的哈希集和上传队列推进。通过 `task.peers()` 查询连接阶段和远端排队名次。远端排队期间不占下载名额或数据窗口。每个对端最多有一个在途块，每个实际数据片同时只有一个下载方负责。单块最多 180 KiB。[上传队列](src/ed2k/upload.rs) 报告初始名次，受共享调度器控制。每条请求可含三个互不重叠的区间，每个对端最多缓存九个待处理区间。停止分享后隐藏分片状态。只有已验证且仍获授权的片可读。
-5. 每片 9,728,000 字节。非空文件恰好整除时，空片 MD4 参与哈希集校验，下载只请求实际数据。哈希集必须与文件根相符。换来源时，[会话](src/ed2k/session.rs) 在内存中交接已完整写入的连续 Block，未收完的块重新请求。[存储层](src/storage/managed.rs) 写后复核分片 MD4。若校验失败且继承过数据，当前来源只补下继承的前缀一次。仍失败就重新领取整片。只有整片校验成功才发布重启可用的断点。上传已恢复的片时只读取请求区间。边界处理对照 [aMule 3.2.0 文件哈希实现](https://github.com/amule-org/amule/blob/3.2.0/src/KnownFile.cpp#L339-L367)。
+4. [文件协商](src/ed2k/session/control.rs) 按文件名、分片状态、缺失的哈希集和上传队列推进。通过 `task.peers()` 查询连接阶段和远端排队名次。远端排队期间不占下载名额或数据窗口。每个对端获准下载后最多有三个在途块，允许乱序返回，每个实际数据片同时只有一个下载方负责。单块最多 180 KiB。[上传队列](src/ed2k/upload.rs) 报告初始名次，受共享调度器控制。每条请求可含三个互不重叠的区间，每个对端最多缓存九个待处理区间。停止分享后隐藏分片状态。只有已验证且仍获授权的片可读。
+5. 每片 9,728,000 字节。非空文件恰好整除时，空片 MD4 参与哈希集校验，下载只请求实际数据。哈希集必须与文件根相符。换来源时，[会话](src/ed2k/session.rs) 通过任务中的 Piece 交接未写完的区间，保留已成功写盘的非连续数据，未收完的块重新请求。[存储层](src/storage/managed.rs) 写后复核分片 MD4。若校验失败且继承过数据，当前来源只补下继承的区间一次。仍失败就重新领取整片。只有整片校验成功才发布重启可用的断点。上传已恢复的片时只读取请求区间。边界处理对照 [aMule 3.2.0 文件哈希实现](https://github.com/amule-org/amule/blob/3.2.0/src/KnownFile.cpp#L339-L367)。
 6. [块传输](src/ed2k/block.rs) 支持 32 位和 64 位偏移、分帧正文及 zlib 压缩。通过共享限速器按实际传输的正文计量上传、下载及分享倍率，解压范围受请求窗口约束。压缩输出需要额外窗口，空间不足或压缩无收益时发送原文。本地排队和令牌等待受总截止时间约束。帧头走控制消息预算，普通控制帧载荷上限 64 KiB，哈希集帧载荷上限 1 MiB。控制预算的单条上限要容纳整个哈希集和帧头，共 `24 + 16 × 哈希数` 字节。
 
 线格式核对了 aMule 3.2.0 的 [TCP 操作码](https://github.com/amule-org/amule/blob/3.2.0/src/include/protocol/ed2k/Client2Client/TCP.h#L26-L97)、[握手能力](https://github.com/amule-org/amule/blob/3.2.0/src/BaseClient.cpp#L1268-L1330)及[请求与压缩块处理](https://github.com/amule-org/amule/blob/3.2.0/src/DownloadClient.cpp#L746-L915)。E1 限于指定对端的直接 TCP 传输。Server、Kad2、来源交换、回调、队列重询、混淆和安全识别归入 E2。
 
 ## E2.1 ED2K Server 连接
 
-1. 使用 [server::Client::start(&handle, settings)](src/ed2k/server/mod.rs) 显式启动。每个引擎最多登记一个驱动。提供与 Peer 握手一致的用户哈希、对外 TCP 端口、1 到 64 个 IPv4 地址和同步地址检查函数 `allow`。按给定顺序去重并在每次拨号前复核。只支持直连 TCP，强制代理时拒绝启动。启用前应明确批准目标，明文登录会发送本机用户标识及端口。 如需混淆传输或自定义登录能力，请用 [E2.7.2 的启动接口](#e272-ed2k-server-混淆与扩展查源)。
+1. 使用 [server::Client::start(&handle, settings)](src/ed2k/server/mod.rs) 显式启动。每个引擎只有一个 Server 驱动。使用运行时托管查源时无需手动启动。提供与 Peer 握手一致的用户哈希、对外 TCP 端口、1 到 64 个 IPv4 地址和同步地址检查函数 `allow`。按给定顺序去重并在每次拨号前复核。只支持直连 TCP，强制代理时拒绝启动。启用前应明确批准目标，明文登录会发送本机用户标识及端口。 如需混淆传输或自定义登录能力，请用 [E2.7.2 的启动接口](#e272-ed2k-server-混淆与扩展查源)。
 2. [网络管理器](src/network/server.rs) 按实际目标地址检查全局连接、单 IP、并发拨号、每秒拨号和回调预留。一次登录只占一个物理名额，`usage().ed2k_server` 表示已计入 `dialing` 或 `connected`。退避或暂停时归还名额。Server 不占文件的下载、上传、磁盘及正文窗口。
 3. 用 `client.snapshot()` 读取快照或用 `let mut updates = client.subscribe()` 建立订阅，循环调用 `updates.next().await` 接收最新状态。只有 `Online` 提供本次登录的连接编号、High ID 或 Low ID、服务器声明的能力和最近报告的用户数、文件数。重连不继承 ID 和统计。服务器下发的端口、列表、回调或欢迎语不能更改下一次拨号目标。
 4. [登录和保活](src/ed2k/server/wire.rs) 使用共享控制预算。当前登录包 69 字节，最短 ID 回复 10 字节。任一方向未配置或无法容纳最小报文时在本地等待。接收完整控制帧时单条预算须覆盖 6 字节头和实际线载荷，压缩前后载荷各限 64 KiB。可将 `keep_alive` 设为至少一分钟的空闲间隔，或用 `None` 关闭。保活仅发送文件数为零的报文，不公布文件信息。
 5. [驱动](src/ed2k/server/driver.rs) 将 TCP 建连和登录限制在 `timeout`、`attempt_timeout` 的较小值内。收到首字节后整帧也受此时限约束。失败后立即尝试其他已批准且可用的地址。每个地址独立计时，登录失败或短连接断开后每次增加 15 秒，最长 5 分钟。在线满一分钟后才清除短连接的连续失败记录。
-6. 单任务暂停、删除或停止分享保留共享连接。全局或 ED2K 暂停会撤销拨号、登录和在线连接，等待释放后再确认。所有相关暂停解除后自动重新登录。离线、换网、代理变化或关闭 P2P 会结束整个驱动，调用方须重新批准并启动。显式调用 `client.shutdown().await` 可只停 Server 并等待释放。释放最后一个客户端句柄也会请求停止。
+6. 单任务暂停或移除不会关闭共享连接。最后一个任务移除后，运行时仍保留登录，后续任务可直接复用。全局或 ED2K 暂停会撤销拨号、登录和在线连接，等待释放后再确认。所有相关暂停解除后自动重新登录。离线、换网、代理变化或关闭 P2P 会结束整个驱动，运行时会在任务恢复后按配置重新登记，手动启动的客户端需由调用方重建。显式调用 `client.shutdown().await` 可只停 Server 并等待释放。释放最后一个客户端句柄也会请求停止。
 
 [报文](tests/ed2k/server.rs)、[计时](tests/ed2k/server/timing.rs)和[管理](tests/ed2k/server/management.rs)使用本机回环 TCP 与独立组帧验收。[上游复核](docs/upstream-regressions.md#e21-ed2k-server-连接)记录已验证的故障顺序。此阶段不自动查询来源、发布共享文件、监听验证回连或处理 Low ID 回调。没有连接公网服务器，独立客户端互通留给 T2。
 

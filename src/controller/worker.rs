@@ -183,8 +183,12 @@ impl Worker {
         });
         let result = loop {
             let deadline = self.deadline;
+            let sample = self.metrics.deadline();
             let inbound = self.network.admission_deadline();
             tokio::select! {
+                _ = async { if let Some(at) = sample { tokio::time::sleep_until(at).await; } }, if sample.is_some() => {
+                    if let Err(error) = self.metrics.tick(&self.engine) { break Err(error); }
+                }
                 _=async{if let Some(at)=inbound{tokio::time::sleep_until(at).await;}},if inbound.is_some()=>self.network.expire_admissions(),
                 _ = async { if let Some(at)=deadline { tokio::time::sleep_until(at).await; } }, if deadline.is_some() => {
                     self.refresh_service();
@@ -225,7 +229,7 @@ impl Worker {
             if let Err(error) = self.advance_commands().await {
                 break Err(error);
             }
-            while let Some(id) = self.scheduler.dispatch(&mut self.engine) {
+            while let Some(id) = self.scheduler.dispatch(&mut self.engine, &mut self.metrics) {
                 if let Err(error) = self.prepare_task(id).await {
                     self.scheduler.fail_waiters(id, error);
                 }
@@ -244,10 +248,7 @@ impl Worker {
         }
         // 事务失败后内存可能已领先于数据库。此时不能再用内存覆盖可靠状态。
         let result = if result.is_ok() {
-            match self.drain_pending().await {
-                Ok(()) => self.flush().await,
-                Err(error) => Err(error),
-            }
+            self.flush_before_exit().await
         } else {
             result
         };
@@ -559,11 +560,12 @@ impl Worker {
                     self.engine.finish_managed(&lease.run, end)?;
                     self.refresh_service();
                     let state = self.saved(lease.run.task_id())?;
-                    self.metrics.sample(&self.engine, state.id)?;
+                    self.metrics.refresh(&self.engine, state.id)?;
                     self.database(Change::State(Target::Task(state.id)), move |db| {
                         db.save(&[state])
                     })
                     .await?;
+                    self.flush_metrics().await?;
                     self.engine.events.publish();
                     Ok(())
                 }
@@ -725,12 +727,13 @@ impl Worker {
                 let id = lease.run.task_id();
                 let result = async {
                     self.engine.complete(&lease.run)?;
-                    self.metrics.sample(&self.engine, id)?;
+                    self.metrics.refresh(&self.engine, id)?;
                     self.refresh_service();
                     if self.store.is_some() {
                         let task = self.saved(id)?;
                         self.database(Change::State(Target::Task(id)), move |db| db.save(&[task]))
                             .await?;
+                        self.flush_metrics().await?;
                     }
                     self.engine.events.publish();
                     Ok(())

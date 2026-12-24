@@ -24,11 +24,11 @@ pub(crate) use progress::RestoredUnits;
 
 use crate::{
     Error, Protocol, SharePolicy, TaskId, TaskKey,
-    controller::{OperationId, Outcome, Slots},
+    controller::{OperationId, Outcome, Slots, TaskMetrics},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -192,6 +192,8 @@ pub(crate) struct Recovery {
     pub settings: Settings,
     pub limits: Vec<(crate::Scope, crate::controller::SavedLimit)>,
     pub tasks: Vec<RecoveredTask>,
+    /// 只在启动时恢复统计。重新调度或改选文件时保留当前会话的采样状态。
+    pub metrics: HashMap<TaskId, TaskMetrics>,
 }
 
 pub(crate) struct Commit {

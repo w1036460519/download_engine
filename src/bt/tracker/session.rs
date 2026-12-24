@@ -646,6 +646,8 @@ impl Session {
                 site.next = now;
             }
         }
+        let report_result =
+            stats.requests == 0 || stats.state != state || stats.peers != peers.len();
         stats.requests += 1;
         stats.next_at_ms = (retry != Some(Retry::Never)).then(|| {
             health::wall_ms()
@@ -664,6 +666,20 @@ impl Session {
             peers.len()
         );
         drop(sample);
+        // 只保留站点编号，避免 Tracker 地址里的访问令牌进入宿主日志。
+        if r.event != Event::Stopped && report_result {
+            crate::diagnostics::bt(
+                self.owner.id(),
+                "tracker",
+                failure.is_some(),
+                format_args!(
+                    "tracker={} state={state:?} peers={} elapsed_ms={}",
+                    i + 1,
+                    peers.len(),
+                    r.elapsed.as_millis()
+                ),
+            );
+        }
         if self.owner.private() {
             if failure.is_none() {
                 self.active = Some(i);

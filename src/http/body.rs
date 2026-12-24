@@ -28,6 +28,12 @@ impl Client {
             (Some(total), Some(evidence)) if total > 0 => Some(HttpLayout::new(total, 1, evidence)),
             _ => None,
         };
+        crate::diagnostics::http(
+            job.id,
+            "full",
+            false,
+            format_args!("total={:?} resumable={}", body.total, layout.is_some()),
+        );
         let span = Span {
             index: 0,
             start: 0,

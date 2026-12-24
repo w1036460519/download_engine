@@ -7,9 +7,11 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 const CAPACITY: usize = 4096;
+const MERGE_DELAY: Duration = Duration::from_millis(100);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,28 +42,39 @@ impl Changes {
         })
     }
 
-    // 管理、驱动、连接和流量共用合并窗口。纯套接字变化也能唤醒宿主。
-    // 没有事件时不启动计时器，不扫描任务。重新连接的宿主先以自己的游标补齐变化。
+    // 写盘也会触发驱动事件，所以与连接、正文和速率变化一起限频。
+    // 首次变化短暂合并，连续变化按固定期限发送，空闲时不启动计时器。
     pub(super) fn subscribe(&self, mut io: watch::Receiver<()>) -> watch::Receiver<()> {
         let mut driver = self.driver.clone();
         driver.borrow_and_update();
         let mut manager = self.wake.subscribe();
         let (tx, rx) = watch::channel(());
         tokio::spawn(async move {
+            let mut next_progress = Instant::now();
             loop {
-                tokio::select! {
-                    result=manager.changed() => if result.is_err() {break;},
-                    result=driver.changed() => if result.is_err() {break;},
-                    result=io.changed() => if result.is_err() {break;},
-                    _=tx.closed() => break,
+                let event = tokio::select! {
+                    result = manager.changed() => result.map(|_| true),
+                    result = driver.changed() => result.map(|_| false),
+                    result = io.changed() => result.map(|_| false),
+                    _ = tx.closed() => break,
+                };
+                let Ok(command) = event else { break };
+                if !command {
+                    // 暂停、继续、添加和删除等操作可提前结束等待，一并发布已累积的变化。
+                    let deadline = next_progress.max(Instant::now() + MERGE_DELAY);
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => {}
+                        result = manager.changed() => if result.is_err() {break;},
+                        _ = tx.closed() => break,
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
                 manager.borrow_and_update();
                 driver.borrow_and_update();
                 io.borrow_and_update();
                 if tx.send(()).is_err() {
                     break;
                 }
+                next_progress = Instant::now() + PROGRESS_INTERVAL;
             }
         });
         rx
@@ -179,6 +192,51 @@ impl Service {
 mod tests {
     use super::*;
 
+    async fn next_event(events: &mut watch::Receiver<()>) {
+        tokio::time::timeout(Duration::from_secs(2), events.changed())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn writes_and_traffic_share_one_window_and_deliver_the_last_change() {
+        let (driver, rx) = watch::channel(());
+        let feed = Changes::new(rx).unwrap();
+        let (io, rx) = watch::channel(());
+        let mut events = feed.subscribe(rx);
+        let start = Instant::now();
+        driver.send(()).unwrap();
+        next_event(&mut events).await;
+        // 模拟已发送进度之后的多次写盘，以及断流时最后一次速率归零。
+        driver.send(()).unwrap();
+        io.send(()).unwrap();
+        next_event(&mut events).await;
+        assert!(start.elapsed() >= PROGRESS_INTERVAL);
+        assert!(!events.has_changed().unwrap());
+    }
+
+    #[tokio::test]
+    async fn commands_wake_a_pending_progress_notification() {
+        let (driver, rx) = watch::channel(());
+        let mut feed = Changes::new(rx).unwrap();
+        let (io, rx) = watch::channel(());
+        let mut events = feed.subscribe(rx);
+        let id: TaskId = serde_json::from_value(json!([1, 42])).unwrap();
+        feed.notify(id);
+        next_event(&mut events).await;
+        let first = feed.read(None);
+        driver.send(()).unwrap();
+        tokio::task::yield_now().await;
+        io.send(()).unwrap();
+        feed.notify(id);
+        tokio::time::timeout(PROGRESS_INTERVAL / 2, events.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(feed.read(first["cursor"].as_str())["task_ids"], json!([id]));
+    }
+
     #[tokio::test]
     async fn io_without_driver_changes_wakes_and_only_marks_changed_instances() {
         let (_tx, driver) = watch::channel(());
@@ -189,10 +247,7 @@ mod tests {
         let first = feed.read(None);
         let cursor = first["cursor"].as_str();
         io.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), events.changed())
-            .await
-            .unwrap()
-            .unwrap();
+        next_event(&mut events).await;
         assert!(!feed.driver.has_changed().unwrap());
         feed.update(None, Some(HashSet::new()));
         assert_eq!(feed.read(cursor)["task_ids"], json!([]));

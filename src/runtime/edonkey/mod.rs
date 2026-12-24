@@ -97,7 +97,6 @@ pub enum Ed2kState {
 pub(super) struct Status {
     state: Ed2kState,
     last_error: Option<Ed2kError>,
-    client: Weak<server::Client>,
     server: Weak<server::Tracking>,
     kad: Weak<kad::Tracking>,
 }
@@ -135,7 +134,11 @@ impl Ed2kTask {
     }
     /// 实时登录状态，含本机 High/Low ID 以及登录失败后的重试时刻。
     pub fn server_state(&self) -> Option<server::State> {
-        self.status.borrow().client.upgrade().map(|c| c.snapshot())
+        self.status
+            .borrow()
+            .server
+            .upgrade()
+            .map(|t| t.server_state())
     }
     pub async fn wait_for(
         &mut self,
@@ -337,7 +340,6 @@ impl Registry {
                     let (publish, status) = watch::channel(Status {
                         state: Ed2kState::Queued,
                         last_error: None,
-                        client: Weak::new(),
                         server: Weak::new(),
                         kad: Weak::new(),
                     });
