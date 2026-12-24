@@ -21,6 +21,8 @@ jobs:
         with:
           persist-credentials: false
       - &python
+        # 自托管 Mac 已安装 Python 3.11+，无需向 /Users/runner 写入工具缓存。
+        if: runner.environment != 'self-hosted'
         uses: actions/setup-python@v7
         with:
           python-version: '3.x'
@@ -60,7 +62,7 @@ jobs:
           cargo -V
       - name: Compile and package native library
         if: runner.os != 'Windows'
-        run: python -B scripts/build_native.py ${{ matrix.name }}
+        run: python3 -B scripts/build_native.py ${{ matrix.name }}
       - name: Compile and package with MSVC
         if: runner.os == 'Windows'
         shell: cmd
