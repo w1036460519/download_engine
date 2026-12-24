@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import build_native
-from platforms import PLATFORMS
+from platforms import PLATFORMS, build_targets
 
 
 class PlatformTest(unittest.TestCase):
@@ -81,6 +81,17 @@ class PlatformTest(unittest.TestCase):
         self.assertEqual(len(names), len(PLATFORMS))
         self.assertTrue(names.isdisjoint(f"download-{p.name}.{p.extension}" for p in PLATFORMS))
         self.assertIn("download-kernel-macos-universal.dylib", names)
+
+    def test_debug_targets_and_release_guard(self):
+        self.assertEqual(build_targets("all", True), PLATFORMS)
+        for name, count in (("macos", 1), ("ios", 2), ("windows", 2), ("linux", 2), ("android", 2)):
+            targets = build_targets(name, False)
+            self.assertEqual(len(targets), count)
+            self.assertTrue(all(t.name.startswith(name + "-") for t in targets))
+            with self.assertRaises(ValueError):
+                build_targets(name, True)
+        with self.assertRaises(ValueError):
+            build_targets("unknown", False)
 
     def test_workflow_generates_all_targets_without_inputs(self):
         script = Path(__file__).with_name("platforms.py")

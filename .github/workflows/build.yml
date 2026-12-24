@@ -1,7 +1,19 @@
 name: Build Download Kernel
+# Flutter 用运行标题区分调试构建与正式发布。
+run-name: Kernel ${{ inputs.publish && 'release' || 'debug' }} / ${{ inputs.target }}
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: 构建平台
+        type: choice
+        options: [all, macos, ios, android, linux, windows]
+        default: all
+      publish:
+        description: 发布正式版本（仅限 all）
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,6 +39,9 @@ jobs:
         with:
           python-version: '3.x'
       - id: plan
+        env:
+          BUILD_PLATFORM: ${{ inputs.target }}
+          PUBLISH: ${{ inputs.publish }}
         run: python -B scripts/platforms.py
 
   build:
@@ -80,6 +95,7 @@ jobs:
           overwrite: true
 
   release:
+    if: inputs.publish && inputs.target == 'all'
     needs: [prepare, build]
     concurrency:
       group: kernel-release-${{ needs.prepare.outputs.tag }}

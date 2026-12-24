@@ -33,16 +33,28 @@ PLATFORMS = (
 )
 
 
+def build_targets(platform, publish):
+    if publish and platform != "all":
+        raise ValueError("正式发布需要全部九个目标，请将构建平台选为 all")
+    if platform == "all":
+        return PLATFORMS
+    selected = tuple(p for p in PLATFORMS if p.name.split("-", 1)[0] == platform)
+    if not selected:
+        raise ValueError(f"不支持的构建平台 {platform}")
+    return selected
+
+
 if __name__ == "__main__":
     manifest = Path(__file__).resolve().parents[1] / "Cargo.toml"
     version = tomllib.loads(manifest.read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("版本号应为三个用点分隔的数字")
-    matrix = {"include": [dict(asdict(p), library=p.library) for p in PLATFORMS]}
+    selected = build_targets(os.getenv("BUILD_PLATFORM", "all"), os.getenv("PUBLISH") == "true")
+    matrix = {"include": [dict(asdict(p), library=p.library) for p in selected]}
     desktop = {"include": [row for row in matrix["include"]
                            if not row["name"].startswith(("ios-", "android-"))]}
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print("tag=kernel-v" + version, file=output)
         print("desktop=" + json.dumps(desktop, separators=(",", ":")), file=output)
         print("matrix=" + json.dumps(matrix, separators=(",", ":")), file=output)
-    print("构建平台　" + "、".join(p.name for p in PLATFORMS))
+    print("构建平台　" + "、".join(p.name for p in selected))
