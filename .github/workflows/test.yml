@@ -3,6 +3,19 @@ name: Test Download Kernel
 on:
   workflow_dispatch:
 
+  # 手动运行时只做测试。build.yml 传入目标平台时只编译并上传产物。
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      publish:
+        required: true
+        type: boolean
+    outputs:
+      tag:
+        value: ${{ jobs.prepare.outputs.tag }}
+
 permissions:
   contents: read
 
@@ -13,26 +26,38 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      desktop: ${{ steps.plan.outputs.desktop }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tag: ${{ steps.plan.outputs.tag }}
     steps:
       - &checkout
         uses: actions/checkout@v7
         with:
           persist-credentials: false
       - &python
+        # 自托管 Mac 已安装 Python 3.11+，无需向 /Users/runner 写入工具缓存。
+        if: runner.environment != 'self-hosted'
         uses: actions/setup-python@v7
         with:
           python-version: '3.x'
       - id: plan
+        env:
+          BUILD_PLATFORM: ${{ inputs.target || 'smoke' }}
+          PUBLISH: ${{ inputs.publish }}
         run: python -B scripts/platforms.py
 
-  check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+  build:
+    needs: prepare
+    name: ${{ inputs.target && 'Build' || 'Smoke' }} / ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      BUILD_ARGS: ${{ !inputs.target && '--smoke-only' || '' }}
+    timeout-minutes: 60
     steps:
       - *checkout
       - *python
-      - run: python -B -m unittest discover -s scripts
       - &cargo-cache
         uses: actions/cache@v6
         with:
@@ -44,35 +69,53 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-${{ runner.os }}-${{ runner.arch }}-
-      - run: rustup component add rustfmt clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked
-      - run: cargo test --workspace --locked
+      - name: Prepare stable Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup target add ${{ matrix.targets }}
+          rustc -Vv
+          cargo -V
+      - if: startsWith(matrix.name, 'linux-')
+        run: |
+          python3 -m pip install --upgrade cargo-zigbuild
+          cargo zigbuild --version
+          python3 -m ziglang version
+      - if: runner.os != 'Windows'
+        run: python3 -B scripts/build_native.py ${{ matrix.name }} $BUILD_ARGS
+      - name: Build with Visual Studio
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          pushd "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer" || exit /b 1
+          set "VCVARS="
+          for /f "delims=" %%I in ('vswhere.exe -latest -products * -find VC\Auxiliary\Build\vcvarsall.bat') do set "VCVARS=%%I"
+          popd
+          if not defined VCVARS exit /b 1
+          call "%VCVARS%" ${{ matrix.msvc }} || exit /b 1
+          echo MSVC %VCToolsVersion%, Windows SDK %WindowsSDKVersion%
+          python -B scripts/build_native.py ${{ matrix.name }} %BUILD_ARGS%
+      - uses: actions/upload-artifact@v7
+        if: inputs.target
+        with:
+          # 单个 tar.gz 直接上传，Artifact 名称即文件名。
+          name: ${{ matrix.library }}.tar.gz
+          path: target/package/${{ matrix.library }}.tar.gz
+          archive: false
+          retention-days: 3
+          if-no-files-found: error
+          overwrite: true
 
-  smoke:
-    needs: prepare
-    name: Smoke / ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.desktop) }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+  check:
+    if: ${{ !inputs.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - *checkout
       - *python
       - *cargo-cache
-      - name: Prepare Rust targets
-        run: |
-          rustup target add ${{ matrix.targets }}
-          rustup show active-toolchain
-          rustc -Vv
-          cargo -V
-      - name: Test native library
-        if: runner.os != 'Windows'
-        run: python -B scripts/build_native.py ${{ matrix.name }} --smoke-only
-      - name: Test native library with MSVC
-        if: runner.os == 'Windows'
-        shell: cmd
-        run: |
-          call scripts\prepare_msvc.cmd ${{ matrix.msvc }} || exit /b 1
-          python -B scripts/build_native.py ${{ matrix.name }} --smoke-only
+      - run: python -B -m unittest discover -s scripts
+      - run: rustup update stable --no-self-update
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked

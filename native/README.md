@@ -33,12 +33,16 @@ KERNEL_BT_ONLY=M01 KERNEL_BT_PUBLIC=default KERNEL_BT_SECONDS=100 DOWNLOAD_KERNE
 
 ## Actions
 
-- **Test Download Kernel** 手动运行 Python 单元测试、Rust 格式检查、Clippy、工作区测试和五个桌面目标的动态库冒烟测试，不上传产物。
+- **Test Download Kernel** 包含共用的只读编译步骤。手动运行时执行 Python 单元测试、Rust 格式检查、Clippy、工作区测试和五个桌面目标的动态库冒烟测试，不上传产物。
 - **Build Download Kernel** 只手动触发。默认构建 all（九个目标），也可只选一个平台。调试构建沿用优化编译，不创建 Tag 或 Release。Linux、Windows、Android 各分 ARM64 和 x64。macOS 与 iOS 模拟器分别为双架构通用库，iOS 真机为 ARM64。
 - 正式发布前更新 [Cargo.toml](../Cargo.toml) 中的 `workspace.package.version`，用 Cargo 同步并提交 `Cargo.lock`。发布完成后，Flutter 项目将 `.engine-version` 更新为对应的三段版本号。
 - 仅当选择 all 且勾选发布正式版本时才发布。Actions 临时产物保留 3 天。每份产物是一个压缩包，例如 `download-kernel-macos-universal.dylib.tar.gz`。正式版附件名为 `kernel-v0.1.2-macos-universal.tar.gz`，包内只有同名平台的原生库。
 - 两个工作流只缓存 Cargo 下载的依赖。构建不依赖测试结果，建议先测试同一提交。打包全部通过后，发布作业校验九个包，上传草稿并核对 SHA-256。失败可重跑同一提交，草稿附件会覆盖。已发布的版本不覆盖，其他提交遗留的草稿需要手动处理。
 - 只有发布作业具有写权限。同版本发布排队，`kernel-v*` 不修改 Latest 标记。
+- Actions 每次构建和冒烟测试都会更新 Rust stable，依赖仍按 `Cargo.lock` 锁定。平台工具优先使用 Runner 上已安装的最新稳定版。自动跟随 SDK 的最低部署版本可能会改变兼容范围，发布前请核对构建日志。
+- Apple 打包使用自托管 Mac，桌面冒烟测试使用 macos-latest。两者均使用 xcrun 当前选定的 Xcode。macOS、iOS 真机和模拟器分别读取 SDK 的最低部署版本。自托管 Mac 升级 Xcode 后用 `xcodebuild -version` 确认当前版本。
+- Android 优先使用 `ANDROID_NDK_LATEST_HOME`，本地也可设置 `ANDROID_NDK_HOME`。编译和链接使用所选 NDK 在 `meta/platforms.json` 声明的最低 API。
+- Linux x64 和 ARM64 统一以 glibc 2.17 为兼容基线。本地需先安装 binutils 和 `python3 -m pip install cargo-zigbuild`（包含 Zig），再运行对应的构建命令。脚本用 `readelf` 检查动态库的符号版本，超过上限时停止打包。宿主应用、内核和其他动态依赖仍需单独验证。
 - 本地从仓库根目录执行 `python3 -B scripts/build_native.py macos-universal`。需先安装对应 Rust targets 和 SDK。输出在 `target/package/`。桌面目标追加 `--smoke-only` 可单独实测动态库，跳过打包。iOS 包按每个目标架构链接最小 C 宿主，Android 包核对动态导出符号。移动包仍需真机或模拟器联测。
 - 在 Linux 或 macOS 上本地构建 Android 时，将 `ANDROID_NDK_HOME` 指向 NDK 版本目录，安装 `aarch64-linux-android` 和 `x86_64-linux-android` 两个 Rust 目标。分别运行 `python3 -B scripts/build_native.py android-arm64` 与 `python3 -B scripts/build_native.py android-x64`，生成的库可在 `target/package` 查看。
 - Windows 在对应架构的 [Visual Studio 开发人员命令提示符](https://learn.microsoft.com/zh-cn/cpp/build/building-on-the-command-line)中执行 `python -B scripts/build_native.py windows-x64` 或 `python -B scripts/build_native.py windows-arm64`。用 `where.exe link.exe` 确认首项位于 MSVC 工具目录。工作流通过 `vswhere.exe` 定位 `vcvarsall.bat`，在同一个 `cmd` 会话中初始化、检查链接器并构建，避免 Git Bash 选中 Git 自带的同名程序。

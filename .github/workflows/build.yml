@@ -22,91 +22,30 @@ env:
   PYTHONUTF8: '1'
 
 jobs:
-  prepare:
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-      tag: ${{ steps.plan.outputs.tag }}
-    steps:
-      - &checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - &python
-        # 自托管 Mac 已安装 Python 3.11+，无需向 /Users/runner 写入工具缓存。
-        if: runner.environment != 'self-hosted'
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.x'
-      - id: plan
-        env:
-          BUILD_PLATFORM: ${{ inputs.target }}
-          PUBLISH: ${{ inputs.publish }}
-        run: python -B scripts/platforms.py
-
   build:
-    needs: prepare
-    name: Build / ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
-    # Apple 目标交给自托管 Mac，离线时由 GitHub 排队等待。
-    runs-on: >-
-      ${{ matrix.os == 'macos-latest'
-          && fromJSON('["self-hosted","macOS","ARM64"]')
-          || matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - *checkout
-      - *python
-      - uses: actions/cache@v6
-        with:
-          # 只复用下载的依赖，每次用当前提交重新编译，避免跨 SDK 复用二进制文件。
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}-
-      - name: Prepare Rust targets
-        run: |
-          rustup target add ${{ matrix.targets }}
-          rustup show active-toolchain
-          rustc -Vv
-          cargo -V
-      - name: Compile and package native library
-        if: runner.os != 'Windows'
-        run: python3 -B scripts/build_native.py ${{ matrix.name }}
-      - name: Compile and package with MSVC
-        if: runner.os == 'Windows'
-        shell: cmd
-        run: |
-          call scripts\prepare_msvc.cmd ${{ matrix.msvc }} || exit /b 1
-          python -B scripts/build_native.py ${{ matrix.name }}
-      - uses: actions/upload-artifact@v7
-        with:
-          # 单个 tar.gz 直接上传，Artifact 名称即文件名。
-          name: ${{ matrix.library }}.tar.gz
-          path: target/package/${{ matrix.library }}.tar.gz
-          archive: false
-          retention-days: 3
-          if-no-files-found: error
-          overwrite: true
+    # 复用只读编译流程。只有下面的 release 作业能修改仓库。
+    uses: ./.github/workflows/test.yml
+    with:
+      target: ${{ inputs.target }}
+      publish: ${{ inputs.publish }}
 
   release:
     if: inputs.publish && inputs.target == 'all'
-    needs: [prepare, build]
+    needs: build
     concurrency:
-      group: kernel-release-${{ needs.prepare.outputs.tag }}
+      group: kernel-release-${{ needs.build.outputs.tag }}
       queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - *checkout
-      - *python
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
       - uses: actions/download-artifact@v8
         with:
           pattern: 'download-kernel-*.tar.gz'
@@ -116,5 +55,5 @@ jobs:
       - name: Publish all nine libraries
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
         run: python -B scripts/publish.py
