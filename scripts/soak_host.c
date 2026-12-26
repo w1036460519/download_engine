@@ -75,12 +75,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s\n", dlerror());
         return 1;
     }
-    int32_t (*start)(const char *) = dlsym(lib, "engine_start");
+    int32_t (*start)(void) = dlsym(lib, "engine_start");
     void (*stop)(void) = dlsym(lib, "engine_stop");
     /* The controller passes a temporary config by pipe, never via argv. */
     char config[65538];
     if (!start || !stop || !fgets(config, sizeof(config), stdin)) return 1;
-    int32_t port = start(config);
+    int32_t (*get_port)(void) = dlsym(lib, "engine_get_port");
+    if (!get_port || start() != 0) return 1;
+    int32_t port = get_port();
     printf("%" PRId32 "\n", port);
     fflush(stdout);
     if (port <= 0) return 1;

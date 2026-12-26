@@ -118,10 +118,15 @@ class PlatformTest(unittest.TestCase):
                 build_native, "build", return_value=library
             ), patch.object(subprocess, "run") as run:
                 build_native.package(platform, smoke_only=True)
-                run.assert_called_once_with(
+                self.assertEqual(run.call_count, 2)
+                run.assert_any_call(
                     [sys.executable, build_native.ROOT / "scripts/smoke_native.py", root / platform.library],
                     check=True,
                 )
+                devices = run.call_args_list[1]
+                self.assertEqual(devices.args[0], [sys.executable, build_native.ROOT / "scripts/test_native_devices.py"])
+                self.assertTrue(devices.kwargs["check"])
+                self.assertEqual(devices.kwargs["env"]["NATIVE_TEST_LIBRARY"], str(root / platform.library))
                 self.assertFalse(archive.exists())
                 run.reset_mock()
                 build_native.package(platform)

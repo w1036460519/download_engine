@@ -59,9 +59,19 @@ impl Service {
             selected,
         } = decode(body)?;
         let _guard = self.adding.lock().await;
+        self.reselect_locked(task_id, Some(expected), selected)
+            .await
+    }
+    pub(super) async fn reselect_locked(
+        &self,
+        task_id: TaskId,
+        revision: Option<OperationId>,
+        selected: Vec<usize>,
+    ) -> Result<Value, Error> {
         let (meta, directory, layout) =
             self.selection_source(task_id).await?.ok_or(Error::Stale)?;
-        if layout.layout_revision != expected {
+        let expected = layout.layout_revision;
+        if revision.is_some_and(|v| v != expected) {
             return Err(Error::Stale);
         }
         let flags = imports::selection_flags(&meta, &selected)?;

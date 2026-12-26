@@ -614,6 +614,9 @@ impl Worker {
                 .await;
                 let _ = reply.send(result);
             }
+            Message::MediaAvailable(id, path, offset, reply) => {
+                let _ = reply.send(self.engine.media_available(id, &path, offset));
+            }
             Message::BtOutputs(id, reply) => {
                 let _ = reply.send(super::BtOutputs::snapshot(&self.engine, id));
             }

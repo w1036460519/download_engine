@@ -54,7 +54,7 @@ async fn list_preserves_order_and_matches_detail_before_and_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let config = json!({
-        "auth_token": "0".repeat(64), "client_id":"states", "document_path":root,
+        "client_id":"states", "document_path":root,
         "loopback_only":true, "start_offline": true, "bt_port": 54666, "ed2k_port": 54662
     });
     let sources = [
@@ -65,27 +65,27 @@ async fn list_preserves_order_and_matches_detail_before_and_after_restart() {
     ];
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let (_, settings) = Settings::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+        let settings = Settings::local(&serde_json::to_vec(&config).unwrap()).unwrap();
         let service =
             std::sync::Arc::new(Service::open(settings, Default::default()).await.unwrap());
-        let session = service.route("GET", "/v1/session", &[]).await.unwrap();
+        let session = service.route("GET", "/session", &[]).await.unwrap();
         assert_eq!(session["kernel"]["task_states"], true);
         assert_eq!(session["online"], false);
         if ids.is_empty() {
             assert_eq!(
-                service.route("GET", "/v1/tasks", &[]).await.unwrap(),
+                service.route("GET", "/tasks", &[]).await.unwrap(),
                 json!([])
             );
             for source in &sources {
                 let body = serde_json::to_vec(&json!({"source":source,"paused":true})).unwrap();
-                let result = service.route("POST", "/v1/tasks/add", &body).await.unwrap();
+                let result = service.route("POST", "/tasks/add", &body).await.unwrap();
                 ids.push(result["task_id"].clone());
             }
         }
         // 首次添加会短暂经历 Queued，等待驱动确认暂停后再比较两个独立快照。
         let rows = timeout(Duration::from_secs(5), async {
             loop {
-                let list = service.route("GET", "/v1/tasks", &[]).await.unwrap();
+                let list = service.route("GET", "/tasks", &[]).await.unwrap();
                 let rows = list.as_array().unwrap();
                 assert_eq!(rows.len(), ids.len());
                 if rows.iter().all(|r| r["state"] == "Paused") {
@@ -101,10 +101,7 @@ async fn list_preserves_order_and_matches_detail_before_and_after_restart() {
             assert_eq!(row["view"]["task"]["paused"], true);
             assert_eq!(row.as_object().unwrap().len(), 3);
             let body = serde_json::to_vec(&json!({"task_id":id})).unwrap();
-            let detail = service
-                .route("POST", "/v1/tasks/detail", &body)
-                .await
-                .unwrap();
+            let detail = service.route("POST", "/tasks/detail", &body).await.unwrap();
             assert_eq!(row["state"], detail["state"]);
             assert_eq!(row["view"], detail["view"]);
         }

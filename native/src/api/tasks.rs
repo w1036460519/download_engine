@@ -69,6 +69,7 @@ impl Service {
         announce_after_complete: Option<bool>,
         input: Option<TaskInput>,
         replace: Option<TaskId>,
+        torrent: Option<Torrent>,
     ) -> Result<TaskId, Error> {
         let id = match source {
             Source::ImportedTorrent(request) => {
@@ -80,6 +81,7 @@ impl Service {
                         announce_after_complete,
                         input,
                         replace,
+                        torrent,
                     )
                     .await;
             }
@@ -228,7 +230,7 @@ impl Service {
         let id = task.id;
         let mut data = super::status::summary(task)?;
         data["connections"] = value(self.kernel.management().connections(id).await?)?;
-        // 与 /v1/traffic 的 Task 层同源。列表不读取流量，打开详情时也无需额外 HTTP 往返。
+        // 与 /traffic 的 Task 层同源。列表不读取流量，打开详情时也无需额外 HTTP 往返。
         let mut body = Value::Object(Default::default());
         body["download"] = value(self.kernel.task_transferred(id, Direction::Download))?;
         if task.view.task.protocol != Protocol::Http {

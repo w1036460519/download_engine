@@ -251,6 +251,7 @@ enum Message {
     FindImport(String, Reply<Option<TaskId>>),
     FindBtHash(crate::bt::catalog::Hashes, Reply<Option<TaskId>>),
     BtOutputs(TaskId, Reply<BtOutputs>),
+    MediaAvailable(TaskId, Arc<std::path::PathBuf>, u64, Reply<u64>),
     RestoreImport(
         TaskId,
         String,

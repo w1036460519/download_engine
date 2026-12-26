@@ -74,6 +74,17 @@ impl EngineHandle {
 }
 
 impl Management {
+    /// 从指定文件偏移开始的连续可读长度。HTTP 仅返回已写区间，BT 和 ED2K 仅返回已校验区间。
+    pub async fn media_available(
+        &self,
+        id: TaskId,
+        path: Arc<std::path::PathBuf>,
+        offset: u64,
+    ) -> Result<u64, Error> {
+        self.call(|tx| Message::MediaAvailable(id, path, offset, tx))
+            .await
+    }
+
     /// 只返回最小交换内容，不携带其他任务的 Tracker。调用者仍须核对所有声明及私有标识。
     pub async fn cached_metadata(&self, magnet: &Magnet) -> Result<Option<Arc<[u8]>>, Error> {
         let hashes = Hashes::from(magnet);

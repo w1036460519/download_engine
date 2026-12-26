@@ -46,8 +46,6 @@ pub struct Service {
     magnets: Arc<Mutex<HashMap<TaskId, BtTask>>>,
     // 每个待解析的实例最多有一个本地布局等待者。它不占用连接、下载或文件句柄。
     layouts: Mutex<LayoutJobs>,
-    // 仅缓存本次导入预览，后一次选择覆盖前一次，避免按路径永久保留大对象。
-    preview: Mutex<Option<download_kernel::bt::Torrent>>,
 }
 
 #[derive(Default)]
@@ -100,18 +98,27 @@ impl Service {
             sources,
             magnets: Arc::default(),
             layouts: Mutex::default(),
-            preview: Mutex::default(),
         };
         Ok(service)
     }
 
-    pub async fn handle(&self, method: &str, path: &str, body: &[u8]) -> Vec<u8> {
-        let mut response = match self.route(method, path, body).await {
+    pub async fn execute(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        torrent: Vec<u8>,
+        remote: bool,
+    ) -> Value {
+        let mut response = match self.dispatch(method, path, body, torrent).await {
             Ok(data) => json!({"code":0,"msg":"","data":data}),
             Err(error) => json!({"code":match error{Error::InvalidInput=>3,Error::Closed=>1,_=>5},
                 "msg":error.to_string(),"error":error,"data":null}),
         };
         // 异步写盘故障也随下一次已鉴权的请求送到宿主。诊断不影响业务结果。
+        if remote {
+            return response;
+        }
         let events = self.logs.storage.drain();
         if !events.is_empty() {
             response["storage_events"] = json!(events);
@@ -130,13 +137,36 @@ impl Service {
                 events.push(json!(event));
             }
         }
-        response.to_string().into_bytes()
+        response
     }
 
+    #[cfg(test)]
     async fn route(&self, method: &str, path: &str, body: &[u8]) -> Result<Value, Error> {
+        self.dispatch(method, path, body, vec![]).await
+    }
+    async fn dispatch(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        bytes: Vec<u8>,
+    ) -> Result<Value, Error> {
+        let torrent = if bytes.is_empty() {
+            None
+        } else {
+            if !matches!(path, "/tasks/add" | "/bt/preview") || bytes.len() > 16 * 1024 * 1024 {
+                return Err(Error::InvalidInput);
+            }
+            Some(
+                tokio::task::spawn_blocking(move || download_kernel::bt::Torrent::preview(&bytes))
+                    .await
+                    .map_err(|_| Error::Closed)?
+                    .map_err(|_| Error::InvalidInput)?,
+            )
+        };
         let m = self.kernel.management();
         match (method, path) {
-            ("GET", "/v1/session") => {
+            ("GET", "/session") => {
                 let policy = self.network_policy.lock().await;
                 let view = m.session().await?;
                 let utp = if !self.settings.bt_inbound {
@@ -193,7 +223,7 @@ impl Service {
                 session["inbound"]["bt_utp"] = json!(utp);
                 Ok(session)
             }
-            ("GET", "/v1/tasks") => self
+            ("GET", "/tasks") => self
                 .kernel
                 .task_list()
                 .await?
@@ -201,7 +231,7 @@ impl Service {
                 .map(status::summary)
                 .collect::<Result<Vec<_>, _>>()
                 .map(Value::Array),
-            ("POST", "/v1/tasks/owned") => {
+            ("POST", "/tasks/owned") => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Request {
@@ -225,23 +255,19 @@ impl Service {
                 .map_err(|_| Error::Closed)??;
                 value(m.owned_paths(paths).await?)
             }
-            ("POST", "/v1/tasks/add") => {
+            ("POST", "/tasks/add") => {
                 let _guard = self.adding.lock().await;
-                self.add(body).await
+                self.add(body, torrent).await
             }
-            ("POST", "/v1/tasks/lookup") => {
+            ("POST", "/tasks/lookup") => {
                 let _guard = self.adding.lock().await;
                 self.lookup(body).await
             }
-            ("POST", "/v1/tasks/changes") => self.changes(body).await,
-            ("POST", "/v1/tasks/list") => self.list_display().await,
-            ("POST", "/v1/tasks/inspect") => {
-                self.inspect(decode::<Task>(body)?.task_id, true).await
-            }
-            ("POST", "/v1/tasks/detail") => {
-                self.inspect(decode::<Task>(body)?.task_id, false).await
-            }
-            ("POST", "/v1/tasks/retry-http") => {
+            ("POST", "/tasks/changes") => self.changes(body).await,
+            ("POST", "/tasks/list") => self.list_display().await,
+            ("POST", "/tasks/inspect") => self.inspect(decode::<Task>(body)?.task_id, true).await,
+            ("POST", "/tasks/detail") => self.inspect(decode::<Task>(body)?.task_id, false).await,
+            ("POST", "/tasks/retry-http") => {
                 let task = decode::<Task>(body)?;
                 self.kernel
                     .retry_http(task.task_id)
@@ -249,14 +275,14 @@ impl Service {
                     .map_err(tasks::http_error)?;
                 Ok(Value::Null)
             }
-            ("POST", "/v1/bt/layout") => {
+            ("POST", "/bt/layout") => {
                 let _guard = self.adding.lock().await;
                 self.layout(body).await
             }
-            ("POST", "/v1/bt/preview") => self.preview(body).await,
-            ("POST", "/v1/bt/selection") => self.selection(decode::<Task>(body)?.task_id).await,
-            ("POST", "/v1/bt/selection/update") => self.change_selection(body).await,
-            ("POST", "/v1/bt/trackers/update") => {
+            ("POST", "/bt/preview") => Self::describe(torrent.ok_or(Error::InvalidInput)?),
+            ("POST", "/bt/selection") => self.selection(decode::<Task>(body)?.task_id).await,
+            ("POST", "/bt/selection/update") => self.change_selection(body).await,
+            ("POST", "/bt/trackers/update") => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct Update {
@@ -269,31 +295,31 @@ impl Service {
                 self.update_trackers(req.task_id, req.urls, req.announce_after_complete)
                     .await
             }
-            ("POST", "/v1/bt/trackers") => value(
+            ("POST", "/bt/trackers") => value(
                 self.kernel
                     .bt_trackers(decode::<Task>(body)?.task_id)
                     .await?,
             ),
-            ("POST", "/v1/bt/outputs") => value(m.bt_outputs(decode::<Task>(body)?.task_id).await?),
-            ("POST", "/v1/config/get") => self.config_get(body).await,
-            ("POST", "/v1/config/set") => self.config_set(body).await,
-            ("POST", "/v1/config/delete") => self.config_delete(body).await,
-            ("POST", "/v1/commands") => self.command(body).await,
-            ("POST", "/v1/operations") => {
+            ("POST", "/bt/outputs") => value(m.bt_outputs(decode::<Task>(body)?.task_id).await?),
+            ("POST", "/config/get") => self.config_get(body).await,
+            ("POST", "/config/set") => self.config_set(body).await,
+            ("POST", "/config/delete") => self.config_delete(body).await,
+            ("POST", "/commands") => self.command(body).await,
+            ("POST", "/operations") => {
                 #[derive(Deserialize)]
                 struct Lookup {
                     operation_id: OperationId,
                 }
                 receipt(m.operation(decode::<Lookup>(body)?.operation_id).await?)
             }
-            ("POST", "/v1/limits") => {
+            ("POST", "/limits") => {
                 #[derive(Deserialize)]
                 struct Query {
                     scope: Scope,
                 }
                 value(m.limit(decode::<Query>(body)?.scope).await?)
             }
-            ("POST", "/v1/traffic") => {
+            ("POST", "/traffic") => {
                 #[derive(Deserialize)]
                 struct Query {
                     task_id: TaskId,
@@ -302,7 +328,7 @@ impl Service {
                 let q: Query = decode(body)?;
                 value(m.traffic(q.task_id, q.direction, None).await?)
             }
-            ("POST", "/v1/online") => {
+            ("POST", "/online") => {
                 #[derive(Deserialize)]
                 struct Request {
                     online: bool,
@@ -323,10 +349,16 @@ impl Service {
                 self.kernel.set_online(online).await?;
                 Ok(Value::Null)
             }
-            ("POST", "/v1/network-changed") => {
+            ("POST", "/network-changed") => {
                 value(self.kernel.network_changed().map_err(|_| Error::Busy)?)
             }
             _ => Err(Error::Unsupported),
         }
+    }
+}
+
+impl Service {
+    pub async fn media_row(&self, id: TaskId) -> Option<Value> {
+        self.inspect(id, true).await.ok()
     }
 }

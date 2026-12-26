@@ -51,11 +51,10 @@ async fn download_magnet() -> Result<()> {
         return Err("没有可用的节点发现来源，请检查 DNS 或使用带 Tracker 的磁力链接".into());
     }
     let config = serde_json::json!({
-        "auth_token": "0".repeat(64), "client_id": "bt-manual", "document_path": dir,
+        "client_id": "bt-manual", "document_path": dir,
         "bt_port": 51413, "bt_inbound": true, "bt_bootstrap": nodes
     });
-    let (_, settings) =
-        Settings::parse(&serde_json::to_vec(&config)?).map_err(|_| "测试配置无效")?;
+    let settings = Settings::local(&serde_json::to_vec(&config)?).map_err(|_| "测试配置无效")?;
     let sources = Sources::new(&settings).map_err(|_| "创建 BT 配置失败")?;
     let cfg = sources.public.clone().ok_or("BT 未启用")?;
     let mut app = Runtime::open_trial(settings.runtime().map_err(|_| "初始化失败")?, &dir).await?;
@@ -184,10 +183,10 @@ async fn reopen_pending_magnet() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path().canonicalize()?;
     let config = serde_json::json!({
-        "auth_token": "0".repeat(64), "client_id": "bt-test", "document_path": dir,
+        "client_id": "bt-test", "document_path": dir,
         "bt_port": 51413, "loopback_only": true, "start_offline": true
     });
-    let (_, settings) = Settings::parse(&serde_json::to_vec(&config)?).unwrap();
+    let settings = Settings::local(&serde_json::to_vec(&config)?).unwrap();
     let magnet = Magnet::parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")?;
     let mut first = None;
     for _ in 0..2 {

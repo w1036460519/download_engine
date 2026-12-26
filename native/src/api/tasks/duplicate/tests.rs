@@ -6,16 +6,21 @@ use std::{fmt::Write, fs};
 
 async fn service(root: &Path) -> Service {
     let config = json!({
-        "auth_token": "0".repeat(64), "client_id":"duplicates", "document_path":root,
+        "client_id":"duplicates", "document_path":root,
         "loopback_only":true, "start_offline": true, "bt_port": 54666
     });
-    let (_, settings) = Settings::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+    let settings = Settings::local(&serde_json::to_vec(&config).unwrap()).unwrap();
     Service::open(settings, Default::default()).await.unwrap()
 }
 
 async fn add(app: &Service, source: Value) -> Result<Value, Error> {
     let data = serde_json::to_vec(&json!({"source":source,"paused": true})).unwrap();
-    app.route("POST", "/v1/tasks/add", &data).await
+    let bytes = if source["kind"] == "imported_torrent" {
+        fs::read(app.settings.document_path.join("fixture.torrent")).unwrap()
+    } else {
+        Vec::new()
+    };
+    app.dispatch("POST", "/tasks/add", &data, bytes).await
 }
 
 fn magnet(directory: &Path, hash: &str) -> Value {
@@ -41,9 +46,11 @@ async fn preview(app: &Service, directory: &Path, private: bool) -> (Value, Stri
         write!(hash, "{byte:02x}").unwrap();
     }
     let path = directory.join("fixture.torrent");
-    fs::write(&path, raw).unwrap();
-    let data = serde_json::to_vec(&json!({"torrent_path":path})).unwrap();
-    let meta = app.route("POST", "/v1/bt/preview", &data).await.unwrap();
+    fs::write(&path, &raw).unwrap();
+    let meta = app
+        .dispatch("POST", "/bt/preview", b"{}", raw)
+        .await
+        .unwrap();
     (
         json!({"kind":"imported_torrent","directory":directory,"name":"root","selected":[0],
         "fingerprint":meta["fingerprint"],"request":"1".repeat(64)}),
@@ -80,6 +87,16 @@ async fn imported_hash_matches_magnet_and_replacement_preserves_files_and_parts(
     let original = add(&app, source).await.unwrap();
     let file = original["outputs"][0].as_str().unwrap();
     fs::write(file, b"da").unwrap();
+    // 磁盘上已有内容不能代替 BT 的分片校验。
+    let old_id = serde_json::from_value(original["task_id"].clone()).unwrap();
+    assert_eq!(
+        app.kernel
+            .management()
+            .media_available(old_id, std::path::PathBuf::from(file).into(), 0)
+            .await
+            .unwrap(),
+        0
+    );
     let parts = root.join("application/.parts").join(&hash);
     fs::create_dir_all(&parts).unwrap();
     fs::write(parts.join("0"), b"data").unwrap();
@@ -94,6 +111,17 @@ async fn imported_hash_matches_magnet_and_replacement_preserves_files_and_parts(
     let id = serde_json::from_value(moved["task_id"].clone()).unwrap();
     let files = app.kernel.management().bt_outputs(id).await.unwrap();
     assert_eq!(files.verified_bytes, [Some(2), Some(2)]);
+    // 即使相邻文件共享同一校验片，读取也不能越过所选文件的末尾。
+    for path in files.outputs.iter().flatten() {
+        assert_eq!(
+            app.kernel
+                .management()
+                .media_available(id, path.clone().into(), 1)
+                .await
+                .unwrap(),
+            1
+        );
+    }
     assert_eq!(app.kernel.management().task_ids().await.unwrap().len(), 1);
     app.kernel.shutdown().await.unwrap();
 }

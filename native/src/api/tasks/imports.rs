@@ -17,7 +17,7 @@ pub(super) struct ImportRequest {
     pub(super) fingerprint: String,
     pub(super) directory: PathBuf,
     pub(super) name: String,
-    selected: Vec<usize>,
+    pub(super) selected: Vec<usize>,
 }
 
 pub(super) fn real_paths(torrent: &Torrent) -> Vec<Vec<String>> {
@@ -49,20 +49,11 @@ pub(super) fn selection_flags(meta: &Torrent, ids: &[usize]) -> Result<Vec<bool>
 }
 
 impl Service {
-    pub(in crate::api) async fn preview(&self, body: &[u8]) -> Result<Value, Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Request {
-            torrent_path: PathBuf,
-        }
-        let mut slot = self.preview.lock().await;
-        let meta = sources::preview_torrent(decode::<Request>(body)?.torrent_path).await?;
+    pub(in crate::api) fn describe(meta: Torrent) -> Result<Value, Error> {
         let mut list = Self::file_list(&meta, None)?;
         list["fingerprint"] = json!(meta.preview_fingerprint());
-        *slot = Some(meta);
         Ok(list)
     }
-
     pub(super) async fn attach_import(
         &self,
         r: ImportRequest,
@@ -71,6 +62,7 @@ impl Service {
         announce: Option<bool>,
         input: Option<download_kernel::controller::TaskInput>,
         replace: Option<TaskId>,
+        preview: Option<Torrent>,
     ) -> Result<TaskId, Error> {
         let m = self.kernel.management();
         let mut created = None;
@@ -81,11 +73,10 @@ impl Service {
             )
         } else {
             let mut meta = {
-                let mut preview = self.preview.lock().await;
                 if preview.as_ref().and_then(Torrent::preview_fingerprint) != Some(&r.fingerprint) {
                     return Err(Error::Conflict);
                 }
-                preview.take().ok_or(Error::Missing)?
+                preview.ok_or(Error::Missing)?
             };
             meta.confirm_preview(r.request.clone())?;
             let flags = selection_flags(&meta, &r.selected)?;

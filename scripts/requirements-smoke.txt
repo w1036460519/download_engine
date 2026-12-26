@@ -1,0 +1,2 @@
+protobuf>=7.36.2,<8
+websockets>=15,<17

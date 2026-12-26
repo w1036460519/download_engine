@@ -5,17 +5,33 @@ edition.workspace = true
 publish.workspace = true
 
 [lib]
-crate-type = ["cdylib", "staticlib"]
+crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
+download-protocol = { path = "../protocol" }
+axum = { version = "0.8", features = ["ws"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+futures-util = "0.3"
+iroh = { version = "1.7", optional = true }
+tower-http = { version = "0.6", features = ["fs"], optional = true }
 download-kernel = { path = ".." }
-download-loopback = { path = "../loopback" }
+
 getrandom = { version = "0.4", features = ["sys_rng"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util","fs","macros"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"
 
+
+[features]
+default = ["peers"]
+server = ["dep:tower-http", "tokio/signal"]
+peers = ["dep:iroh"]
+
+[[bin]]
+name = "download-engine"
+path = "src/main.rs"
+required-features = ["server"]

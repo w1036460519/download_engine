@@ -58,6 +58,8 @@ jobs:
     steps:
       - *checkout
       - *python
+      - if: ${{ !inputs.target }}
+        run: python3 -m pip install -r scripts/requirements-smoke.txt
       - &cargo-cache
         uses: actions/cache@v6
         with:
@@ -113,9 +115,11 @@ jobs:
       - *checkout
       - *python
       - *cargo-cache
-      - run: python -B -m unittest discover -s scripts
       - run: rustup update stable --no-self-update
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      - run: python -m pip install -r scripts/requirements-smoke.txt
+      - run: cargo build --locked -p download-kernel-native --features server --bin download-engine
+      - run: python -B -m unittest discover -s scripts

@@ -269,9 +269,9 @@ async fn observe(
 async fn probe(case: Case, nodes: &[SocketAddr], utp: bool, duration: Duration) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path().canonicalize()?;
-    let raw = json!({"auth_token":"0".repeat(64),"client_id":"bt-sample","document_path":dir,"bt_port":51413,
+    let raw = json!({"client_id":"bt-sample","document_path":dir,"bt_port":51413,
         "bt_inbound":false,"bt_bootstrap":nodes});
-    let (_, settings) = Settings::parse(&serde_json::to_vec(&raw)?).map_err(|_| "配置无效")?;
+    let settings = Settings::local(&serde_json::to_vec(&raw)?).map_err(|_| "配置无效")?;
     let cycle = env::var("KERNEL_BT_CYCLE").as_deref() == Ok("1");
     let phases = if cycle {
         &[Phase::Live, Phase::Reopen][..]

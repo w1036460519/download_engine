@@ -40,12 +40,13 @@ def launch(root, library, ed):
         udp = probes.enter_context(socket.socket(type=socket.SOCK_DGRAM))
         udp.bind(("127.0.0.1", bt_port))
     api.config = dict(document_path=str(root), client_id="soak", loopback_only=True,
-                      auth_token=secrets.token_hex(32), bt_port=bt_port, ed2k_port=ed_port,
+                      bt_port=bt_port, ed2k_port=ed_port,
                       bt_inbound=True, ed2k_inbound=True, ed2k_peers=[f"127.0.0.1:{ed}"])
     with subprocess.Popen([binary, library], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as host:
         try:
             api.port, = exchange(host, json.dumps(api.config).encode() + b"\n")
             api.assertGreater(api.port, 0)
+            api.call("engine/init", api.config)
             api.assertEqual(api.call("session")["kernel"]["api_version"], 5)
             api.assertTrue((root / "application" / "db" / "tasks.sqlite3").is_file())
             yield api, host

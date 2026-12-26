@@ -1,0 +1,20 @@
+# Build from the parent of download_app and download_engine, after flutter build web.
+FROM rust:bookworm AS build
+RUN apt-get update && apt-get install -y --no-install-recommends cmake clang pkg-config && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY download_engine/Cargo.toml download_engine/Cargo.lock ./
+COPY download_engine/src src
+COPY download_engine/native native
+COPY download_engine/protocol protocol
+COPY download_engine/loopback loopback
+COPY download_engine/windows-sparse windows-sparse
+RUN cargo build --locked --release -p download-kernel-native --features server --bin download-engine
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && mkdir /data /downloads && chown 10001:10001 /data /downloads
+COPY --from=build /src/target/release/download-engine /usr/local/bin/download-engine
+COPY download_app/build/web /srv/web
+ENV ENGINE_WEB=/srv/web ENGINE_DATA=/data ENGINE_BIND=0.0.0.0 ENGINE_HOST=127.0.0.1:8080
+USER 10001:10001
+EXPOSE 8080
+ENTRYPOINT ["download-engine"]

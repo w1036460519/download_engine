@@ -20,8 +20,6 @@ use std::{
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    // 直接解析宿主传入的单层对象。验证后移出令牌，服务只保存其余配置。
-    auth_token: String,
     pub client_id: String,
     pub document_path: PathBuf,
     #[serde(default = "default_jobs")]
@@ -54,14 +52,12 @@ fn default_jobs() -> NonZeroUsize {
 }
 
 impl Settings {
-    pub fn parse(bytes: &[u8]) -> Result<(String, Self), i32> {
+    pub fn local(bytes: &[u8]) -> Result<Self, i32> {
         if bytes.len() > 64 * 1024 || bytes.trim_ascii_start().first() != Some(&b'{') {
             return Err(-3);
         }
         let mut s: Self = serde_json::from_slice(bytes).map_err(|_| -3)?;
-        if s.auth_token.len() != 64
-            || !s.auth_token.bytes().all(|c| c.is_ascii_hexdigit())
-            || s.client_id.trim().is_empty()
+        if s.client_id.trim().is_empty()
             || s.client_id.len() > 256
             || !s.document_path.is_absolute()
             || !s
@@ -93,7 +89,7 @@ impl Settings {
             return Err(-3);
         }
         s.document_path = s.document_path.canonicalize().map_err(|_| -3)?;
-        Ok((std::mem::take(&mut s.auth_token), s))
+        Ok(s)
     }
 }
 
@@ -213,35 +209,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn rotation_keeps_the_token_out_of_saved_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let parse = |token: &str| {
-            let config = json!({
-                "client_id": "trial",
-                "document_path": dir.path(),
-                "auth_token": token,
-            });
-            Settings::parse(config.to_string().as_bytes()).unwrap()
-        };
-        let (first, a) = parse(&"a".repeat(64));
-        let (second, b) = parse(&"b".repeat(64));
-        assert_eq!(first, "a".repeat(64));
-        assert_eq!(second, "b".repeat(64));
-        assert!(a.auth_token.is_empty() && b.auth_token.is_empty());
-        assert!(a == b);
-    }
-
-    #[test]
     fn startup_rejects_unknown_fields_and_positional_arguments() {
         let dir = tempfile::tempdir().unwrap();
         let token = "a".repeat(64);
         let mut config = json!({
-            "client_id": "trial", "document_path": dir.path(), "auth_token": token,
+            "client_id": "trial", "document_path": dir.path(),
         });
-        for name in ["seed_ratio_limit", "dl_rate_limit", "proxy", "settings"] {
+        for name in [
+            "auth_token",
+            "seed_ratio_limit",
+            "dl_rate_limit",
+            "proxy",
+            "settings",
+        ] {
             config[name] = json!(0);
             assert!(matches!(
-                Settings::parse(config.to_string().as_bytes()),
+                Settings::local(config.to_string().as_bytes()),
                 Err(-3)
             ));
             config.as_object_mut().unwrap().remove(name);
@@ -261,7 +244,7 @@ mod tests {
             []
         ]);
         assert!(matches!(
-            Settings::parse(positional.to_string().as_bytes()),
+            Settings::local(positional.to_string().as_bytes()),
             Err(-3)
         ));
     }

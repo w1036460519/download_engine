@@ -1,0 +1,57 @@
+syntax = "proto3";
+package download;
+
+// Preserve the kernel's nested records, including null vs absent and exact
+// 64-bit counters. google.protobuf.Struct would convert integers to doubles.
+message Record { map<string, Field> fields = 1; }
+message Items { repeated Field values = 1; }
+message Field {
+  oneof value {
+    bool null_value = 1;
+    bool flag = 2;
+    sfixed64 integer = 3;
+    uint64 unsigned = 4;
+    double real = 5;
+    string text = 6;
+    Items items = 7;
+    Record record = 8;
+  }
+}
+message Request {
+  Record params = 1;
+  bytes torrent = 2;
+}
+message Reply {
+  int32 code = 1;
+  string message = 2;
+  Field data = 3;
+  Record diagnostics = 4;
+}
+message Event {
+  enum Kind { UNKNOWN = 0; READY = 1; CHANGED = 2; OFFLINE = 3; PERMISSIONS = 4; }
+  string client_id = 1;
+  Kind kind = 2;
+}
+message Call {
+  string method = 1;
+  string route = 2;
+  Request request = 3;
+}
+message OpenRead {
+  string file_id = 1;
+  string range = 2;
+  bool head = 3;
+}
+message ReadHeader {
+  uint32 status = 1;
+  uint64 size = 2;
+  uint64 offset = 3;
+  uint64 length = 4;
+  string media_type = 5;
+}
+message PeerRequest {
+  oneof operation {
+    Call call = 1;
+    OpenRead media = 2;
+  }
+}

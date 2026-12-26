@@ -1,6 +1,6 @@
 # 新下载内核的 Flutter 联调包
 
-本包复用 [C 头文件](../include/download.h) 的 `engine_start`、`engine_stop` 和[回环 HTTP 传输](../loopback/src/lib.rs)。宿主接口为 **API 5**，路由沿用 `/v1`。Rust 负责保存任务输入、用户意图、文件清单和恢复数据。Flutter 负责提交操作、设置网络策略和展示状态，无需另存来源、种子副本、添加或删除待办。
+启动、部署和联调见[网关说明](../docs/gateway.md)。使用配套的原生库和 Flutter 客户端。
 
 **目录**　`document_path` 为当前客户端独占的应用文档目录。任务库位于 `application/db/tasks.sqlite3`，Flutter 日志位于 `application/logs/`。库中可能含链接和 Tracker 访问参数，须保护整个私有目录。用户下载文件写入获准目录，新的 BT 跨文件片写入私有的 `application/.parts/`。
 
@@ -62,11 +62,11 @@ python3 -B scripts/soak_native.py "$lib" --tasks 12 --rounds 12 --piece-kib 1638
 Linux 用同名 `.so`。每轮先创建、查询和移除指定数量的暂停任务，再同时保持 6 条 BT 下载、1 条 ED2K 和 1 条 HTTP 连接，核验文件、反向索取 BT 正文、暂停、继续、禁网和删除。最后检查任务、网络、窗口、控制额度和套接字回收。脚本只在测试进程模拟对端，原生库保持正式限额。
 
 - **进程指标**由 C 宿主采集。RSS、峰值 RSS 以字节计，CPU 为进程累计毫秒，FD 包含标准输入输出和运行时句柄。macOS 另记物理占用、malloc 各区在用字节和块数。Linux 不可用的字段填 -1。
-- **内核指标**来自 `/v1/session`。进程与内核先后采样，`stopped` 行的内核计数取自停止前最后一次查询。暂停可保留空闲 BT 连接，禁网且清空任务后仅保留本机管理端口，停止后应无套接字。比较同一负载各轮清空后的趋势，分配器可能保留已经释放的空间。
+- **内核指标**来自 `/api/{clientId}/session`。进程与内核先后采样，`stopped` 行的内核计数取自停止前最后一次查询。暂停可保留空闲 BT 连接，禁网且清空任务后仅保留本机管理端口，停止后应无套接字。比较同一负载各轮清空后的趋势，分配器可能保留已经释放的空间。
 
 ## 存储诊断
 
-默认启用，与 BT 调试开关独立。Rust 向标准错误输出 `[storage]` 和单行 JSON。每个原生运行时还暂存最多 32 条去重后的事件，通过下一次已鉴权的管理响应附带可选数组 `storage_events`，取出后清空。后台故障也可能附在成功的 JSON 响应中。宿主只按 `code` 判断当前请求结果。SSE 仅发送变更信号，没有管理响应时可查标准错误。
+默认启用，与 BT 调试开关独立。Rust 向标准错误输出 `[storage]` 和单行 JSON。每个原生运行时还暂存最多 32 条去重后的事件，通过下一次本机管理响应附带可选数组 `storage_events`，取出后清空。后台故障也可能附在成功的 JSON 响应中。宿主只按 `code` 判断当前请求结果。SSE 仅发送变更信号，没有管理响应时可查标准错误。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -83,7 +83,7 @@ Flutter 将诊断写入 `application/logs/log_YYYY-MM-DD.txt`。检索 `[引擎�
 
 Flutter 在 `application/logs/log_YYYY-MM-DD.txt` 中按 `[HTTP]`、`[BT]` 和 `[ED2K]` 标记协议。先按 `task` 关联同一任务。行首是 Flutter 收到日志的本地时间，`ms` 是事件发生时距本次内核启动的毫秒数，重启后重新计时。
 
-三种协议共用最近 128 条事件的缓冲区，连续相同事件合并为 `count`。事件随下一次已鉴权的管理响应分别通过 `http_events`、`bt_events`、`ed2k_events` 返回。退出前未取走的事件可能丢失。日志不包含链接、文件名、路径、内容哈希、令牌或远端地址。
+三种协议共用最近 128 条事件的缓冲区，连续相同事件合并为 `count`。事件随下一次本机管理响应分别通过 `http_events`、`bt_events`、`ed2k_events` 返回。退出前未取走的事件可能丢失。日志不包含链接、文件名、路径、内容哈希、令牌或远端地址。
 
 ### HTTP
 
@@ -127,7 +127,7 @@ Flutter 在 `application/logs/log_YYYY-MM-DD.txt` 中按 `[HTTP]`、`[BT]` 和 `
 | `tracker.session`、`tracker.request`、`tracker.result`、`tracker.accepted` | 实际通告受访问策略和拨号额度限制。`tier` 从 1 开始。按稳定的 `index` 关联结果，记录通过本机策略的候选数及下次查询等待时间。公开磁链优先使用已取得的候选，60 秒仍无正文进展时继续尝试其它站点，绑定文件后重新计时 |
 | `peer.attempt`、`metadata.handshake`、`metadata.verified` | 每轮记录前 4 次和其后每 16 次拨号调度。握手成功后还要接收元数据并核对完整标识。`files` 不含 `padding` |
 | `peer.connected`、`peer.first_request`、`peer.closed` | 正文连接握手、该连接首次发送块请求以及退出时对端是否仍阻塞请求。调度次数与实际建立的连接数分别统计 |
-| `layout.bound`、`piece.first_verified`、`task.state`、`task.exit` | 文件授权、首个新增分片通过校验、任务状态变化和退出。实际进度查看 `/v1/tasks/detail` 的 `view.task.written` 和 `view.task.verified` |
+| `layout.bound`、`piece.first_verified`、`task.state`、`task.exit` | 文件授权、首个新增分片通过校验、任务状态变化和退出。实际进度查看 `/api/{clientId}/tasks/detail` 的 `view.task.written` 和 `view.task.verified` |
 | `traffic.final` | 引擎正常退出时，在收尾流程之后记录下表中的 BT 累计字节，包含实际发生的停止通告 |
 
 仅对 `tr` 的粘贴文本还原 `http\://`、`https\://`、`udp\://` 及其主机部分的 `\.` 和 `]\:`。访问参数沿用原有百分号解码规则。UDP 未指定端口时跳过该提示。按字段规范化的磁链用于计算任务指纹，`dn` 用于显示，也可作为多根目录的包装名。
@@ -157,7 +157,7 @@ try {
 }
 ```
 
-启动配置中 `client_id`、`document_path` 必填，`EngineHost` 自动追加随机的 64 位十六进制 `auth_token`。同配置热重启更换令牌和端口。更换目录、身份或策略须先停止。原生调用成功返回本机 IPv4 端口，参数错误返回 -3，存储或启动失败返回 -5 或 -1。必须在同步宿主线程调用 C 入口。宿主应为不同用户提供不同的私有目录。
+初始化需要 client_id 和 document_path。配置不一致时先停止已有实例。
 
 | 选项 | 语义 |
 |---|---|
@@ -167,46 +167,46 @@ try {
 | `bt_inbound`、`ed2k_inbound` | 两个布尔开关均默认关闭。开启时对应的通告端口必须为 1024–65535，同时开启时端口必须不同。修改后重启内核生效 |
 | `loopback_only` | 默认关闭。打开后仅允许回环测试来源，适合本机验收 |
 
-地址使用 `IP:端口`，每类最多 64 个。BT 下载和磁链解析优先使用 TCP，连接被拒绝、超时或不可达时按剩余时限尝试一次 µTP。握手内容不匹配、正文校验错误和策略拒绝不会触发回退。关闭入站时仍可在出站连接上双向传输。内核不内置公网节点清单。网络策略通过 `POST /v1/online` 下发。禁止把旧版 `seed_ratio_limit` 作为默认策略发送。BT 和 ED2K 新任务默认无限分享。宿主应在网络不可用或蜂窝策略禁止时关闭在线状态。
+地址使用 `IP:端口`，每类最多 64 个。BT 下载和磁链解析优先使用 TCP，连接被拒绝、超时或不可达时按剩余时限尝试一次 µTP。握手内容不匹配、正文校验错误和策略拒绝不会触发回退。关闭入站时仍可在出站连接上双向传输。内核不内置公网节点清单。网络策略通过 `POST /api/{clientId}/online` 下发。禁止把旧版 `seed_ratio_limit` 作为默认策略发送。BT 和 ED2K 新任务默认无限分享。宿主应在网络不可用或蜂窝策略禁止时关闭在线状态。
 
 启用入站时，ED2K 在相应端口绑定 IPv4 TCP，BT 在同一通告端口号独立绑定 IPv4 TCP 和 UDP（µTP）。默认绑定 `0.0.0.0` 并仅接收符合公网地址策略的来源。测试模式 `loopback_only` 只绑定 `127.0.0.1`。监听共用 32 个入站名额，启用 ED2K 时为回调预留 2 个。BT 只分派公开任务。ED2K 处理普通文件请求和本轮下载回连，不自动分派缺少文件标识的上传邀请。离线时保留 TCP 监听，拒绝新会话，关闭 µTP 端口。重新上线或切换网络时重新绑定 UDP。通告端口冲突时允许出站 µTP 回退到临时端口，该端口不接收入站。退出内核释放端口。没有自动路由器映射。
 
 ## 管理协议
 
-原生宿主加载库后先向 `engine_start` 传入精确的 UTF-8 字节串 `{"probe":"kernel"}`，末尾加 NUL。返回值为 `65536 + API_VERSION`，API 5 返回 `65541`。探测不打开数据库、不启动监听、不更换令牌。版本不匹配时停止启动并提示更新。正常启动另传配置和令牌，只接受 1 至 65535 的端口。
+原生宿主按 [C 头文件](../include/download.h) 的无参接口启动，取得端口后通过 HTTP 初始化。
 
 管理请求正文最多 4 MiB，超出返回 HTTP 413。添加时一次提交任务参数。响应丢失可通过[任务变更](#任务变更与界面同步)核对结果。Rust 按实例恢复任务，不提供由 Flutter 逐条或批量回填来源的接口。
 
-直连 `http://127.0.0.1:<端口>`，请求头使用 `Authorization: Bearer <auth_token>`。除 SSE 外，管理回复为 `{code,msg,data}`，0 表示成功，其他值表示失败。HTTP 401 代表令牌错误。不要向日志输出原始任务链接、令牌或配置。下表中的 ID 按返回的两个整数原样传回，禁止用列表下标代替。
+业务请求和回复使用 Protobuf。表中对象仅用于说明参数结构。Reply.code 为 0 时读取 data，非零时读取 message。
 
 | 方法与路径 | 请求与返回 |
 |---|---|
-| GET `/v1/session` | `kernel` 含发布版本 `version`、接口版本 `api_version`、构建提交号 `build`（缺失时为 null）。另有在线状态、暂停范围、名额、网络和窗口用量。`inbound.bt`（TCP）、`inbound.bt_utp`（UDP）和 `inbound.ed2k`（TCP）分别返回 `disabled`、`listening` 或 `unavailable`。已注册的端口离线时返回 `waiting`，µTP 在 BT 暂停时也返回 `waiting`。端口绑定失败只影响对应的入站路径。监听成功仅表示本地已绑定 |
-| GET `/v1/tasks` | 返回 `task_id`、`view`、`state`，按创建顺序批量读取三协议的快照与驱动状态。失败时含 `failure_kind`，有 HTTP 响应码时另含 `http_status`。进度和分享状态见 `view.task`，输出访问受阻见 `view.recovery_blocked` |
-| POST `/v1/tasks/list` | `{}`。初次展示或重建列表时读取。包含任务快照及 `display`，不展开连接和 BT 文件数组 |
-| GET `/v1/tasks/events` | SSE 长连接，响应类型 `text/event-stream`。建立时推送 `data: ready`，变化时推送 `data: changed`，均以空行结束 |
-| POST `/v1/tasks/changes` | 收到事件后按游标读取变化。无游标发 `{}`，有游标发 `{"cursor":"上次返回值"}`。返回 `cursor`、`reset`、去重后的 `task_ids` 及本次会话的 `bt_traffic` |
-| POST `/v1/tasks/inspect` | `{"task_id":[1,2]}`。返回详情和 `display`，已绑定的 BT 任务带文件映射。任务不存在时成功返回 `null` |
-| POST `/v1/tasks/add` | 普通链接提交 `{"link":"https://example.org/a","directory":"/absolute/dir"}`。结构化入口改传 `{"source":{…}}`。返回 `task_id`，HTTP 和 ED2K 另有实际路径 `output`，导入种子另有 `outputs` 及 `layout_revision` |
-| POST `/v1/tasks/lookup` | 可选的结构化查询，只接受 `{"source":{…}}`。HTTP 和 ED2K 使用请求的输出路径，导入种子使用 `request`，磁链使用 URI 和保存目录。命中返回当前回执，未命中返回 `null`。查询不创建任务、不改变暂停意图 |
-| POST `/v1/tasks/owned` | `{"paths":["/absolute/path"]}`。每批 1–256 条已存在的绝对路径，按序返回是否为登记输出或其祖先目录。包含保留的未选输出和旧布局登记的整片文件。新布局的内部片缓存不属于用户输出。无法确认时宿主应取消文件删除 |
-| POST `/v1/bt/preview` | `{"torrent_path":"/absolute/sample.torrent"}`。返回 `fingerprint` 和非填充文件列表 `files`，尚未创建任务 |
-| POST `/v1/bt/layout` | `{"task_id":[1,2],"uri":"magnet:…","directory":"/absolute/dir"}`。核对原磁链和目录后查询或接续绑定。未就绪返回 `null`，已绑定返回 `files`、`outputs` 和 `layout_revision`。正常添加和恢复均由 Rust 主动安排绑定 |
-| POST `/v1/bt/selection` | `{"task_id":[1,2]}`。返回任务号、`layout_revision`、版本和隐私标志、`files`。文件含原始 `file_id`、相对路径分段 `path`、长度 `length` 和 `selected`。未选项仍在清单，填充项跳过。等待布局时成功返回 `null` |
-| POST `/v1/bt/selection/update` | `{"task_id":[1,2],"expected":[1,3],"selected":[0,2]}`。携带刚读取的布局版本和完整的原始文件编号集合。空集合、重复、越界或填充编号无效。旧版本返回 `Stale`。成功返回 `null`，发生修改后通过任务事件刷新详情 |
-| POST `/v1/bt/outputs` | `{"task_id":[1,2]}`。只读当前清单，返回 `task_id`、`layout_revision` 和非填充文件的 `outputs`。未选文件保留空位 |
-| POST `/v1/tasks/detail` | `{"task_id":[1,2]}`。返回原始状态、连接信息、跨启动统计 `metrics` 和本次运行的 `session_body.download`。HTTP 另含 `pieces`，无可恢复分片时为空数组。每片的 `start`、`end`、`written`、`next` 均为绝对字节位置，区间不含 `end`。实时进度用 `(written - start) / (end - start)`，完成用 `next == end`。BT 和 ED2K 另含 `session_body.upload`。不含 `display`，任务不存在时成功返回 `null` |
-| POST `/v1/bt/trackers` | `{"task_id":[1,2]}`。按寻址版本返回站点状态，暂停时仍可查询。查询不触发联网。驱动尚未加载时读取已保存的脱敏历史，没有记录时返回空列表 |
-| POST `/v1/bt/trackers/update` | `{"task_id":[1,2],"urls":["https://example.org/announce"],"announce_after_complete":false}`。地址和开关可分别更新。返回 `added`、`duplicated`、`invalid`、`blocked`、`exceeded`、`total` 和当前开关。私有任务禁止外加站点 |
-| POST `/v1/tasks/retry-http` | `{"task_id":[1,2]}`。重试已经失败的 HTTP 任务 |
-| POST `/v1/commands` | `{"command":{"Pause":{"Task":[1,2]}}}`。一次请求等待操作结束。成功时 `data` 含 `operation_id` 与最终 `phase`，失败时 `code` 非零 |
-| POST `/v1/operations` | `{"operation_id":[1,3]}`。仅在本次运行中按操作号诊断。记录过期或服务重启后返回 `UnknownOperation` |
-| POST `/v1/config/get` | `{"key":"theme"}`。返回 `{"found":true,"value":"dark"}`。键不存在时 `found=false`，`value=null` |
-| POST `/v1/config/set` | `{"key":"theme","value":"dark"}`。写入或覆盖当前数据库的应用配置，值可为任意 JSON，包括 `null` |
-| POST `/v1/config/delete` | `{"key":"theme"}`。删除应用键。键不存在也成功 |
-| POST `/v1/limits` | `{"scope":{"Direction":"Download"}}`。查限速版本、当前限制、流量和等待者 |
-| POST `/v1/traffic` | `{"task_id":[1,2],"direction":"Download"}`。查任务经过的各层限制 |
-| POST `/v1/online`、`/v1/network-changed` | 前者提交 `{"online":false}` 停止外部传输并暂停入站服务，后者提交 `{}` 使旧路径失效 |
+| GET `/api/{clientId}/session` | `kernel` 含发布版本 `version`、接口版本 `api_version`、构建提交号 `build`（缺失时为 null）。另有在线状态、暂停范围、名额、网络和窗口用量。`inbound.bt`（TCP）、`inbound.bt_utp`（UDP）和 `inbound.ed2k`（TCP）分别返回 `disabled`、`listening` 或 `unavailable`。已注册的端口离线时返回 `waiting`，µTP 在 BT 暂停时也返回 `waiting`。端口绑定失败只影响对应的入站路径。监听成功仅表示本地已绑定 |
+| GET `/api/{clientId}/tasks` | 返回 `task_id`、`view`、`state`，按创建顺序批量读取三协议的快照与驱动状态。失败时含 `failure_kind`，有 HTTP 响应码时另含 `http_status`。进度和分享状态见 `view.task`，输出访问受阻见 `view.recovery_blocked` |
+| POST `/api/{clientId}/tasks/list` | `{}`。初次展示或重建列表时读取。包含任务快照及 `display`，不展开连接和 BT 文件数组 |
+| GET `/api/{clientId}/ws` | WebSocket 二进制 Event，包含设备 ID 和事件类型 |
+| POST `/api/{clientId}/tasks/changes` | 收到事件后按游标读取变化。无游标发 `{}`，有游标发 `{"cursor":"上次返回值"}`。返回 `cursor`、`reset`、去重后的 `task_ids` 及本次会话的 `bt_traffic` |
+| POST `/api/{clientId}/tasks/inspect` | `{"task_id":[1,2]}`。返回详情和 `display`，已绑定的 BT 任务带文件映射。任务不存在时成功返回 `null` |
+| POST `/api/{clientId}/tasks/add` | 普通链接提交 `{"link":"https://example.org/a","directory":"/absolute/dir"}`。结构化入口改传 `{"source":{…}}`。返回 `task_id`，HTTP 和 ED2K 另有实际路径 `output`，导入种子另有 `outputs` 及 `layout_revision` |
+| POST `/api/{clientId}/tasks/lookup` | 可选的结构化查询，只接受 `{"source":{…}}`。HTTP 和 ED2K 使用请求的输出路径，导入种子使用 `request`，磁链使用 URI 和保存目录。命中返回当前回执，未命中返回 `null`。查询不创建任务、不改变暂停意图 |
+| POST `/api/{clientId}/tasks/owned` | `{"paths":["/absolute/path"]}`。每批 1–256 条已存在的绝对路径，按序返回是否为登记输出或其祖先目录。包含保留的未选输出和旧布局登记的整片文件。新布局的内部片缓存不属于用户输出。无法确认时宿主应取消文件删除 |
+| POST `/api/{clientId}/bt/preview` | Request.torrent 传原件，返回 fingerprint 和文件列表。添加时再次携带原件 |
+| POST `/api/{clientId}/bt/layout` | `{"task_id":[1,2],"uri":"magnet:…","directory":"/absolute/dir"}`。核对原磁链和目录后查询或接续绑定。未就绪返回 `null`，已绑定返回 `files`、`outputs` 和 `layout_revision`。正常添加和恢复均由 Rust 主动安排绑定 |
+| POST `/api/{clientId}/bt/selection` | `{"task_id":[1,2]}`。返回任务号、`layout_revision`、版本和隐私标志、`files`。文件含原始 `file_id`、相对路径分段 `path`、长度 `length` 和 `selected`。未选项仍在清单，填充项跳过。等待布局时成功返回 `null` |
+| POST `/api/{clientId}/bt/selection/update` | `{"task_id":[1,2],"expected":[1,3],"selected":[0,2]}`。携带刚读取的布局版本和完整的原始文件编号集合。空集合、重复、越界或填充编号无效。旧版本返回 `Stale`。成功返回 `null`，发生修改后通过任务事件刷新详情 |
+| POST `/api/{clientId}/bt/outputs` | `{"task_id":[1,2]}`。只读当前清单，返回 `task_id`、`layout_revision` 和非填充文件的 `outputs`。未选文件保留空位 |
+| POST `/api/{clientId}/tasks/detail` | `{"task_id":[1,2]}`。返回原始状态、连接信息、跨启动统计 `metrics` 和本次运行的 `session_body.download`。HTTP 另含 `pieces`，无可恢复分片时为空数组。每片的 `start`、`end`、`written`、`next` 均为绝对字节位置，区间不含 `end`。实时进度用 `(written - start) / (end - start)`，完成用 `next == end`。BT 和 ED2K 另含 `session_body.upload`。不含 `display`，任务不存在时成功返回 `null` |
+| POST `/api/{clientId}/bt/trackers` | `{"task_id":[1,2]}`。按寻址版本返回站点状态，暂停时仍可查询。查询不触发联网。驱动尚未加载时读取已保存的脱敏历史，没有记录时返回空列表 |
+| POST `/api/{clientId}/bt/trackers/update` | `{"task_id":[1,2],"urls":["https://example.org/announce"],"announce_after_complete":false}`。地址和开关可分别更新。返回 `added`、`duplicated`、`invalid`、`blocked`、`exceeded`、`total` 和当前开关。私有任务禁止外加站点 |
+| POST `/api/{clientId}/tasks/retry-http` | `{"task_id":[1,2]}`。重试已经失败的 HTTP 任务 |
+| POST `/api/{clientId}/commands` | `{"command":{"Pause":{"Task":[1,2]}}}`。一次请求等待操作结束。成功时 `data` 含 `operation_id` 与最终 `phase`，失败时 `code` 非零 |
+| POST `/api/{clientId}/operations` | `{"operation_id":[1,3]}`。仅在本次运行中按操作号诊断。记录过期或服务重启后返回 `UnknownOperation` |
+| POST `/api/{clientId}/config/get` | `{"key":"theme"}`。返回 `{"found":true,"value":"dark"}`。键不存在时 `found=false`，`value=null` |
+| POST `/api/{clientId}/config/set` | `{"key":"theme","value":"dark"}`。写入或覆盖当前数据库的应用配置，值可为任意 JSON，包括 `null` |
+| POST `/api/{clientId}/config/delete` | `{"key":"theme"}`。删除应用键。键不存在也成功 |
+| POST `/api/{clientId}/limits` | `{"scope":{"Direction":"Download"}}`。查限速版本、当前限制、流量和等待者 |
+| POST `/api/{clientId}/traffic` | `{"task_id":[1,2],"direction":"Download"}`。查任务经过的各层限制 |
+| POST `/api/{clientId}/online`、`/api/{clientId}/network-changed` | 前者提交 `{"online":false}` 停止外部传输并暂停入站服务，后者提交 `{}` 使旧路径失效 |
 
 [应用配置](src/api/config.rs)的键为非空字符串，写入或删除成功时 `data=null`。应用键与内核配置分开存放。保存同名键不会修改内核并发数、暂停状态或限速。设置这些参数仍使用管理命令。读取时依据 `found` 区分“已存入空值”和“没有此键”。
 
@@ -226,32 +226,31 @@ try {
 
 - `paused` 默认 `false`。BT 和 ED2K 的 `share_ratio` 为 0 时不限倍率，正整数指定目标倍率。HTTP 忽略此项。
 - `announce_after_complete` 仅适用于 BT。公开磁链允许通过 `trackers` 追加地址，最多提交 4096 项，实际保留仍受站点去重、校验和数量限制。其他来源忽略该数组。
-- [任务输入](src/api/tasks/input.rs)及初始分享策略随任务持久化。命中已有实例时返回原任务号，保留暂停、当前选片、进度、实际路径和退避。已进入删除流程的实例不能更新。
+- [任务输入](src/api/tasks/input.rs)及初始分享策略随任务持久化。命中已有实例时返回原任务号，导入种子时覆盖选片，保留暂停、进度、实际路径和退避。已进入删除流程的实例不能更新。
 - 重复添加时只合并本次明确提交的设置。BT 和 ED2K 可更新 `share_ratio`，BT 可更新 `announce_after_complete`。省略的字段保持原值。调整倍率不会解除手动停传。
-- 对同一公开磁链，追加站点使用顶层 `trackers`。Rust 逐项校验、去重并[增量保存](../src/runtime/bittorrent/mod.rs)，离线或暂停时也能保存，不会因此拨号。省略或传空数组都不会清空已有站点。同一内容的不同链接仍需经过 BT 查重。按任务号操作时也可调用 `/v1/bt/trackers/update`。
+- 对同一公开磁链，追加站点使用顶层 `trackers`。Rust 逐项校验、去重并[增量保存](../src/runtime/bittorrent/mod.rs)，离线或暂停时也能保存，不会因此拨号。省略或传空数组都不会清空已有站点。同一内容的不同链接仍需经过 BT 查重。按任务号操作时也可调用 `/api/{clientId}/bt/trackers/update`。
 
 ### 任务变更与界面同步
 
-每个 Flutter 引擎会话只建立一条带 Bearer 令牌的 [SSE 连接](../loopback/src/events.rs)。**界面没有定时轮询**。事件只提醒客户端同步，不携带任务号、地址、路径或进度。任务编号由变化查询返回。
+每个 Flutter 会话建立一条 WebSocket 连接，接收本机和远端的变化提示。
 
 | 收到的信号 | 客户端动作 |
 | --- | --- |
-| `data: ready` | 建立订阅后立即同步。首次可复用配置策略时取得的游标，断线重连后重建完整快照 |
-| `data: changed` | 携带最近一次同步成功的游标读取变化。同步期间再次收到信号时，完成当前批次后补读一次 |
-| `: keep-alive` | SSE 注释。空闲 30 秒发送一次，忽略即可，不调用任何管理接口 |
-| 连接断开或同步失败 | 保留当前列表，退避后重新订阅。热重启后换用新端口和令牌 |
+| `READY` | 建立订阅后立即同步。首次可复用配置策略时取得的游标，断线重连后重建完整快照 |
+| `CHANGED` | 携带最近一次同步成功的游标读取变化。同步期间再次收到信号时，完成当前批次后补读一次 |
+| 连接断开或同步失败 | 保留列表，退避后重新连接并读取完整快照 |
 
 同步按以下顺序进行。
 
-1. 先调用 `POST /v1/tasks/changes`。无游标、服务重启或游标过期会返回 `reset=true`。此时用 `POST /v1/tasks/list` 读取完整列表。先取游标再读列表可覆盖两次请求之间的变化。
-2. 若 `reset=false`，仅对 `task_ids` 中的实例调用 `POST /v1/tasks/inspect`。返回对象就按任务号新增或更新。只有 `code=0` 且 `data=null` 才从列表移除该任务。文件访问受阻、超时、鉴权错误和业务错误都不能作为删除依据。
+1. 先调用 `POST /api/{clientId}/tasks/changes`。无游标、服务重启或游标过期会返回 `reset=true`。此时用 `POST /api/{clientId}/tasks/list` 读取完整列表。先取游标再读列表可覆盖两次请求之间的变化。
+2. 若 `reset=false`，仅对 `task_ids` 中的实例调用 `POST /api/{clientId}/tasks/inspect`。返回对象就按任务号新增或更新。只有 `code=0` 且 `data=null` 才从列表移除该任务。文件访问受阻、超时、鉴权错误和业务错误都不能作为删除依据。
 3. 整批读取与解析成功后再替换视图并推进内存游标。每个观察者独立维护游标，服务最多保留 4096 条进程内变更记录，单批按任务号去重。
 
 [管理层](src/api/changes.rs)收到添加、暂停、继续或删除等管理操作的变更通知时立即唤醒订阅者。驱动、连接、写入和流量变化首次合并 100 毫秒，持续变化时约每 500 毫秒推送一次，最后一次变化也会送达。单纯的做种计时增长不产生任务差异，读取游标也不会再次触发推送。
 
 连接变化和正文结算可以独立触发对应任务的详情更新，即使写入量没有改变也会通知。仅 BT 套接字流量变化时，`task_ids` 可以为空，游标也可以不变。直接更新 `bt_traffic`，无需请求任何任务详情。单独发生这些变化时，内核按实例号记录变更，不遍历任务列表。
 
-每个监听器最多同时保留 8 条 SSE 连接，计入总计 32 条管理连接。超过订阅上限时返回 HTTP 503。事件写入受阻达 10 秒时结束连接。监听器停止或更换时释放所有订阅。
+
 
 [`display`](src/api/tasks/display.rs) 中 `created` 为 Unix 毫秒，`path` 为保存父目录，`name` 为顶层名称，`directory` 标识顶层是否为目录。链接任务可带 `link`，种子导入可带 `key`。这些数据仅供已鉴权的管理端展示，禁止写入诊断日志。
 
@@ -259,12 +258,12 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 
 ### 任务状态与计量
 
-会话的 `kernel.task_states` 为 true 表示每项均有驱动状态。`GET /v1/tasks` 提供轻量状态，Flutter 使用带展示信息的 `list` 和 `inspect`。列表使用同一批控制器快照，驱动状态在随后一次调度循环中采集，二者可能短暂处于不同阶段。
+会话的 `kernel.task_states` 为 true 表示每项均有驱动状态。`GET /api/{clientId}/tasks` 提供轻量状态，Flutter 使用带展示信息的 `list` 和 `inspect`。列表使用同一批控制器快照，驱动状态在随后一次调度循环中采集，二者可能短暂处于不同阶段。
 
 - `Offline`、`Blocked`、`Waiting` 分别表示离线、等待资源和等待重试。HTTP 的 `Waiting` 可能带上次请求的错误分类和状态码，任务会继续重试。只有 `Failed` 表示驱动本轮已终止，P2P 下载完成后也可能是分享失败。
 - `AwaitingSource` 是底层驱动等待 Rust 恢复输入的内部状态。展示接口按任务意图映射为 `Queued`、`Paused` 或 `Completed`。输入不可用时可见 `Failed` 和 `failure_kind=source`。`Resolving` 等待元数据，`AwaitingLayout` 等待 Rust 绑定输出。暂停、删除和恢复受阻优先于布局分配。
 - 下载目录临时离线或权限不足时，恢复目录后可对该任务点“继续”。内核等到下次获准调度才查文件。链接替换、元数据损坏等异常仍保留隔离。
-- `view.task.written` 为用户所选内容去重写入量，`verified` 和 `recoverable` 包含从数据库恢复的已验证量和断点量，数值不代表本次启动已读盘复核。正文流量读取 `/v1/traffic` 的同一任务层 `usage.transferred`，单位为字节，计入重试，内核重启清零。上传累计量 `view.task.uploaded` 可跨重启保留。连接和控制报文单独统计。
+- `view.task.written` 为用户所选内容去重写入量，`verified` 和 `recoverable` 包含从数据库恢复的已验证量和断点量，数值不代表本次启动已读盘复核。正文流量读取 `/api/{clientId}/traffic` 的同一任务层 `usage.transferred`，单位为字节，计入重试，内核重启清零。上传累计量 `view.task.uploaded` 可跨重启保留。连接和控制报文单独统计。
 
 列表和详情的 `view.download_rate`、`view.upload_rate` 是当前正文速率，`view.max_download_rate`、`view.max_upload_rate` 是历史峰值，单位均为字节每秒。HTTP、BT 和 ED2K 共用控制器的采样逻辑。每个方向独立汇总同一任务所有连接的流量，约每 500 毫秒计算最近四个区间的总字节数除以实际总用时。断流时速率随窗口平滑回落，归零也会触发变更通知。暂停时结算最后一段，完成下载后仍可独立统计分享速率。
 
@@ -281,7 +280,7 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 
 ### BT 流量与连接周期
 
-读取 `POST /v1/tasks/changes` 或 `GET /v1/session` 的 `bt_traffic`，或从 Rust 调用 `Bandwidth::bt_traffic()`。每项均含 `received`（下行）和 `sent`（上行），单位为字节。计数从本次引擎启动开始，跨任务和换网累加，重启清零。仅保留固定数量的计数器。通道之间独立采样，收发进行中各项采样时间可能略有差异。
+读取 `POST /api/{clientId}/tasks/changes` 或 `GET /api/{clientId}/session` 的 `bt_traffic`，或从 Rust 调用 `Bandwidth::bt_traffic()`。每项均含 `received`（下行）和 `sent`（上行），单位为字节。计数从本次引擎启动开始，跨任务和换网累加，重启清零。仅保留固定数量的计数器。通道之间独立采样，收发进行中各项采样时间可能略有差异。
 
 | 字段 | 计量范围 |
 | --- | --- |
@@ -293,7 +292,7 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 | `total` | 以上五项逐方向相加，不含普通 HTTP 下载、ED2K 和本机管理 API |
 | `body` | BT 正文限速器已结算的字节，单列对照。下载可能含尚未通过校验的块。不要将正文或 `control_*` 再加到 `total` |
 
-套接字计量以成功读写的字节数为准。DNS、IP 和传输层首部、TCP 建连和纯 ACK、内核 TCP 重传、未读取或被截断的部分均不在范围内。分享为零时仍有上行请求。界面进度使用 `view.task.written`，校验量使用 `view.task.verified`，任务正文收发使用 `/v1/traffic` 的任务层。Tracker 的 uploaded 和 downloaded 仍按任务正文通告。
+套接字计量以成功读写的字节数为准。DNS、IP 和传输层首部、TCP 建连和纯 ACK、内核 TCP 重传、未读取或被截断的部分均不在范围内。分享为零时仍有上行请求。界面进度使用 `view.task.written`，校验量使用 `view.task.verified`，任务正文收发使用 `/api/{clientId}/traffic` 的任务层。Tracker 的 uploaded 和 downloaded 仍按任务正文通告。
 
 需要评估一次完整下载时，使用独立引擎只运行一个任务。恢复前记录基线，下载完成时记录一次，停止分享及连接收尾后再记录一次。相邻快照相减即可分开下载阶段与后续分享。若通过 `engine_stop` 收尾，启用上述诊断并用 `traffic.final` 作末次快照。多个任务共享 DHT 和 µTP 端口，入站握手也可能无法归属任务，因此不能直接把引擎增量当成其中一个任务的用量。
 
@@ -303,7 +302,7 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 
 ### BT 质量统计
 
-`GET /v1/session` 的 `bt_quality` 由 Rust 在协议事件发生时累计，涵盖同一引擎内多个任务。重启清零，读取不会清零，不依赖日志开关。只保留固定分类和在途状态。该对象不含地址、任务编号、文件名或内容哈希，不会自动上报。
+`GET /api/{clientId}/session` 的 `bt_quality` 由 Rust 在协议事件发生时累计，涵盖同一引擎内多个任务。重启清零，读取不会清零，不依赖日志开关。只保留固定分类和在途状态。该对象不含地址、任务编号、文件名或内容哈希，不会自动上报。
 
 - `version` 为 1。`run` 是启动时临时生成的随机标识，`sequence` 是本次运行的快照序号，`elapsed_ms` 使用单调时钟。仅相同版本和相同非空 run 的递增序号可以做差。run 为空或发生变化时重新建立基线。
 - `metadata` 统计通过候选 Peer 获取元数据的尝试、验证成功、取消和失败分类。`pex_added` 统计经过策略、容量和去重处理后新加入当前 PEX 表的地址。撤回后再次加入会重新计数。
@@ -323,13 +322,13 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 
 ### 用户命令
 
-向 `POST /v1/commands` 提交一次，Rust [等待操作完成](src/api/commands.rs)后返回。在暂停和删除时，这包括排空相应资源和持久化。在继续时，入队即算完成，获取元数据、连接远端和传输正文由调度器继续处理。成功响应示例如下。
+向 `POST /api/{clientId}/commands` 提交一次，Rust [等待操作完成](src/api/commands.rs)后返回。在暂停和删除时，这包括排空相应资源和持久化。在继续时，入队即算完成，获取元数据、连接远端和传输正文由调度器继续处理。成功响应示例如下。
 
 ```json
 {"code":0,"msg":"","data":{"operation_id":[1,3],"phase":{"Finished":{"Ok":"Applied"}}}}
 ```
 
-失败时检查非零 `code` 和 `error`。界面根据 SSE 通知同步任务状态。若传输超时，不能据此判断命令未执行，也不要自动重发。同一次运行中可用 `/v1/operations` 查看已有操作号，或附相同 `operation_id` 和原命令核对原结果，不重复执行副作用。以下各项为 `command` 字段值，ID 仅作示例。
+失败时检查非零 `code` 和 `error`。界面根据 WebSocket 通知同步任务状态。若传输超时，不能据此判断命令未执行，也不要自动重发。同一次运行中可用 `/api/{clientId}/operations` 查看已有操作号，或附相同 `operation_id` 和原命令核对原结果，不重复执行副作用。以下各项为 `command` 字段值，ID 仅作示例。
 
 | 操作 | 值 |
 |---|---|
@@ -351,7 +350,7 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 
 ### BT 与 ED2K
 
-[BT 查重](src/api/tasks/duplicate.rs)先核对原请求，再以完整的 v1 或 v2 InfoHash 识别相同内容。两种哈希同时存在却互相矛盾时返回冲突。已建立清单的同目录任务沿用旧实例和进度，保留原授权与选择。公开磁链不能替换私有种子。以下情况会换实例。
+[BT 查重](src/api/tasks/duplicate.rs)先核对原请求，再以完整的 v1 或 v2 InfoHash 识别相同内容。两种哈希同时存在却互相矛盾时返回冲突。已建立清单的同目录任务沿用旧实例和进度，导入种子时按最后一次有效提交更新选择。公开磁链不能替换私有种子。以下情况会换实例。
 
 - 同一内容改到其他目录。保留旧输出和内部片缓存，新任务按元数据复核可复用的交界片。普通片和旧进度不会直接复制。
 - 导入种子补齐尚无文件清单的磁链。即使目录相同，也先退出旧实例，再按种子和本次选择建档。
@@ -359,17 +358,17 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 旧实例移除和新实例建档分别提交。若新建失败，需查询最新列表确认状态，不能依靠旧回执恢复。
 
 - ED2K 的 `source` 使用 `{"kind":"ed2k","link":"ed2k://…","output":"/absolute/file"}`。来源提示不直接授予访问权限。
-- 本地种子先调用 `/v1/bt/preview`。Rust 从同一份字节计算整文件 SHA-256 和预览，单份最多 16 MiB。每个服务只保留最近一次成功预览，预览本身不写任务库。确认时向 `/v1/tasks/add` 提交 `source`，包含 `kind=imported_torrent`、`request`、`fingerprint`、`directory`、`name` 和 `selected`。后者使用预览中的原始 `file_id`，过滤填充后编号可能不连续。Flutter 用来源路径摘要、文件指纹和规范保存目录生成稳定的请求摘要 `request`。创建回执丢失可通过变更通知确认结果，或使用同一结构化来源查询 `lookup`，无需重读原件。`outputs` 按预览顺序返回，未选位置为 `null`。
+- 本地种子先调用 `/api/{clientId}/bt/preview`。Rust 从同一份字节计算整文件 SHA-256 和预览，单份最多 16 MiB。每个服务只保留最近一次成功预览，预览本身不写任务库。确认时向 `/api/{clientId}/tasks/add` 提交 `source`，包含 `kind=imported_torrent`、`request`、`fingerprint`、`directory`、`name` 和 `selected`。后者使用预览中的原始 `file_id`，过滤填充后编号可能不连续。Flutter 用来源路径摘要、文件指纹和规范保存目录生成稳定的请求摘要 `request`。创建回执丢失可通过变更通知确认结果，或使用同一结构化来源查询 `lookup`，无需重读原件。`outputs` 按预览顺序返回，未选位置为 `null`。
 - 新任务按完整文件树确定顶层。单个根文件直接保存，统一根目录沿用，多根才加包装目录。出现重名只改顶层，如 `a.tar（1）.gz`、`目录（1）`。HTTP 和 ED2K 单文件沿用同一编号方式。跨文件 Piece 在[内部缓存](../docs/bt-parts.md)中按片号单独存放，宿主无需创建或提交它。
 - 公开磁链也可传结构化 `source`，例如 `{"kind":"public_magnet","uri":"magnet:…","directory":"/absolute/directory"}`。添加时即授权目录。Rust 按 InfoHash 先查已提交的交换元数据，未命中时从 Peer 获取并验证。后台绑定使用 `so` 作为初选，下载不依赖界面刷新。私有元数据禁止用于公开发现。
 - `x.pe` 是公开磁链的直连候选，接受 IP 与端口，去重后最多 64 个。须满足宿主配置的全部 Peer 地址策略，沿用连接额度和退避。候选本身不代表连通或已取得资源。
 - 数据库对同一组完整 InfoHash 只保留首份交换数据（原始 `info` 和必要的 `piece layers`）。种子的外层 Tracker 随导入实例保存。同哈希新任务不继承旧任务的 Tracker、Peer、选片和进度。
-- `/v1/bt/trackers` 的 `index` 按去重后的原始顺序从 1 开始编号，种子按层展开。`swarm` 为 `V1` 或 `V2`。`elapsed_ms` 包括解析和通告耗时，`peers` 只计通过本机策略的候选。每行还包含最近一次实际拨号的 `last_announce_at`（Unix 毫秒）、`interval`、`min_interval`、`retry_interval`（均为秒）以及 `seeders`、`leechers`。未收到的可选值为 `null`。运行状态和累计计数包括 `in_flight`、`next_at_ms`（Unix 毫秒）、`consecutive_failures`、`requests`、`successes`、`failures`、`timeouts`、`peers_received`、`peers_accepted` 和 `traffic.{received,sent}`。站点流量随任务快照累计，统计口径和本次启动的全局流量不同。早退和取消也计入已发生的收发。
+- `/api/{clientId}/bt/trackers` 的 `index` 按去重后的原始顺序从 1 开始编号，种子按层展开。`swarm` 为 `V1` 或 `V2`。`elapsed_ms` 包括解析和通告耗时，`peers` 只计通过本机策略的候选。每行还包含最近一次实际拨号的 `last_announce_at`（Unix 毫秒）、`interval`、`min_interval`、`retry_interval`（均为秒）以及 `seeders`、`leechers`。未收到的可选值为 `null`。运行状态和累计计数包括 `in_flight`、`next_at_ms`（Unix 毫秒）、`consecutive_failures`、`requests`、`successes`、`failures`、`timeouts`、`peers_received`、`peers_accepted` 和 `traffic.{received,sent}`。站点流量随任务快照累计，统计口径和本次启动的全局流量不同。早退和取消也计入已发生的收发。
 - 添加 BT 任务时可在顶层传 `announce_after_complete`，新任务默认 `true`，重复添加时省略则维持原值。详情接口返回相同字段，未恢复来源时为 `null`。关闭后，已开始的会话在整种完成时通告 completed，再尽力发送 stopped。部分文件完成跳过 completed。此开关不关闭 Peer 分享、DHT 或 PEX。
 - 启动配置可传 `start_offline: true`，允许宿主先下发网络和分享策略。Flutter 本机宿主采用此模式。首次获准上线时 Rust 从数据库自动恢复需要运行的任务。
-- `POST /v1/online` 可同时传 `network_disabled` 和 `mobile_restricted`。主动禁网持续到显式传 `network_disabled: false`。仅传 `online: true` 无法解除主动禁网。`GET /v1/session` 返回 `network_disabled` 和 `offline_reason`，后者为 `user_disabled`、`mobile_data_restricted`、`no_network` 或在线时的 null。离线保留任务暂停状态和本地管理接口，网络名额 5 秒内未归还时返回 Draining。
+- `POST /api/{clientId}/online` 可同时传 `network_disabled` 和 `mobile_restricted`。主动禁网持续到显式传 `network_disabled: false`。仅传 `online: true` 无法解除主动禁网。`GET /api/{clientId}/session` 返回 `network_disabled` 和 `offline_reason`，后者为 `user_disabled`、`mobile_data_restricted`、`no_network` 或在线时的 null。离线保留任务暂停状态和本地管理接口，网络名额 5 秒内未归还时返回 Draining。
 - BT Peer 调度按任务及寻址版本区分地址。连接失败、中断和下载超时每次增加 10 秒，最长 30 分钟。校验失败、infohash 不匹配和协议错误独立计数，每次增加 60 秒，最长 2 小时。取得有效元数据或通过整片校验后清零。本机策略拒绝后冷却 30 秒，不累计远端失败。暂停保留冷却，换网清理旧授权。每条下载连接只领取一个 Piece，片内最多 32 个在途 Block，仍受共享窗口限制。新请求等待首帧最多 30 秒，单个 Block 接收正文累计等待对端最多 60 秒。持续传输的托管连接无固定总寿命。
-- `GET /v1/session` 的 `network.sources` 统计已占用的来源名额。内建 BT 出站连接在同一任务、同一寻址版本、同一端点下共用一个候选名额。TCP、直接 µTP 和协调 µTP 各自保留路径授权和失败记录，路径总数受 `routes` 限制。物理连接、并发拨号、同 IP 和带宽限额仍分别执行。
+- `GET /api/{clientId}/session` 的 `network.sources` 统计已占用的来源名额。内建 BT 出站连接在同一任务、同一寻址版本、同一端点下共用一个候选名额。TCP、直接 µTP 和协调 µTP 各自保留路径授权和失败记录，路径总数受 `routes` 限制。物理连接、并发拨号、同 IP 和带宽限额仍分别执行。
 - 公开 BT 任务在绑定元数据后可通过 PEX 引荐发现新节点。有效的 BEP 55 邀请、新引荐与普通候选轮流取用。普通直连在传输层失败后，一次性邀请可以在直连退避期间尝试协调。邀请失效或协调失败不会提前重试直连。身份错误、策略拒绝、无数据和资源限制继续生效。直接 µTP 建连被拒、超时或不可达时，可向在线引荐方请求协调，计入已有 Peer 通道流量。身份不匹配、握手失败、本机策略禁止或名额不足均不触发协调。仅开启 `bt_inbound` 才接受他人发起的会合，通告端口未绑定成功时不在扩展握手中声明。原生 App 不转发第三方地址，私有任务禁用此路径。
 - 关闭入站仍可主动申请协调。多方引荐时优先选可观察到本机 UDP 地址的 µTP 对端。若 A 通过 TCP 主动连接本项目的 B 且没有声明可用端口，B 无法据此向 C 提供 A 的 UDP 地址。B 的诊断日志记录 `reason=missing_initiator_endpoint`，A 只记录实际收到的错误码。
 - 暂停 BT 任务会停止该任务的 Tracker、DHT 查询、主动 PEX 通告和新拨号，撤销待处理的会合，取消在途请求，释放正文窗口和选片权。已握手的文件传输连接可短暂保留，仍计入连接数。暂停期间保留扩展编号和能力变更、处理已引荐地址的撤回，忽略新引荐。仍可收发取消、阻塞等控制帧，也可能收到已经发出的数据。需要断开全部连接时请用 `network_disabled`。
@@ -379,4 +378,4 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 - `state` 取值区分 `unchecked` 未检测、`blocked` 策略禁止、`timeout` 超时、`unreachable` 解析或连接失败、`rejected` 拒绝、`invalid_response` 回包无效、`empty` 正常响应但无节点、`filtered` 全部候选被过滤和 `available` 有可用候选。候选仍需实际拨号和握手。暂停、取消和本地额度耗尽不会将站点记为不可达。
 - [调度时](../src/controller/worker/prepare.rs)检查登记输出。普通文件存在时沿用断点。缺失时撤销无法恢复的片，按原路径补建文件。已提交的 BT 交界片若可从[内部缓存](../docs/bt-parts.md)复核通过，可补写到缺失的输出。BT 和 ED2K 的恢复片在首次上传读取时还要复核，失败不发送。
 - `view.recovery_blocked=true` 表示无法安全访问该任务的输出。本轮禁止下载或分享，保留暂停意图和断点。目录暂时不可用时，检查挂载点和访问权限后可以点“继续”。路径替换等其他受阻原因需排查修复后重启内核。可用 `Remove` 移除任务并保留文件。任务库损坏或数据库 I/O 错误仍可能阻止启动。
-- `Resume` 保留其他范围的暂停意图。单任务 `Resume` 或开启单任务分享时，Rust 按实例读取必要的来源和授权，尝试重建失败的协议驱动或继续磁链布局。HTTP 失败也可单独使用 `/v1/tasks/retry-http`。
+- `Resume` 保留其他范围的暂停意图。单任务 `Resume` 或开启单任务分享时，Rust 按实例读取必要的来源和授权，尝试重建失败的协议驱动或继续磁链布局。HTTP 失败也可单独使用 `/api/{clientId}/tasks/retry-http`。

@@ -16,8 +16,8 @@ cargo test --locked
 | 包 | 入口 | 职责 |
 |---|---|---|
 | `download-kernel` | [src/](src/lib.rs) | 三种协议、任务调度、资源管理与存储 |
-| `download-kernel-native` | [native/](native/src/lib.rs) | `engine_start`、`engine_stop` 和 `/v1` 管理接口 |
-| `download-loopback` | [loopback/](loopback/src/lib.rs) | 回环 HTTP 传输、认证与连接生命周期 |
+| `download-kernel-native` | [native/](native/src/lib.rs) | 启停、端口、HTTP 业务接口、WebSocket 通知和 Iroh 设备互联 |
+| `download-protocol` | [协议](protocol/engine.proto) | Flutter、Rust 和测试客户端共用的 Protobuf 定义 |
 | `download-windows-sparse` | [windows-sparse/](windows-sparse/src/lib.rs) | Windows 专用依赖，隔离文件控制调用，内核继续禁止 unsafe |
 
 [Flutter 接入说明](native/README.md)包含启动参数、命令回执和本地打包方法。GitHub Actions 提供独立的[手动测试](.github/workflows/test.yml)和[手动构建发布](.github/workflows/build.yml)。建议先测试同一提交。构建流程不等待测试结果，默认只上传调试产物。选择 all 并勾选发布后，五个平台的九份原生库全部打包并通过产物检查才发布完整的 `kernel-v*` 正式版。
@@ -34,12 +34,12 @@ cargo test --locked
 
 ### API 5 任务管理
 
-- **接入**　用 `engine_start` 探测 `{"probe":"kernel"}`，API 5 返回 `65541`。回环 HTTP 路径仍使用 `/v1`。每个 Flutter 会话建立一条鉴权的 `GET /v1/tasks/events` 事件流。
-- **添加**　Flutter 向 `POST /v1/tasks/add` 发送 `link` 和绝对目录 `directory`。本地种子先预览，确认时提交请求摘要、指纹、保存目录和文件选择。Rust 保存[任务输入](native/src/api/tasks/input.rs)、用户意图与实际路径，Flutter 不另存来源或添加、删除待办。
-- **重复添加**　BT 按完整的 v1 或 v2 InfoHash 识别相同内容。同一保存目录且已有清单时保留任务号、进度、选片和暂停意图。导入种子补齐尚无清单的磁链时换实例。更换目录时保留旧输出，用新实例建档并复核可复用的交界片。公开磁链不能覆盖私有种子。HTTP 与 ED2K 沿用来源及目标位置判重。重复添加只合并明确提交的设置。
+- **接入**　参见[本机、NAS 和设备互联联调](docs/gateway.md)。三个无参 FFI 入口负责启动、读取端口和停止。
+- **添加**　Flutter 向 `POST /api/{clientId}/tasks/add` 发送 `link` 和绝对目录 `directory`。本地种子先预览，确认时重新提交原件、请求摘要、指纹、保存目录和文件选择。Rust 保存[任务输入](native/src/api/tasks/input.rs)、用户意图与实际路径，Flutter 不另存来源或添加、删除待办。
+- **重复添加**　BT 按完整的 v1 或 v2 InfoHash 识别相同内容。同一保存目录且已有清单时保留任务号、进度和暂停意图，导入种子时按最后一次有效选择更新文件。导入种子补齐尚无清单的磁链时换实例。更换目录时保留旧输出，用新实例建档并复核可复用的交界片。公开磁链不能覆盖私有种子。HTTP 与 ED2K 沿用来源及目标位置判重。重复添加只合并明确提交的设置。
 - **恢复**　启动时加载已提交的任务快照，待调度时再检查输出并恢复驱动。启用 `start_offline` 时先等待宿主允许上线。重启无需再提交链接或种子，进程退出前尚未完成的命令不会被重放。
-- **刷新**　收到 SSE 的 `ready` 或 `changed` 后用 `POST /v1/tasks/changes` 读取变化。首次或游标失效时使用 `POST /v1/tasks/list`，增量只查询变动实例的 `POST /v1/tasks/inspect`。返回对象就更新，成功返回 `null` 才移除。管理操作的变更立即通知，进度首次合并 100 毫秒，连续变化约每 500 毫秒通知一次。空闲时 Flutter 不轮询。
-- **命令**　`POST /v1/commands` 单次请求等待最终回执。失败时 `code` 非零。`Resume` 完成表示允许调度，远端传输在后台继续。`POST /v1/operations` 仅供诊断。
+- **刷新**　收到 WebSocket 的 `ready` 或 `changed` 后用 `POST /api/{clientId}/tasks/changes` 读取变化。首次或游标失效时使用 `POST /api/{clientId}/tasks/list`，增量只查询变动实例的 `POST /api/{clientId}/tasks/inspect`。返回对象就更新，成功返回 `null` 才移除。管理操作的变更立即通知，进度首次合并 100 毫秒，连续变化约每 500 毫秒通知一次。空闲时 Flutter 不轮询。
+- **命令**　`POST /api/{clientId}/commands` 单次请求等待最终回执。失败时 `code` 非零。`Resume` 完成表示允许调度，远端传输在后台继续。`POST /api/{clientId}/operations` 仅供诊断。
 - **删除**　先停止作业并排空资源。`Remove` 保留用户文件，`Purge` 按登记的清单清理受管输出和自建空目录。两者都清理该实例的内部跨文件片缓存与恢复数据，保留共享 BT 元数据及用户种子原件。换目录建档有独立的缓存复用规则。
 
 [原生管理协议](native/README.md#管理协议)列出字段、操作号和事件同步顺序。[任务生命周期实施与验收](docs/task-lifecycle-implementation.md)记录调度、恢复与清理边界。[架构审查与第一批治理](docs/architecture-review.md)记录模块职责、依赖和回归条件。

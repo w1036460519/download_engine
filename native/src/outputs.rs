@@ -455,11 +455,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let config = serde_json::json!({
-            "auth_token":"0".repeat(64), "client_id":"outputs", "document_path":root,
+            "client_id":"outputs", "document_path":root,
             "loopback_only":true, "start_offline":true,
         });
-        let (_, settings) =
-            crate::config::Settings::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+        let settings =
+            crate::config::Settings::local(&serde_json::to_vec(&config).unwrap()).unwrap();
         let (h, worker) = EngineHandle::open(
             settings.runtime().unwrap().controller,
             root.join("tasks.db"),

@@ -60,13 +60,24 @@ fn awaiting(driver: DriverState) -> bool {
 }
 
 impl Service {
-    pub(in crate::api) async fn add(&self, body: &[u8]) -> Result<Value, Error> {
+    pub(in crate::api) async fn add(
+        &self,
+        body: &[u8],
+        torrent: Option<download_kernel::bt::Torrent>,
+    ) -> Result<Value, Error> {
         let mut request: Add = decode(body)?;
         let paused = request.paused;
         let announce = request.announce_after_complete;
         let ratio = request.share_ratio;
         let mut trackers = std::mem::take(&mut request.trackers);
         let source = request.context()?;
+        if let Source::ImportedTorrent(r) = &source {
+            let meta = torrent.as_ref().ok_or(Error::InvalidInput)?;
+            if meta.preview_fingerprint() != Some(&r.fingerprint) {
+                return Err(Error::Conflict);
+            }
+            super::imports::selection_flags(meta, &r.selected)?;
+        }
         let kind = source.kind();
         if kind != Kind::Magnet {
             trackers.clear();
@@ -94,15 +105,16 @@ impl Service {
                 {
                     return Err(Error::Conflict);
                 }
+                self.reselect_locked(id, None, request.selected.clone())
+                    .await?;
             }
-            // 命中时只更新可变配置。保留已有暂停意图、文件选择、输出映射、进度和退避。
             self.merge_existing(id, &source, policy, trackers, announce)
                 .await?;
             self.changes.lock().await.notify(id);
             return self.added(kind, id).await;
         }
         let mut replace = None;
-        if let Some((id, previous)) = self.same_bt_resource(&source).await? {
+        if let Some((id, previous)) = self.same_bt_resource(&source, torrent.as_ref()).await? {
             if previous.directory() == source.directory()
                 && !(kind == Kind::Torrent
                     && self
@@ -114,7 +126,9 @@ impl Service {
                         .selected_size
                         .is_none())
             {
-                // 同目录复用原任务的授权和文件选择。跨来源只合并显式选项。
+                if let Source::ImportedTorrent(r) = &source {
+                    self.reselect_locked(id, None, r.selected.clone()).await?;
+                }
                 self.merge_existing(id, &previous, policy, trackers, announce)
                     .await?;
                 self.changes.lock().await.notify(id);
@@ -140,7 +154,15 @@ impl Service {
             return Err(Error::InvalidInput);
         }
         let id = self
-            .attach(record.source, None, paused, announce, Some(input), replace)
+            .attach(
+                record.source,
+                None,
+                paused,
+                announce,
+                Some(input),
+                replace,
+                torrent,
+            )
             .await?;
         let appended = self.append_trackers(id, record.trackers, true).await;
         self.changes.lock().await.notify(id);
@@ -291,6 +313,7 @@ impl Service {
             Some(id),
             task.paused,
             record.announce_after_complete,
+            None,
             None,
             None,
         )

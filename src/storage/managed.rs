@@ -86,6 +86,15 @@ impl Managed {
         self.written.load(Ordering::Acquire)
     }
 
+    // 播放查询不得让控制器等待磁盘写锁。写入繁忙时由读取方稍后再查。
+    pub(crate) fn http_available(&self, offset: u64) -> Result<u64, Error> {
+        match self.ledger.try_lock() {
+            Ok(state) => Ok(state.written.available_from(offset)),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(0),
+            Err(_) => Err(Error::Storage),
+        }
+    }
+
     fn record_write(&self, state: &mut Ledger, range: Range<u64>) {
         for (part, span) in self.manifest.slices(range.clone()) {
             if part.selected {

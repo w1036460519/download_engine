@@ -54,11 +54,11 @@ impl Service {
     pub(super) async fn same_bt_resource(
         &self,
         source: &TaskContext,
+        preview: Option<&download_kernel::bt::Torrent>,
     ) -> Result<Option<(TaskId, TaskContext)>, Error> {
         let hashes = match source {
             Source::PublicMagnet { uri, .. } => Hashes::magnet(&uri.parsed),
             Source::ImportedTorrent(r) => {
-                let preview = self.preview.lock().await;
                 let torrent = preview
                     .as_ref()
                     .filter(|t| t.preview_fingerprint() == Some(&r.fingerprint))

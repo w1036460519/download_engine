@@ -130,10 +130,10 @@ def check_ios_link(library, targets):
         subprocess.run([
             "xcrun", "--sdk", sdk, "clang", "-target", triple,
             "-I", ROOT / "include", ROOT / "scripts/check_ios_link.c",
-            "-Wl,-dead_strip", "-Wl,-u,_engine_start", "-Wl,-u,_engine_stop",
+            "-Wl,-dead_strip", "-Wl,-u,_engine_start", "-Wl,-u,_engine_get_port", "-Wl,-u,_engine_stop",
             "-Xlinker", "-force_load", "-Xlinker", library,
             "-framework", "Security", "-framework", "CoreFoundation",
-            "-framework", "SystemConfiguration", "-o", OUT / f"link-{target}",
+            "-framework", "SystemConfiguration", "-framework", "Network", "-lresolv", "-o", OUT / f"link-{target}",
         ], check=True)
 
 
@@ -157,6 +157,8 @@ def package(platform, *, smoke_only=False):
         subprocess.run(["codesign", "--verify", output], check=True)
     if smoke_only:
         subprocess.run([sys.executable, ROOT / "scripts/smoke_native.py", output], check=True)
+        subprocess.run([sys.executable, ROOT / "scripts/test_native_devices.py"], check=True,
+                       env={**os.environ, "NATIVE_TEST_LIBRARY": str(output)})
         return
     if platform.extension == "a":
         check_ios_link(output, targets)
@@ -165,7 +167,7 @@ def package(platform, *, smoke_only=False):
         nm = tools / "llvm-nm"
         symbols = subprocess.check_output([nm, "-D", "--defined-only", output], text=True)
         exports = {line.split()[-1] for line in symbols.splitlines() if line.split()}
-        if not {"engine_start", "engine_stop"} <= exports:
+        if not {"engine_start", "engine_get_port", "engine_stop"} <= exports:
             raise RuntimeError("Missing Android native entry points")
     archive = OUT / (output.name + ".tar.gz")
     with tarfile.open(archive, "w:gz", compresslevel=1) as tar:

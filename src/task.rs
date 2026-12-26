@@ -77,6 +77,12 @@ pub(crate) struct Ranges {
 }
 
 impl Ranges {
+    pub(crate) fn available_from(&self, start: u64) -> u64 {
+        self.spans
+            .range(..=start)
+            .next_back()
+            .map_or(0, |(_, end)| end.saturating_sub(start))
+    }
     pub(crate) fn contains(&self, range: &Range<u64>) -> bool {
         self.spans
             .range(..=range.start)
@@ -568,3 +574,36 @@ impl Engine {
 mod content;
 mod recovery;
 mod service;
+
+impl Engine {
+    pub(crate) fn media_available(
+        &self,
+        id: TaskId,
+        path: &std::path::Path,
+        offset: u64,
+    ) -> Result<u64, Error> {
+        let task = self.tasks.get(&id).ok_or(Error::Missing)?;
+        if task.deleting {
+            return Err(Error::Deleting);
+        }
+        let disk = task.managed.as_ref().ok_or(Error::Missing)?;
+        let part = disk
+            .manifest
+            .parts
+            .iter()
+            .find(|part| part.selected && part.file.as_ref().is_some_and(|f| f.path == path))
+            .ok_or(Error::Stale)?;
+        let start = part
+            .span
+            .start
+            .checked_add(offset)
+            .filter(|pos| *pos < part.span.end)
+            .ok_or(Error::InvalidInput)?;
+        let count = if task.key.protocol == Protocol::Http {
+            disk.http_available(start)?
+        } else {
+            task.verified.available_from(start)
+        };
+        Ok(count.min(part.span.end - start))
+    }
+}

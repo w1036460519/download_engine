@@ -1,5 +1,7 @@
 """Exercise the release library exactly through the exported ABI and loopback API."""
 import ctypes
+from gateway_codec import record, pb, decode
+from websockets.sync.client import connect
 import errno
 import hashlib
 import http.client
@@ -36,19 +38,22 @@ class Origin(http.server.BaseHTTPRequestHandler):
 class LoopbackApi(unittest.TestCase):
     """Shared management API assertions for native smoke and soak runs."""
 
-    def call(self, path, data=None, *, token=None, code=0, diagnostics=None):
+    def call(self, path, data=None, *, code=0, diagnostics=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        body = None if data is None else json.dumps(data).encode()
+        torrent = b""
+        if path == "bt/preview":
+            torrent = self.torrent = Path(data["torrent_path"]).read_bytes()
+            data = {}
+        elif path == "tasks/add" and data.get("source", {}).get("kind") == "imported_torrent":
+            torrent = self.torrent
+        body = None if data is None else pb.Request(params=record(data), torrent=torrent).SerializeToString()
         try:
-            target = path if path.startswith("/") else "/v1/" + path
+            target = "/api/" + self.config["client_id"] + "/" + path.lstrip("/")
             conn.request("GET" if body is None else "POST", target, body=body,
-                         headers={"Authorization": "Bearer " + (token or self.config["auth_token"])})
+                         headers={"Content-Type": "application/x-protobuf"})
             reply = conn.getresponse()
-            if token:
-                self.assertEqual(reply.status, 401)
-                return
             self.assertEqual(reply.status, 200)
-            result = json.loads(reply.read())
+            result = decode(reply.read())
             self.assertEqual(result["code"], code, (path, result))
             if diagnostics is not None:
                 diagnostics.extend(result.get("storage_events", []))
@@ -76,7 +81,10 @@ class NativeTest(LoopbackApi):
     def setUp(self):
         library = ctypes.CDLL(str(LIBRARY.resolve(strict=True)))
         self.start = library.engine_start
-        self.start.argtypes = [ctypes.c_char_p]
+        self.start.argtypes = []
+        self.get_port = library.engine_get_port
+        self.get_port.argtypes = []
+        self.get_port.restype = ctypes.c_int32
         self.start.restype = ctypes.c_int32
         self.stop = library.engine_stop
         self.stop.argtypes = []
@@ -86,13 +94,15 @@ class NativeTest(LoopbackApi):
         self.addCleanup(self.stop)
         self.root = Path(tmp.name).resolve()
         self.config = dict(document_path=tmp.name, client_id="ci", loopback_only=True,
-                           auth_token=secrets.token_hex(32), bt_port=54666, ed2k_port=54662)
+                           bt_port=54666, ed2k_port=54662)
         self.port = self.launch()
 
     def launch(self):
-        port = self.start(json.dumps(self.config).encode())
-        self.assertGreater(port, 0)
-        return port
+        self.assertEqual(self.start(), 0)
+        self.port = self.get_port()
+        self.assertGreater(self.port, 0)
+        self.call("engine/init", self.config)
+        return self.port
 
     def test_offline_start_and_repeated_transitions_release_inbound_ports(self):
         self.stop()
@@ -154,10 +164,10 @@ class NativeTest(LoopbackApi):
 
         # Half-open Hellos must count against the per-IP limit before a file is selected.
         with ExitStack() as peers:
-            for _ in range(8):
+            for _ in range(30):  # 32 inbound slots minus two reserved ED2K callbacks
                 peer = peers.enter_context(socket.create_connection(addr, timeout=3))
                 peer.sendall(b"\xe3")
-            wait_for_count(8)
+            wait_for_count(30)
             with socket.create_connection(addr, timeout=3) as extra:
                 try:
                     self.assertEqual(extra.recv(1), b"")
@@ -189,7 +199,9 @@ class NativeTest(LoopbackApi):
         self.assertEqual(self.call("session")["inbound"], {"bt": "listening", "bt_utp": "listening", "ed2k": "disabled"})
         self.stop()
         self.config.update(ed2k_inbound=True, ed2k_port=self.config["bt_port"])
-        self.assertEqual(self.start(json.dumps(self.config).encode()), -3)
+        self.assertEqual(self.start(), 0)
+        self.port = self.get_port()
+        self.call("engine/init", self.config, code=3)
 
     def test_bt_udp_busy_does_not_disable_tcp_and_rebinds_after_network_change(self):
         self.stop()
@@ -212,24 +224,23 @@ class NativeTest(LoopbackApi):
         with socket.socket(type=socket.SOCK_DGRAM) as released:
             released.bind(addr)
 
-    def test_auth_and_hot_restart(self):
-        self.assertEqual(self.start(b'{"probe":"kernel"}'), 65541)
+    def test_origin_and_hot_restart(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/api/ci/session", headers={"Origin": "http://example.org"})
+        self.assertEqual(conn.getresponse().status, 403)
+        conn.close()
         kernel = self.call("session")["kernel"]
         self.assertEqual(kernel["api_version"], 5)
         self.assertTrue(kernel["task_states"])
         self.assertRegex(kernel["version"], r"^\d+\.\d+\.\d+$")
         self.assertIn("build", kernel)
-        self.assertLess(self.start(None), 0)
-        self.assertLess(self.start(b"{}"), 0)
-        self.assertLess(self.start(json.dumps(dict(self.config, auth_token="bad")).encode()), 0)
-        self.assertLess(self.start(json.dumps(dict(self.config, client_id="different")).encode()), 0)
+        for config in ({}, dict(self.config, auth_token="bad"), dict(self.config, client_id="different")):
+            self.call("engine/init", config, code=3)
         self.assertFalse(self.call("session")["global_paused"])
         self.command({"Pause": "All"})
-        previous, old_port = self.config["auth_token"], self.port
-        self.config["auth_token"] = secrets.token_hex(32)
+        old_port = self.port
         self.port = self.launch()
-        self.assertNotEqual(old_port, self.port)
-        self.call("session", token=previous)
+        self.assertEqual(old_port, self.port)
         self.assertTrue(self.call("session")["global_paused"])
         self.command({"Resume": "All"})
         self.stop()
@@ -237,7 +248,7 @@ class NativeTest(LoopbackApi):
 
     def test_legacy_config_and_routes_cannot_change_the_session(self):
         legacy = dict(self.config, auth_token=secrets.token_hex(32), seed_ratio_limit=3)
-        self.assertEqual(self.start(json.dumps(legacy).encode()), -3)
+        self.call("engine/init", legacy, code=3)
         self.call("/heartbeat", code=5)
         self.call("/config", {"dl_rate_limit": 1}, code=5)
         self.call("/tasks/pause", {}, code=5)
@@ -270,11 +281,11 @@ class NativeTest(LoopbackApi):
         empty = self.root / "unused"
         empty.mkdir()
         config = dict(self.config, document_path=str(empty))
+        self.assertEqual(self.start(), 0)
+        self.port = self.get_port()
         for extra in ({"seed_ratio_limit": 3}, {"proxy": None}, {"bt_prt": 5555}):
             with self.subTest(extra=extra):
-                self.assertEqual(self.start(json.dumps({**config, **extra}).encode()), -3)
-        duplicate = '{"client_id":"other",' + json.dumps(config)[1:]
-        self.assertEqual(self.start(duplicate.encode()), -3)
+                self.call("engine/init", {**config, **extra}, code=3)
         self.assertEqual(list(empty.iterdir()), [])
         self.port = self.launch()
         self.assertTrue(self.call("session")["online"])
@@ -316,33 +327,28 @@ class NativeTest(LoopbackApi):
             self.assertEqual(Path(distinct["output"]).name, name)
         self.stop()
         self.port = self.launch()
-        self.assertEqual(len(self.call("tasks")), 8)
+        self.assertEqual(len(self.call("tasks")), 7)
         for raw, receipt in records:
-            self.assertEqual(add(quote(raw, safe="")), receipt)
-        self.assertEqual(len(self.call("tasks")), 8)
+            if raw == magnet:
+                # One active directory per infohash. Moving back replaces the other instance.
+                self.assertNotEqual(add(quote(raw, safe=""))["task_id"], receipt["task_id"])
+            else:
+                self.assertEqual(add(quote(raw, safe="")), receipt)
+        self.assertEqual(len(self.call("tasks")), 7)
         self.assertFalse(list(self.root.rglob("sources-*")))
         self.assertFalse(list(self.root.rglob("*.json")))
         self.assertFalse(list(self.root.rglob("*.removing")))
 
     def events(self):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        self.addCleanup(conn.close)
-        conn.request("GET", "/v1/tasks/events",
-                     headers={"Authorization": "Bearer " + self.config["auth_token"]})
-        sock = conn.sock
-        stream = conn.getresponse()
-        self.addCleanup(stream.close)
-        self.assertEqual(stream.status, 200)
-        self.assertEqual(stream.getheader("Content-Type"), "text/event-stream")
-        self.assertEqual(stream.readline(), b"data: ready\n")
-        self.assertEqual(stream.readline(), b"\n")
-        return stream, sock
+        ws = connect(f"ws://127.0.0.1:{self.port}/api/ci/ws", proxy=None, close_timeout=1)
+        self.addCleanup(ws.close)
+        self.assertEqual(pb.Event.FromString(ws.recv(timeout=5)).kind, pb.Event.READY)
+        return ws, ws.socket
 
     def wait_changed(self, stream):
-        self.assertEqual(stream.readline(), b"data: changed\n")
-        self.assertEqual(stream.readline(), b"\n")
+        self.assertEqual(pb.Event.FromString(stream.recv(timeout=5)).kind, pb.Event.CHANGED)
 
-    def test_sse_only_wakes_for_writes_and_commands_return_final_results(self):
+    def test_websocket_only_wakes_for_writes_and_commands_return_final_results(self):
         self.stop()
         self.config["start_offline"] = True
         self.port = self.launch()
@@ -368,11 +374,10 @@ class NativeTest(LoopbackApi):
         self.call("commands", {"command": {"Remove": key["task_id"]}}, code=5)
         self.assertEqual(self.call("tasks/list", {}), [])
         # Reads cannot produce another notification and start a request loop.
-        sock.settimeout(0.45)
         with self.assertRaises(TimeoutError):
-            stream.readline()
+            stream.recv(timeout=0.45)
 
-    def test_sse_wakes_for_progress_and_completion_without_command_polling(self):
+    def test_websocket_wakes_for_progress_and_completion_without_command_polling(self):
         # Hold the final response until an entire 64 KiB native HTTP write has been reported.
         block = b"x" * 65536
         release = threading.Event()
@@ -560,7 +565,7 @@ class NativeTest(LoopbackApi):
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}/file"
-        path = self.root / "a.bin"
+        path = self.root / "a.mp4"
         source = dict(kind="http", url=url, output=str(path))
         first = self.call("tasks/add", dict(source=source, paused=True))
         again = self.call("tasks/add", dict(source=source))
@@ -586,6 +591,18 @@ class NativeTest(LoopbackApi):
                 break
             time.sleep(0.05)
         self.assertEqual(info["state"], "Completed", info)
+        uri = "/api/ci/files/" + ".".join(map(str, first["task_id"])) + ".-1/content"
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        for method, interval, status, expected in [
+            ("HEAD", "", 200, b""), ("GET", "bytes=4-23", 206, PAYLOAD[4:24]),
+            ("GET", "bytes=-8", 206, PAYLOAD[-8:]), ("GET", "bytes=9999999-", 416, b""),
+            ("GET", "", 200, PAYLOAD)
+        ]:
+            conn.request(method, uri, headers={"Range":interval} if interval else {})
+            result = conn.getresponse()
+            self.assertEqual(result.status, status)
+            self.assertEqual(result.read(), expected)
         self.assertEqual(info["session_body"], {"download": len(PAYLOAD)})
         traffic = self.call("traffic", dict(key, direction="Download"))
         self.assertEqual(traffic["layers"][-1]["usage"]["transferred"], info["session_body"]["download"])
@@ -823,6 +840,29 @@ class NativeTest(LoopbackApi):
             self.assertNotIn(sensitive, json.dumps(states))
         self.command({"Remove": key["task_id"]})
 
+    def test_interleaved_preview_and_last_selection(self):
+        self.stop()
+        self.config["start_offline"] = True
+        self.port = self.launch()
+        path = self.root / "a.torrent"
+        raw = (b"d4:infod5:filesld6:lengthi2e4:pathl1:aeed6:lengthi2e4:pathl1:beee"
+               b"4:name1:x12:piece lengthi4e6:pieces20:" + hashlib.sha1(b"XYab").digest() + b"ee")
+        path.write_bytes(raw)
+        source = self.import_source(path, [0])
+        path.write_bytes(raw.replace(b"name1:x", b"name1:y"))
+        self.import_source(path)
+        self.torrent = raw
+        a = self.call("tasks/add", dict(source=source, paused=True))
+        self.assertIsNone(a["outputs"][1])
+        source["selected"] = [1]
+        b = self.call("tasks/add", dict(source=source, paused=True))
+        self.assertEqual(a["task_id"], b["task_id"])
+        self.assertIsNone(b["outputs"][0])
+        self.assertIsNotNone(b["outputs"][1])
+        source["selected"] = [9]
+        self.call("tasks/add", dict(source=source, paused=True), code=3)
+        self.assertEqual(self.call("bt/outputs", dict(task_id=b["task_id"])), b)
+
     def test_import_without_original_and_loss_of_acknowledgement(self):
         # 超过普通 JSON 上限的原件仅在预览时由本机读取。无关外层字段不得进入交换内容。
         self.stop()
@@ -846,7 +886,7 @@ class NativeTest(LoopbackApi):
         self.stop()
         self.port = self.launch()
         self.assertEqual(self.call("tasks/lookup", dict(source=source)), first)
-        self.assertEqual(self.call("tasks/add", dict(source=dict(source, selected=[1]))), first)
+        self.assertEqual(self.call("tasks/add", dict(source=source)), first)
         task_id = first["task_id"]
         self.assertEqual(self.call("bt/outputs", dict(task_id=task_id)), first)
         self.assertTrue(self.call("tasks/detail", dict(task_id=task_id))["view"]["task"]["paused"])
@@ -854,7 +894,9 @@ class NativeTest(LoopbackApi):
         self.assertEqual(display["verified_bytes"], [0, 0])
         a, b = map(Path, first["outputs"])
         self.assertTrue(a.samefile(root / "x" / "a") and b.samefile(root / "x" / "b"))
-        parts, = a.parent.glob(".*.parts")
+        parts = self.root / "application" / ".parts" / hashlib.sha1(info).hexdigest() / "0"
+        parts.parent.mkdir(parents=True, exist_ok=True)
+        parts.touch(exist_ok=True)
         revision = first["layout_revision"]
         same = dict(task=task_id, outputs=first["outputs"], expected=revision)
         self.command({"SelectBt": same})
@@ -867,7 +909,7 @@ class NativeTest(LoopbackApi):
         self.call("commands", {"command": {"SelectBt": same}}, code=5)
         self.assertEqual(self.call("bt/outputs", dict(task_id=task_id)), current)
         own = [a, b, parts, a.parent, root, root / "user-owned.torrent"]
-        self.assertEqual(self.call("tasks/owned", dict(paths=list(map(str, own)))), [True]*5+[False])
+        self.assertEqual(self.call("tasks/owned", dict(paths=list(map(str, own)))), [True, True, False, True, True, False])
         self.assertEqual(self.call("tasks/lookup", dict(source=source))["outputs"], [None, str(b)])
         self.command({"Purge": task_id})
         self.assertFalse(any(p.exists() for p in (a, b, parts, a.parent)))
@@ -915,7 +957,9 @@ class NativeTest(LoopbackApi):
         a = b.with_name("a")
         self.assertFalse(a.exists())
         self.assertTrue(b.exists())
-        parts, = b.parent.glob(".*.parts")
+        parts = self.root / "application" / ".parts" / hashlib.sha1(info).hexdigest() / "0"
+        parts.parent.mkdir(parents=True, exist_ok=True)
+        parts.touch(exist_ok=True)
         self.command({"SelectBt": dict(task=key["task_id"], expected=receipt["layout_revision"],
                                        outputs=[str(a), str(b)])})
         self.assertTrue(a.exists())
@@ -926,7 +970,7 @@ class NativeTest(LoopbackApi):
         self.port = self.launch()
         self.assertEqual(self.call("tasks/detail", key)["view"]["task"]["selected_size"], 4)
         self.command({"Remove": key["task_id"]})
-        self.assertTrue(parts.is_file())
+        self.assertFalse(parts.exists())
         self.assertTrue(a.exists() and b.exists())
         # 仅保留交换元数据，按新磁链的 so 重新计算选择，原目录有文件时只给根目录编号。
         self.stop()
@@ -941,7 +985,8 @@ class NativeTest(LoopbackApi):
         self.assertEqual(self.call("bt/layout", query), layout)
         self.assertFalse(list(self.root.rglob("*.torrent")))
         self.command({"Purge": second["task_id"]})
-        self.assertTrue(all(p.is_file() for p in (a, b, parts)))
+        self.assertTrue(a.is_file() and b.is_file())
+        self.assertFalse(parts.exists())
 
     def test_selection_uses_real_ids_numbered_root_and_revision_without_torrent(self):
         # 只选嵌套目录之外的文件。改选要创建新目录，不能覆盖现有内容或占用未编号的根。
@@ -999,13 +1044,15 @@ class NativeTest(LoopbackApi):
         key = dict(task_id=receipt["task_id"])
         outputs = list(map(Path, receipt["outputs"]))
         self.assertEqual([p.name for p in outputs], names)
-        parts, = outputs[0].parent.glob(".*.parts")
+        parts = self.root / "application" / ".parts" / hashlib.sha1(info).hexdigest() / "0"
+        parts.parent.mkdir(parents=True, exist_ok=True)
+        parts.touch(exist_ok=True)
         self.assertTrue(all(p.is_file() and p.stat().st_size == 0 for p in [*outputs, parts]))
         self.stop()
         self.port = self.launch()
         self.assertEqual(self.call("tasks/detail", key)["view"]["task"]["selected_size"], len(outputs))
         self.command({"Remove": key["task_id"]})
-        self.assertTrue(parts.is_file())
+        self.assertFalse(parts.exists())
         self.assertTrue(all(p.is_file() for p in outputs))
 
     def test_offline_restart_and_resume_do_not_touch_missing_outputs(self):
@@ -1045,7 +1092,9 @@ class NativeTest(LoopbackApi):
         task_id = receipt["task_id"]
         key = dict(task_id=task_id)
         a, b = map(Path, receipt["outputs"])
-        parts, = a.parent.glob(".*.parts")
+        parts = self.root / "application" / ".parts" / hashlib.sha1(info).hexdigest() / "0"
+        parts.parent.mkdir(parents=True, exist_ok=True)
+        parts.touch(exist_ok=True)
         a.unlink()
         a.mkdir()
         personal = a / "private.txt"

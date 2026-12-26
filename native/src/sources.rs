@@ -5,11 +5,10 @@ use download_kernel::{
     bt::{self, Torrent, dht, pex, tracker},
     ed2k::{self, kad, server},
     runtime::{BtConfig, BtDht, BtUtp, Ed2kConfig, Ed2kKad, Ed2kServer},
-    storage::{Entry, StorageResult},
+    storage::Entry,
     transfer::DiskId,
 };
 use std::{
-    io::Read,
     net::{Ipv4Addr, SocketAddrV4},
     num::NonZeroU16,
     path::PathBuf,
@@ -210,31 +209,6 @@ fn ed_config(s: &Settings, port: NonZeroU16) -> Result<Ed2kConfig, i32> {
         incoming: None,
         session_timeout: SESSION,
     })
-}
-
-/// 用户只在预览阶段授权读取原件。确认和恢复按摘要查找预览或任务库。
-pub async fn preview_torrent(path: PathBuf) -> Result<Torrent, Error> {
-    const MAX: u64 = 16 * 1024 * 1024;
-    tokio::task::spawn_blocking(move || {
-        if !path.is_absolute()
-            || !path
-                .metadata()
-                .storage("torrent_metadata", &path)
-                .map_err(|_| Error::InvalidInput)?
-                .is_file()
-        {
-            return Err(Error::InvalidInput);
-        }
-        let mut data = Vec::new();
-        std::fs::File::open(&path)
-            .storage("open_torrent", &path)?
-            .take(MAX + 1)
-            .read_to_end(&mut data)
-            .storage("read_torrent", &path)?;
-        Torrent::preview(&data).map_err(|_| Error::InvalidInput)
-    })
-    .await
-    .map_err(|_| Error::Closed)?
 }
 
 pub fn entries(meta: &Torrent, outputs: Vec<Option<PathBuf>>) -> Result<Vec<Entry>, Error> {
