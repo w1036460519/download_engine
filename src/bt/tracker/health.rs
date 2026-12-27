@@ -574,7 +574,7 @@ pub(crate) async fn task_statuses(
     if let Some(rows) = live_statuses(handle, id) {
         return Ok(rows);
     }
-    Ok(SavedResume::read(handle, id)
+    Ok(SavedResume::read_trackers(handle, id)
         .await?
         .map(|saved| saved.statuses())
         .unwrap_or_default())
@@ -597,7 +597,7 @@ pub(crate) async fn task_endpoints(
         return Ok(plan.options.borrow().sites.iter().map(endpoint).collect());
     }
     // v7 只有摘要，不能按顺序猜测。
-    Ok(match SavedResume::read(handle, id).await? {
+    Ok(match SavedResume::read_trackers(handle, id).await? {
         Some(SavedResume::Current(data)) => data
             .trackers
             .iter()
@@ -612,9 +612,7 @@ pub(crate) async fn saved_announce(
     handle: &EngineHandle,
     id: TaskId,
 ) -> Result<Option<bool>, Error> {
-    Ok(SavedResume::read(handle, id)
-        .await?
-        .map(|saved| saved.announce_after_complete()))
+    handle.saved_announce(id).await
 }
 
 #[cfg(test)]

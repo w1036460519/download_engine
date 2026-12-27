@@ -366,6 +366,13 @@ class NativeTest(LoopbackApi):
             self.assertFalse(changes["reset"])
             self.assertEqual(changes["task_ids"], [key["task_id"]])
             cursor = changes["cursor"]
+            self.assertEqual(len(changes["summaries"]), int(paused is not None))
+            if paused is not None:
+                summary = changes["summaries"][0]
+                self.assertEqual(summary["task_id"], key["task_id"])
+                self.assertIs(summary["view"]["task"]["paused"], paused)
+                self.assertFalse({"metrics", "connections", "pieces", "session_body"} & summary.keys())
+                self.assertNotIn("display", summary)
             row = self.call("tasks/inspect", key)
             if paused is None:
                 self.assertIsNone(row)
@@ -472,6 +479,8 @@ class NativeTest(LoopbackApi):
         self.assertNotIn("secret", json.dumps(changed))
         self.assertNotIn("secret", json.dumps(self.call("tasks")))
         first, = self.call("tasks/list", {})
+        self.assertEqual(self.call("tasks/list", dict(task_ids=[task_id])), [first])
+        self.assertEqual(self.call("tasks/list", dict(task_ids=[])), [])
         self.assertEqual(first["display"]["name"], "one")
         Path(entry["output"]).unlink()
         self.assertEqual(self.call("tasks/inspect", key)["display"], first["display"])
@@ -795,6 +804,45 @@ class NativeTest(LoopbackApi):
         self.call("bt/layout", dict(query, directory=str(self.root / "other")), code=5)
         self.call("bt/layout", dict(query, uri=None), code=3)
         self.assertFalse(list(self.root.glob("*.torrent")))
+
+        # 完成后离线重启，重复查看详情仍可直接取回文件与校验长度。
+        self.stop()
+        self.config["start_offline"] = True
+        self.port = self.launch()
+        for _ in range(2):
+            detail = self.call("tasks/inspect", key)
+            self.assertEqual(detail["state"], "Completed")
+            display = detail["display"]
+            self.assertEqual(display["outputs"], [str(path)])
+            self.assertEqual(display["file_ids"], [0])
+            self.assertEqual(display["lengths"], [len(payload)])
+            self.assertEqual(display["verified_bytes"], [len(payload)])
+
+        history = self.call("bt/peers", key)
+        self.assertTrue(any(item["endpoint"] == row["endpoint"] for item in history))
+        self.assertFalse(any(item["state"] in ("connected", "connecting") for item in history))
+        self.assertTrue(self.call("bt/trackers", key))
+        self.command({"Priority": [key["task_id"], 2]})
+        # 模拟 Flutter 启动前后同步分享设置，未达到目标也不能恢复已完成的任务。
+        self.command({"Policy": [key["task_id"], "Unlimited"]})
+        self.command({"GlobalSharing": False})
+        self.stop()
+        self.port = self.launch()
+        self.command({"GlobalSharing": True})
+        self.command({"Policy": [key["task_id"], {"Ratio": 10}]})
+        self.call("online", {"online": True})
+        summary, = self.call("tasks/list", {})
+        self.assertEqual(summary["state"], "Completed")
+        self.assertEqual(summary["view"]["task"]["share"], "Stopped")
+        self.assertFalse(summary["view"]["task"]["manual_stop"])
+        self.assertEqual(summary["view"]["task"]["policy"], {"Ratio": 10})
+        self.assertEqual(summary["view"]["priority"], 2)
+        self.assertNotIn("outputs", summary["display"])
+        self.assertEqual(self.call("tasks/inspect", key)["display"]["lengths"], [len(payload)])
+        self.command({"Remove": key["task_id"]})
+        self.assertIsNone(self.call("tasks/inspect", key))
+        self.assertEqual(self.call("tasks/list", {}), [])
+        self.assertTrue(path.is_file())
 
     def test_tracker_health_exposes_only_local_endpoints(self):
         requests = []

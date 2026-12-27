@@ -102,6 +102,75 @@ pub(crate) struct PeerStatus {
     validation_failures: u8,
 }
 
+impl History {
+    fn bounded_stats(&self, wall: u64) -> PeerStats {
+        let mut stats = self.stats;
+        if let Some(at) = stats.next_at_ms.as_mut() {
+            let ceiling = BT_TRANSPORT
+                .delay(self.transport_failures)
+                .max(BT_VALIDATION.delay(self.validation_failures));
+            *at = (*at).min(wall.saturating_add(ceiling.as_millis() as u64));
+        }
+        stats
+    }
+}
+
+impl PeerStatus {
+    fn sort(rows: &mut [Self]) {
+        rows.sort_unstable_by_key(|r| {
+            (
+                match r.state {
+                    "connected" => 0,
+                    "connecting" => 1,
+                    "discovered" => 2,
+                    "idle" => 3,
+                    _ => 4,
+                },
+                r.endpoint,
+                r.swarm,
+            )
+        });
+    }
+
+    /// 只读历史直接生成展示行，不创建拨号池、活动连接或重试计时器。
+    pub(super) fn saved(endpoints: Vec<PeerEndpoint>) -> Vec<Self> {
+        let now = wall_ms();
+        let mut rows = Vec::new();
+        for peer in endpoints.into_iter().take(MAX_HISTORY) {
+            if !address_ok(peer.endpoint) {
+                continue;
+            }
+            for row in peer.history.into_iter().take(2) {
+                let mut stats = row.bounded_stats(now);
+                stats.next_at_ms = stats.next_at_ms.filter(|&at| at > now);
+                let state = if stats.next_at_ms.is_some() {
+                    "backoff"
+                } else if stats.last_attempt_at_ms.is_some() {
+                    "idle"
+                } else {
+                    "discovered"
+                };
+                rows.push(Self {
+                    endpoint: peer.endpoint,
+                    swarm: row.swarm,
+                    stats,
+                    state,
+                    transport_failures: row.transport_failures,
+                    validation_failures: row.validation_failures,
+                });
+                if rows.len() == MAX_HISTORY {
+                    break;
+                }
+            }
+            if rows.len() == MAX_HISTORY {
+                break;
+            }
+        }
+        Self::sort(&mut rows);
+        rows
+    }
+}
+
 impl PeerPool {
     pub fn statuses(&self) -> Vec<PeerStatus> {
         let now = wall_ms();
@@ -129,19 +198,7 @@ impl PeerPool {
                 }
             })
             .collect();
-        rows.sort_unstable_by_key(|r| {
-            (
-                match r.state {
-                    "connected" => 0,
-                    "connecting" => 1,
-                    "discovered" => 2,
-                    "idle" => 3,
-                    _ => 4,
-                },
-                r.endpoint,
-                r.swarm,
-            )
-        });
+        PeerStatus::sort(&mut rows);
         rows
     }
 
@@ -193,14 +250,10 @@ impl PeerPool {
                 if !swarms[usize::from(row.swarm == Swarm::V2)] {
                     continue;
                 }
-                let mut stats = row.stats;
-                let ceiling = BT_TRANSPORT
-                    .delay(row.transport_failures)
-                    .max(BT_VALIDATION.delay(row.validation_failures));
-                let until = stats.next_at_ms.as_mut().map(|at| {
-                    *at = (*at).min(wall.saturating_add(ceiling.as_millis() as u64));
-                    now + Duration::from_millis(at.saturating_sub(wall))
-                });
+                let stats = row.bounded_stats(wall);
+                let until = stats
+                    .next_at_ms
+                    .map(|at| now + Duration::from_millis(at.saturating_sub(wall)));
                 pool.retry.insert(
                     (row.swarm, peer.endpoint),
                     Retry {
@@ -248,6 +301,12 @@ mod tests {
         let restored = |swarms| PeerPool::restore(serde_json::from_slice(&bytes).unwrap(), swarms);
         let before = wall_ms();
         let both = restored([true, true]);
+        let rows = PeerStatus::saved(snapshot);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].state, "discovered");
+        assert_eq!(rows[0].stats.successes, 7);
+        assert_eq!(rows[1].state, "backoff");
+        assert_eq!(rows[1].transport_failures, 2);
         let first = both.retry[&v1];
         assert_eq!(first.failures, [2, 0]);
         assert!(first.stats.sources.explicit && first.stats.sources.pex);

@@ -144,7 +144,7 @@ fn upgrade_preserves_sources_snapshots_and_limits_without_replaying_inflight_com
     let root = dir.path().canonicalize().unwrap();
     let id = TaskId(111, 1);
     let scope = Scope::Task(id, Direction::Download);
-    let task = TaskState {
+    let task: TaskState = TaskState {
         id,
         key: TaskKey {
             protocol: Protocol::Bt,
@@ -317,6 +317,51 @@ fn partial_torrent(root: &Path, id: TaskId) -> (Vec<u8>, TaskState, crate::stora
         evidence: torrent.evidence(0).unwrap(),
     };
     (bytes, state, first)
+}
+
+#[test]
+fn completed_unlimited_tasks_do_not_restore_managed_tasks_or_sampling_history() {
+    use crate::controller::{SpeedSample, TaskMetrics};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let app = root.join("application");
+    fs::create_dir(&app).unwrap();
+    let mut db = Database::open_at(&app.join("idle.db"), true).unwrap();
+    let id = TaskId(db.namespace, 1);
+    let (_, mut state, _) = partial_torrent(&root, id);
+    state.completed = true;
+    state.paused = false;
+    state.policy = SharePolicy::Unlimited;
+    db.save(&[state]).unwrap();
+    db.save_metrics(&[(
+        id,
+        TaskMetrics {
+            max_download_rate: 42,
+            speed_history: vec![SpeedSample::default()],
+            ..Default::default()
+        },
+    )])
+    .unwrap();
+    let recovered = db.recover().unwrap();
+    assert!(recovered.tasks.is_empty() && recovered.metrics.is_empty());
+    let (task, key, summary) = recovered.archived.into_iter().next().unwrap();
+    assert_eq!(task, id);
+    assert_eq!(summary.view.task.share, crate::Share::Stopped);
+    assert!(!summary.view.task.manual_stop);
+    assert_eq!(summary.view.task.policy, SharePolicy::Unlimited);
+    let mut engine = crate::Engine::default();
+    engine.index_completed(id, key, summary).unwrap();
+    for _ in 0..2 {
+        assert_eq!(engine.list_ids(), vec![id]);
+        assert_eq!(summary.view.rates.max_download_rate, 42);
+        assert_eq!(
+            db.completed_files(id, summary).unwrap().verified_bytes,
+            vec![Some(8)]
+        );
+        assert_eq!(db.stored_metrics(id).unwrap().speed_history.len(), 1);
+        assert!(engine.ids().is_empty());
+        assert!(engine.current_disk(id).is_none());
+    }
 }
 
 #[test]

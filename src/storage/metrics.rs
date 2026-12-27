@@ -4,20 +4,23 @@ use super::{
     database::{decode, encode},
 };
 use crate::{Error, TaskId, controller::TaskMetrics};
+use rusqlite::OptionalExtension;
 use rusqlite::params;
-use std::collections::HashMap;
 
 impl Database {
-    pub(super) fn load_metrics(&self) -> Result<HashMap<TaskId, TaskMetrics>, Error> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT task,metrics FROM task_resume WHERE metrics IS NOT NULL")?;
-        let mut rows = stmt.query([])?;
-        let mut metrics = HashMap::new();
-        while let Some(row) = rows.next()? {
-            metrics.insert(TaskId(self.namespace, row.get(0)?), decode(row.get(1)?)?);
+    pub(crate) fn stored_metrics(&self, id: TaskId) -> Result<TaskMetrics, Error> {
+        if id.0 != self.namespace {
+            return Err(Error::Missing);
         }
-        Ok(metrics)
+        let raw: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT metrics FROM task_resume WHERE task=?1 AND metrics IS NOT NULL",
+                [id.1],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.map(decode).transpose()?.unwrap_or_default())
     }
 
     pub(crate) fn save_metrics(&mut self, changes: &[(TaskId, TaskMetrics)]) -> Result<(), Error> {

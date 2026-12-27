@@ -33,8 +33,16 @@ fn respond<T>(
 }
 
 impl Worker {
-    fn task_view(&self, id: TaskId) -> Result<TaskView, Error> {
+    pub(super) fn task_view(&self, id: TaskId) -> Result<TaskView, Error> {
         let task = self.engine.snapshot(id)?;
+        if let Some(row) = self.engine.archived.get(&id) {
+            return Ok(TaskView {
+                task,
+                global_paused: self.scheduler.gates.all,
+                protocol_paused: self.scheduler.gates.protocols.contains(&task.protocol),
+                ..row.view
+            });
+        }
         let mut rates = self.metrics.rates(id);
         if !self.online
             || task.deleting
@@ -96,13 +104,13 @@ impl Worker {
         match query {
             Query::Ids(reply) => {
                 respond(reply, matches!(change, Change::Membership(_)), wait, || {
-                    Ok(self.engine.ids())
+                    Ok(self.engine.list_ids())
                 });
             }
             Query::List(reply) => {
                 respond(reply, !matches!(change, Change::Stable), wait, || {
                     self.engine
-                        .ids()
+                        .list_ids()
                         .into_iter()
                         .map(|id| Ok((id, self.task_view(id)?)))
                         .collect()
@@ -137,7 +145,10 @@ impl Worker {
             }
             Query::Metrics(id, reply) => {
                 respond(reply, !matches!(change, Change::Stable), wait, || {
-                    self.metrics.view(&self.engine, id)
+                    if self.engine.archived.contains_key(&id) {
+                        return Ok(None);
+                    }
+                    self.metrics.view(&self.engine, id).map(Some)
                 });
             }
             Query::Lookup(id, expected, reply) => {

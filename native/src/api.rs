@@ -19,7 +19,6 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-type FileSpecs = Arc<[(usize, u64)]>;
 type LayoutJobs = HashMap<TaskId, tokio::task::JoinHandle<Result<(), Error>>>;
 
 #[derive(Default, Clone)]
@@ -31,7 +30,6 @@ pub struct Logs {
 pub struct Service {
     pub events: tokio::sync::watch::Receiver<()>,
     changes: Arc<Mutex<changes::Changes>>,
-    file_specs: Mutex<HashMap<TaskId, FileSpecs>>,
     tracker_updates: Mutex<HashMap<TaskId, Value>>,
     unavailable: Arc<Mutex<HashSet<TaskId>>>,
     /// 同一服务上查询丢失的添加回执前，等待在途添加退出。
@@ -86,7 +84,6 @@ impl Service {
         let service = Self {
             events: changes.subscribe(kernel.io_events()),
             changes: Arc::new(Mutex::new(changes)),
-            file_specs: Mutex::default(),
             tracker_updates: Mutex::default(),
             unavailable: Arc::default(),
             adding: Arc::default(),
@@ -282,7 +279,7 @@ impl Service {
                 self.lookup(body).await
             }
             ("POST", "/tasks/changes") => self.changes(body).await,
-            ("POST", "/tasks/list") => self.list_display().await,
+            ("POST", "/tasks/list") => self.list_display(body).await,
             ("POST", "/tasks/inspect") => self.inspect(decode::<Task>(body)?.task_id, true).await,
             ("POST", "/tasks/detail") => self.inspect(decode::<Task>(body)?.task_id, false).await,
             ("POST", "/tasks/retry-http") => {

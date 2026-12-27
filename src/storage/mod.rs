@@ -105,7 +105,7 @@ pub(crate) async fn lookup_output_alias(output: PathBuf) -> Result<Option<PathBu
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct TaskState {
+pub(crate) struct TaskState<M = Manifest> {
     pub id: TaskId,
     pub key: TaskKey,
     pub size: u64,
@@ -117,8 +117,7 @@ pub(crate) struct TaskState {
     #[serde(default)]
     pub served: std::time::Duration,
     pub completed: bool,
-    #[serde(default)]
-    pub manifest: Option<Manifest>,
+    pub manifest: Option<M>,
     #[serde(default)]
     pub stream_end: Option<StreamEnd>,
     #[serde(default)]
@@ -188,7 +187,15 @@ pub(crate) struct Settings {
     pub slots: Option<Slots>,
 }
 
+/// 仅用于已完成任务列表。不持有文件、分片、协议或历史曲线。
+#[derive(Clone, Copy)]
+pub(crate) struct Archived {
+    pub view: crate::controller::TaskView,
+    pub explicit_padding: bool,
+}
+
 pub(crate) struct Recovery {
+    pub archived: Vec<(TaskId, TaskKey, Archived)>,
     pub settings: Settings,
     pub limits: Vec<(crate::Scope, crate::controller::SavedLimit)>,
     pub tasks: Vec<RecoveredTask>,

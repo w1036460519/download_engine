@@ -7,6 +7,13 @@ pub use catalog::BtOutputs;
 mod diagnostics;
 mod lookup;
 mod management;
+
+/// 列表仅取首个选中输出，不展开多文件路径或进度。
+pub struct ListInput {
+    pub id: TaskId,
+    pub input: Vec<u8>,
+    pub first: Option<std::path::PathBuf>,
+}
 pub(crate) mod metrics;
 pub use diagnostics::{LimitView, SavedLimit, SessionView, TrafficView};
 pub use metrics::{SpeedSample, TaskMetrics, TaskRates};
@@ -186,6 +193,8 @@ pub(crate) trait PublicationIndex: Send + Sync {
 
 enum Message {
     PrepareTask(TaskId, Reply<()>),
+    StoredMetrics(TaskId, Reply<TaskMetrics>),
+    SavedAnnounce(TaskId, Reply<Option<bool>>),
     TaskResume(TaskId, Option<Vec<u8>>, Reply<Option<Vec<u8>>>),
     ServerLease(
         std::sync::Weak<dyn PublicationIndex>,
@@ -238,6 +247,7 @@ enum Message {
     Online(bool, Reply<()>),
     GetConfig(String, Reply<Option<Vec<u8>>>),
     SetConfig(String, Option<Vec<u8>>, Reply<()>),
+    ListInputs(Option<Vec<TaskId>>, Reply<Vec<ListInput>>),
     TaskInputs(Option<TaskId>, Reply<Vec<(TaskId, Vec<u8>)>>),
     Submit(
         Command,
@@ -250,7 +260,7 @@ enum Message {
     RegisterDirectories(TaskId, Vec<std::path::PathBuf>, Reply<()>),
     FindImport(String, Reply<Option<TaskId>>),
     FindBtHash(crate::bt::catalog::Hashes, Reply<Option<TaskId>>),
-    BtOutputs(TaskId, Reply<BtOutputs>),
+    BtOutputs(TaskId, bool, Reply<BtOutputs>),
     MediaAvailable(TaskId, Arc<std::path::PathBuf>, u64, Reply<u64>),
     RestoreImport(
         TaskId,
@@ -329,6 +339,10 @@ impl EngineHandle {
     pub(crate) async fn dht_lease(&self) -> Result<crate::network::DhtLease, NetworkError> {
         self.call(Message::DhtLease).await?
     }
+    pub(crate) async fn saved_announce(&self, id: TaskId) -> Result<Option<bool>, Error> {
+        self.call(|tx| Message::SavedAnnounce(id, tx)).await
+    }
+
     /// 传入 None 读取任务恢复快照，传入 Some 整体替换。当前仅 BT 驱动使用。
     pub(crate) async fn task_resume(
         &self,

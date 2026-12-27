@@ -15,7 +15,7 @@ pub(super) enum Observation<T> {
 }
 
 pub(super) enum Query {
-    Metrics(TaskId, Reply<Observation<super::TaskMetrics>>),
+    Metrics(TaskId, Reply<Observation<Option<super::TaskMetrics>>>),
     Lookup(OperationId, Option<Box<Command>>, Reply<Receipt>), // 只核对已有操作，不重复提交
     Ids(Reply<Observation<Vec<TaskId>>>),                      // 全部任务编号
     Read(TaskId, Reply<Observation<TaskView>>),                // 单个任务状态
@@ -71,7 +71,10 @@ impl Management {
 
     /// 返回恢复快照及最新已提交进度。查询本身不取样，也不写数据库。
     pub async fn task_metrics(&self, id: TaskId) -> Result<super::TaskMetrics, Error> {
-        self.observe(|tx| Query::Metrics(id, tx)).await
+        match self.observe(|tx| Query::Metrics(id, tx)).await? {
+            Some(metrics) => Ok(metrics),
+            None => self.call(|tx| Message::StoredMetrics(id, tx)).await,
+        }
     }
 
     /// 仅在调度已决定启动该任务后调用。首次检查存在性，后续请求复用当前运行期账本。
@@ -111,6 +114,13 @@ impl Management {
     pub async fn set_config(&self, key: &str, value: Option<Vec<u8>>) -> Result<(), Error> {
         self.call(|tx| Message::SetConfig(key.to_owned(), value, tx))
             .await
+    }
+
+    pub async fn list_inputs(
+        &self,
+        ids: Option<Vec<TaskId>>,
+    ) -> Result<Vec<super::ListInput>, Error> {
+        self.call(|tx| Message::ListInputs(ids, tx)).await
     }
 
     /// 仅供可信 Manager 读取已提交的原始来源，禁止直接拼进管理接口的公开响应。

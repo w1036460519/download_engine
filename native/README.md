@@ -183,9 +183,9 @@ try {
 |---|---|
 | GET `/api/{clientId}/session` | `kernel` 含发布版本 `version`、接口版本 `api_version`、构建提交号 `build`（缺失时为 null）。另有在线状态、暂停范围、名额、网络和窗口用量。`inbound.bt`（TCP）、`inbound.bt_utp`（UDP）和 `inbound.ed2k`（TCP）分别返回 `disabled`、`listening` 或 `unavailable`。已注册的端口离线时返回 `waiting`，µTP 在 BT 暂停时也返回 `waiting`。端口绑定失败只影响对应的入站路径。监听成功仅表示本地已绑定 |
 | GET `/api/{clientId}/tasks` | 返回 `task_id`、`view`、`state`，按创建顺序批量读取三协议的快照与驱动状态。失败时含 `failure_kind`，有 HTTP 响应码时另含 `http_status`。进度和分享状态见 `view.task`，输出访问受阻见 `view.recovery_blocked` |
-| POST `/api/{clientId}/tasks/list` | `{}`。初次展示或重建列表时读取。包含任务快照及 `display`，不展开连接和 BT 文件数组 |
+| POST `/api/{clientId}/tasks/list` | `{}`。初次展示或重建列表时读取。可选 `task_ids` 只查询指定任务。包含任务快照及 `display`，不展开连接和 BT 文件数组 |
 | GET `/api/{clientId}/ws` | WebSocket 二进制 Event，包含设备 ID 和事件类型 |
-| POST `/api/{clientId}/tasks/changes` | 收到事件后按游标读取变化。无游标发 `{}`，有游标发 `{"cursor":"上次返回值"}`。返回 `cursor`、`reset`、去重后的 `task_ids` 及本次会话的 `bt_traffic` |
+| POST `/api/{clientId}/tasks/changes` | 收到事件后按游标读取变化。无游标发 `{}`，有游标发 `{"cursor":"上次返回值"}`。返回 `cursor`、`reset`、去重后的 `task_ids`、增量列表摘要 `summaries`（仅在 `reset=false` 时返回）、删除标识 `removed` 及本次会话的 `bt_traffic` |
 | POST `/api/{clientId}/tasks/inspect` | `{"task_id":[1,2]}`。返回详情和 `display`，已绑定的 BT 任务带文件映射。任务不存在时成功返回 `null` |
 | POST `/api/{clientId}/tasks/add` | 普通链接提交 `{"link":"https://example.org/a","directory":"/absolute/dir"}`。结构化入口改传 `{"source":{…}}`。返回 `task_id`，HTTP 和 ED2K 另有实际路径 `output`，导入种子另有 `outputs` 及 `layout_revision` |
 | POST `/api/{clientId}/tasks/lookup` | 可选的结构化查询，只接受 `{"source":{…}}`。HTTP 和 ED2K 使用请求的输出路径，导入种子使用 `request`，磁链使用 URI 和保存目录。命中返回当前回执，未命中返回 `null`。查询不创建任务、不改变暂停意图 |
@@ -244,7 +244,7 @@ try {
 同步按以下顺序进行。
 
 1. 先调用 `POST /api/{clientId}/tasks/changes`。无游标、服务重启或游标过期会返回 `reset=true`。此时用 `POST /api/{clientId}/tasks/list` 读取完整列表。先取游标再读列表可覆盖两次请求之间的变化。
-2. 若 `reset=false`，仅对 `task_ids` 中的实例调用 `POST /api/{clientId}/tasks/inspect`。返回对象就按任务号新增或更新。只有 `code=0` 且 `data=null` 才从列表移除该任务。文件访问受阻、超时、鉴权错误和业务错误都不能作为删除依据。
+2. 若 `reset=false`，将 `summaries` 按实例号合入列表，按 `removed` 删除。两者必须完整覆盖本轮 `task_ids`。增量不携带链接或路径。新增或布局版本变化的任务通过 `tasks/list` 传入 `task_ids` 批量补取展示字段。首次打开详情时调用 `POST /api/{clientId}/tasks/inspect`，后续只有当前详情的实例号出现在变更中才再次调用。旧服务未提供 `summaries` 时仍可按标识逐项查询。
 3. 整批读取与解析成功后再替换视图并推进内存游标。每个观察者独立维护游标，服务最多保留 4096 条进程内变更记录，单批按任务号去重。
 
 [管理层](src/api/changes.rs)收到添加、暂停、继续或删除等管理操作的变更通知时立即唤醒订阅者。驱动、连接、写入和流量变化首次合并 100 毫秒，持续变化时约每 500 毫秒推送一次，最后一次变化也会送达。单纯的做种计时增长不产生任务差异，读取游标也不会再次触发推送。
@@ -366,7 +366,7 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 - 数据库对同一组完整 InfoHash 只保留首份交换数据（原始 `info` 和必要的 `piece layers`）。种子的外层 Tracker 随导入实例保存。同哈希新任务不继承旧任务的 Tracker、Peer、选片和进度。
 - `/api/{clientId}/bt/trackers` 的 `index` 按去重后的原始顺序从 1 开始编号，种子按层展开。`swarm` 为 `V1` 或 `V2`。`elapsed_ms` 包括解析和通告耗时，`peers` 只计通过本机策略的候选。每行还包含最近一次实际拨号的 `last_announce_at`（Unix 毫秒）、`interval`、`min_interval`、`retry_interval`（均为秒）以及 `seeders`、`leechers`。未收到的可选值为 `null`。运行状态和累计计数包括 `in_flight`、`next_at_ms`（Unix 毫秒）、`consecutive_failures`、`requests`、`successes`、`failures`、`timeouts`、`peers_received`、`peers_accepted` 和 `traffic.{received,sent}`。站点流量随任务快照累计，统计口径和本次启动的全局流量不同。早退和取消也计入已发生的收发。
 - 添加 BT 任务时可在顶层传 `announce_after_complete`，新任务默认 `true`，重复添加时省略则维持原值。详情接口返回相同字段，未恢复来源时为 `null`。关闭后，已开始的会话在整种完成时通告 completed，再尽力发送 stopped。部分文件完成跳过 completed。此开关不关闭 Peer 分享、DHT 或 PEX。
-- 启动配置可传 `start_offline: true`，允许宿主先下发网络和分享策略。Flutter 本机宿主采用此模式。首次获准上线时 Rust 从数据库自动恢复需要运行的任务。
+- 启动配置可传 `start_offline: true`，允许宿主先下发网络和分享策略。Flutter 本机宿主采用此模式。启动只恢复未完成的下载任务。已完成任务只保留列表摘要和去重索引，首次联网、切换全局分享和同步分享倍率都不会自动恢复做种。
 - `POST /api/{clientId}/online` 可同时传 `network_disabled` 和 `mobile_restricted`。主动禁网持续到显式传 `network_disabled: false`。仅传 `online: true` 无法解除主动禁网。`GET /api/{clientId}/session` 返回 `network_disabled` 和 `offline_reason`，后者为 `user_disabled`、`mobile_data_restricted`、`no_network` 或在线时的 null。离线保留任务暂停状态和本地管理接口，网络名额 5 秒内未归还时返回 Draining。
 - BT Peer 调度按任务及寻址版本区分地址。连接失败、中断和下载超时每次增加 10 秒，最长 30 分钟。校验失败、infohash 不匹配和协议错误独立计数，每次增加 60 秒，最长 2 小时。取得有效元数据或通过整片校验后清零。本机策略拒绝后冷却 30 秒，不累计远端失败。暂停保留冷却，换网清理旧授权。每条下载连接只领取一个 Piece，片内最多 32 个在途 Block，仍受共享窗口限制。新请求等待首帧最多 30 秒，单个 Block 接收正文累计等待对端最多 60 秒。持续传输的托管连接无固定总寿命。
 - `GET /api/{clientId}/session` 的 `network.sources` 统计已占用的来源名额。内建 BT 出站连接在同一任务、同一寻址版本、同一端点下共用一个候选名额。TCP、直接 µTP 和协调 µTP 各自保留路径授权和失败记录，路径总数受 `routes` 限制。物理连接、并发拨号、同 IP 和带宽限额仍分别执行。

@@ -215,7 +215,13 @@ fn transferred(engine: &Engine, id: TaskId) -> u128 {
 }
 
 impl Samples {
-    pub(super) fn restore(&mut self, id: TaskId, mut data: TaskMetrics, uploaded: u128) {
+    pub(super) fn restore(
+        &mut self,
+        id: TaskId,
+        mut data: TaskMetrics,
+        uploaded: u128,
+        downloaded: u128,
+    ) {
         if data.speed_history.len() > 100 {
             data.speed_history.drain(..data.speed_history.len() - 100);
         }
@@ -225,6 +231,8 @@ impl Samples {
             data,
             ..Default::default()
         };
+        // 同一会话从已完成索引重新开始调度时，累计下载量也已有基线。
+        sampler.down.bytes = downloaded;
         sampler.up.bytes = uploaded;
         self.tasks.insert(id, sampler);
     }
@@ -420,7 +428,7 @@ fn restored_upload_bytes_are_not_counted_again_as_new_traffic() {
         ..Default::default()
     };
     // 任务累计上传量比最后一次统计多出 800 字节，重启时应以任务计数为准。
-    samples.restore(id, saved, 2000);
+    samples.restore(id, saved, 2000, 0);
     assert_eq!(samples.rates(id).upload_rate, 0);
     assert_eq!(samples.rates(id).max_upload_rate, 500);
     let up = &mut samples.tasks.get_mut(&id).unwrap().up;

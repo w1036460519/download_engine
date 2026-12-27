@@ -2,7 +2,124 @@
 use super::*;
 use crate::storage::{RecoveredTask, RecoveryBlock, TaskState};
 
+pub(crate) fn share_target(
+    policy: SharePolicy,
+    size: u64,
+    uploaded: u128,
+    served: std::time::Duration,
+) -> bool {
+    Progress {
+        policy,
+        completed_size: Some(size),
+        uploaded,
+        served,
+        ..Default::default()
+    }
+    .reached()
+}
+
+/// 已归档任务暂不自动做种。保留原策略和用户的停止标记，避免启动时修改持久化意图。
+pub(crate) fn completed_share(task: &Snapshot) -> Share {
+    if task.protocol == Protocol::Http {
+        Share::Unsupported
+    } else if task.manual_stop {
+        Share::Stopped
+    } else if share_target(
+        task.policy,
+        task.selected_size.unwrap_or(0),
+        task.uploaded,
+        task.served,
+    ) {
+        Share::TargetReached
+    } else if task.paused {
+        Share::Paused
+    } else {
+        Share::Stopped
+    }
+}
+
 impl Engine {
+    /// 仅在已提交的终态且没有读写凭证时释放文件、区间和调度状态。
+    pub(crate) fn release_completed(
+        &mut self,
+        id: TaskId,
+        mut view: crate::controller::TaskView,
+    ) -> bool {
+        let Some(task) = self.tasks.get(&id) else {
+            return false;
+        };
+        let Some(disk) = task.managed.as_ref() else {
+            return false;
+        };
+        if task.deleting
+            || task.down.busy()
+            || task.up.busy()
+            || task.deferred_completion.is_some()
+            || view.task.download != Download::Completed
+            || !matches!(
+                view.task.share,
+                Share::Unsupported | Share::TargetReached | Share::Stopped | Share::Paused
+            )
+            || (view.task.protocol == Protocol::Bt && view.layout_revision.is_none())
+        {
+            return false;
+        }
+        view.needs_prepare = false;
+        view.rates.download_rate = 0;
+        view.rates.upload_rate = 0;
+        view.task.share = completed_share(&view.task);
+        let explicit_padding = disk.explicit_padding();
+        self.tasks.remove(&id);
+        self.archived.insert(
+            id,
+            crate::storage::Archived {
+                view,
+                explicit_padding,
+            },
+        );
+        true
+    }
+
+    pub(crate) fn list_ids(&self) -> Vec<TaskId> {
+        let mut ids: Vec<_> = self
+            .tasks
+            .keys()
+            .chain(self.archived.keys())
+            .copied()
+            .collect();
+        ids.sort_unstable_by_key(|id| id.1);
+        ids
+    }
+
+    pub(crate) fn archived_id(&self, key: &TaskKey) -> Option<TaskId> {
+        self.keys
+            .get(key)
+            .copied()
+            .filter(|id| self.archived.contains_key(id))
+    }
+
+    pub(crate) fn index_completed(
+        &mut self,
+        id: TaskId,
+        key: TaskKey,
+        row: crate::storage::Archived,
+    ) -> Result<(), Error> {
+        if self.keys.insert(key, id).is_some() || self.archived.insert(id, row).is_some() {
+            return Err(Error::InvalidStore);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn activate(&mut self, recovered: RecoveredTask) -> Result<(), Error> {
+        let s = &recovered.state;
+        if self.archived_id(&s.key) != Some(s.id) {
+            return Err(Error::InvalidStore);
+        }
+        self.archived.remove(&s.id);
+        self.keys.remove(&s.key);
+        self.restore(recovered)
+    }
+
     pub(crate) fn needs_prepare(&self, id: TaskId) -> bool {
         self.tasks.get(&id).is_some_and(|t| t.needs_prepare)
     }

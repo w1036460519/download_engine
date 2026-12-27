@@ -276,6 +276,23 @@ impl Worker {
             }
             Message::FindAdded(key, layout, reply) => {
                 // 走单写者队列，等已受理的创建事务退出后再读取，不分配新的操作号。
+                if let Some(id) = self.engine.archived_id(&key) {
+                    let result = self
+                        .database(Change::Stable, move |db| {
+                            let state = db.stored_state(id)?;
+                            if let Some(layout) = layout {
+                                if state.manifest.as_ref().map(|m| &m.layout) != Some(&layout) {
+                                    return Err(Error::Conflict);
+                                }
+                            } else if !crate::integrity::magnet_key(&key) {
+                                return Err(Error::InvalidInput);
+                            }
+                            Ok(Some(id))
+                        })
+                        .await;
+                    let _ = reply.send(result);
+                    return Ok(());
+                }
                 let result = match layout {
                     Some(layout) => self.engine.duplicate(&key, Some(&layout)),
                     None => self.engine.magnet_id(&key),
@@ -283,15 +300,51 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Message::OwnedPaths(paths, reply) => {
-                let _ = reply.send(Ok(crate::storage::owned_paths(&self.engine, &paths)));
+                let owned = crate::storage::owned_paths(&self.engine, &paths);
+                let result = if self.engine.archived.is_empty() {
+                    Ok(owned)
+                } else {
+                    self.database(Change::Stable, move |db| db.check_owned(paths, owned))
+                        .await
+                };
+                let _ = reply.send(result);
             }
             Message::SingleOutput(id, protocol, reply) => {
-                let _ = reply.send(self.engine.single_output(id, protocol));
+                let result = if let Some(row) = self.engine.archived.get(&id) {
+                    if row.view.task.protocol != protocol {
+                        Err(Error::Unsupported)
+                    } else {
+                        self.database(Change::Stable, move |db| db.first_output(id))
+                            .await
+                    }
+                } else {
+                    self.engine.single_output(id, protocol)
+                };
+                let _ = reply.send(result);
             }
             Message::CheckHttp(id, fingerprint, reply) => {
+                if let Some(row) = self.engine.archived.get(&id) {
+                    let protocol = row.view.task.protocol;
+                    let result = self
+                        .database(Change::Stable, move |db| {
+                            if protocol != crate::Protocol::Http
+                                || db.stored_state(id)?.key.fingerprint != fingerprint
+                            {
+                                return Err(Error::InvalidInput);
+                            }
+                            Ok(())
+                        })
+                        .await;
+                    let _ = reply.send(result);
+                    return Ok(());
+                }
                 let _ = reply.send(self.engine.check_http(id, &fingerprint));
             }
             Message::CheckP2pSource(id, key, layout, reply) => {
+                if let Err(e) = self.activate(id).await {
+                    let _ = reply.send(Err(e));
+                    return Ok(());
+                }
                 let result = self.engine.snapshot(id).and_then(|snapshot| {
                     if key.protocol != snapshot.protocol
                         || !matches!(
@@ -343,6 +396,25 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Message::HttpLayout(id, reply) => {
+                if let Some(row) = self.engine.archived.get(&id).copied() {
+                    let result = self
+                        .database(Change::Stable, move |db| {
+                            if row.view.task.protocol != crate::Protocol::Http {
+                                return Err(Error::Unsupported);
+                            }
+                            let mut layout = db.load_http(id, row.view.task.size)?;
+                            if let Some(plan) = &mut layout {
+                                for p in &mut plan.pieces {
+                                    p.next = p.end;
+                                    p.written = p.end;
+                                }
+                            }
+                            Ok(layout)
+                        })
+                        .await;
+                    let _ = reply.send(result);
+                    return Ok(());
+                }
                 let layout = self
                     .engine
                     .current_disk(id)
@@ -422,6 +494,36 @@ impl Worker {
             }
             Message::DhtLease(reply) => {
                 let _ = reply.send(Ok(self.network.dht_lease()));
+            }
+            Message::StoredMetrics(id, reply) => {
+                let result = if let Some(row) = self.engine.archived.get(&id).copied() {
+                    self.database(Change::Stable, move |db| {
+                        let mut data = db.stored_metrics(id)?;
+                        let task = row.view.task;
+                        data.total_upload = task.uploaded;
+                        data.total_done = task.recoverable;
+                        data.selected_size = task.selected_size;
+                        data.total_size.get_or_insert(task.size);
+                        data.share_duration_ms = task.served.as_millis() as u64;
+                        Ok(data)
+                    })
+                    .await
+                } else {
+                    self.metrics.view(&self.engine, id)
+                };
+                let _ = reply.send(result);
+            }
+            Message::SavedAnnounce(id, reply) => {
+                let result = async {
+                    let task = self.engine.snapshot(id)?;
+                    if task.protocol != crate::Protocol::Bt || task.deleting {
+                        return Err(Error::Conflict);
+                    }
+                    self.database(Change::Stable, move |db| db.saved_announce(id))
+                        .await
+                }
+                .await;
+                let _ = reply.send(result);
             }
             Message::TaskResume(id, data, reply) => {
                 let writing = data.is_some();
@@ -615,10 +717,24 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Message::MediaAvailable(id, path, offset, reply) => {
-                let _ = reply.send(self.engine.media_available(id, &path, offset));
+                let result = if self.engine.archived.contains_key(&id) {
+                    self.database(Change::Stable, move |db| {
+                        db.archived_media(id, &path, offset)
+                    })
+                    .await
+                } else {
+                    self.engine.media_available(id, &path, offset)
+                };
+                let _ = reply.send(result);
             }
-            Message::BtOutputs(id, reply) => {
-                let _ = reply.send(super::BtOutputs::snapshot(&self.engine, id));
+            Message::BtOutputs(id, detail, reply) => {
+                let result = if let Some(row) = self.engine.archived.get(&id).copied() {
+                    self.database(Change::Stable, move |db| db.completed_files(id, row))
+                        .await
+                } else {
+                    super::BtOutputs::snapshot(&self.engine, id, detail)
+                };
+                let _ = reply.send(result);
             }
             Message::RegisterDirectories(id, paths, reply) => {
                 let result = async {
@@ -662,6 +778,12 @@ impl Worker {
             Message::SetConfig(key, value, reply) => {
                 let result = self
                     .database(Change::Stable, move |db| db.set_config(&key, value))
+                    .await;
+                let _ = reply.send(result);
+            }
+            Message::ListInputs(ids, reply) => {
+                let result = self
+                    .database(Change::Stable, move |db| db.list_inputs(ids))
                     .await;
                 let _ = reply.send(result);
             }

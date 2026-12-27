@@ -398,13 +398,10 @@ impl Engine {
     }
 
     /// 同一次控制器查询内借用清单与进度，避免改选前后的文件索引错配。
-    pub(crate) fn bt_manifest(
-        &self,
-        id: TaskId,
-    ) -> Result<(&crate::storage::Manifest, &[u64]), Error> {
+    pub(crate) fn bt_manifest(&self, id: TaskId) -> Result<(&Managed, &[u64]), Error> {
         let task = self.tasks.get(&id).ok_or(Error::Missing)?;
         let disk = task.managed.as_ref().ok_or(Error::Missing)?;
-        Ok((&disk.manifest, &task.verified_by_part))
+        Ok((disk, &task.verified_by_part))
     }
 
     pub(crate) fn finish_managed(

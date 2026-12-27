@@ -240,6 +240,7 @@ pub struct Engine {
     pub(crate) events: TaskEvents,
     pub(crate) bt: crate::bt::Registry,
     pub(crate) ed2k: crate::ed2k::Registry,
+    pub(crate) archived: HashMap<TaskId, crate::storage::Archived>,
     tasks: HashMap<TaskId, Task>,
     keys: HashMap<TaskKey, TaskId>,
     global_share_disabled: bool,
@@ -252,6 +253,7 @@ impl Default for Engine {
             events: Default::default(),
             bt: Default::default(),
             ed2k: Default::default(),
+            archived: HashMap::new(),
             tasks: HashMap::new(),
             keys: HashMap::new(),
             global_share_disabled: false,
@@ -349,10 +351,20 @@ impl Engine {
     }
 
     pub fn snapshot(&self, id: TaskId) -> Result<Snapshot, Error> {
+        if let Some(row) = self.archived.get(&id) {
+            let mut task = row.view.task;
+            if task.protocol != Protocol::Http && self.global_share_disabled {
+                task.share = Share::Stopped;
+            }
+            return Ok(task);
+        }
         Ok(self.tasks.get(&id).ok_or(Error::Missing)?.snapshot())
     }
 
     pub(crate) fn recovery_blocked(&self, id: TaskId) -> Result<bool, Error> {
+        if self.archived.contains_key(&id) {
+            return Ok(false);
+        }
         let task = self.tasks.get(&id).ok_or(Error::Missing)?;
         Ok(task.deferred_completion.is_some())
     }
@@ -369,6 +381,14 @@ impl Engine {
 
     /// 入队前以及获得名额时都要检查，排队期间策略和校验范围可能改变。
     pub(crate) fn check_work(&self, id: TaskId, upload: Option<&Range<u64>>) -> Result<(), Error> {
+        if let Some(row) = self.archived.get(&id) {
+            return Err(match upload {
+                _ if row.view.task.paused => Error::Paused,
+                None => Error::Completed,
+                Some(_) if row.view.task.protocol == Protocol::Http => Error::Unsupported,
+                Some(_) => Error::SharingStopped,
+            });
+        }
         let task = self.tasks.get(&id).ok_or(Error::Missing)?;
         if task.deleting {
             return Err(Error::Deleting);
@@ -421,6 +441,13 @@ impl Engine {
 
     /// 删除沿用暂停的停机入口，保持手动分享与倍率设置不变。删除方式仅在排空本轮读写期间保留。
     pub(crate) fn begin_removal(&mut self, id: TaskId, purge: bool) -> Result<(), Error> {
+        if let Some(row) = self.archived.get_mut(&id) {
+            if row.view.task.deleting {
+                return Err(Error::Deleting);
+            }
+            row.view.task.deleting = true;
+            return Ok(());
+        }
         let task = self.tasks.get(&id).ok_or(Error::Missing)?;
         if task.deleting {
             return if task.purging == purge {
@@ -437,6 +464,9 @@ impl Engine {
     }
 
     pub(crate) fn ensure_drained(&self, id: TaskId) -> Result<(), Error> {
+        if self.archived.contains_key(&id) {
+            return Ok(());
+        }
         let task = self.tasks.get(&id).ok_or(Error::Missing)?;
         if task.down.busy() || task.up.busy() {
             return Err(Error::Draining);
@@ -445,6 +475,10 @@ impl Engine {
     }
 
     pub(crate) fn cancel_unstarted_removal(&mut self, id: TaskId) -> Result<(), Error> {
+        if let Some(row) = self.archived.get_mut(&id) {
+            row.view.task.deleting = false;
+            return Ok(());
+        }
         let task = self.tasks.get_mut(&id).ok_or(Error::Missing)?;
         task.deleting = false;
         task.purging = false;
@@ -454,6 +488,10 @@ impl Engine {
     /// 单写者在排空后禁止新凭证，持久化控制器只在删除事务成功后回收实例。
     pub(crate) fn finish_removal(&mut self, id: TaskId) {
         debug_assert!(self.ensure_drained(id).is_ok());
+        if self.archived.remove(&id).is_some() {
+            self.keys.retain(|_, owner| *owner != id);
+            registry::trim(&mut self.archived);
+        }
         if let Some(task) = self.tasks.remove(&id) {
             debug_assert!(task.deleting);
             self.keys.remove(&task.key);
@@ -573,6 +611,7 @@ impl Engine {
 
 mod content;
 mod recovery;
+pub(crate) use recovery::completed_share;
 mod service;
 
 impl Engine {

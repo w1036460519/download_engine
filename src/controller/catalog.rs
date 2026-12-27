@@ -19,39 +19,59 @@ pub struct BtOutputs {
     /// 进度由详情接口单独公开，添加回执和布局查询只包含稳定字段。
     #[serde(skip)]
     pub verified_bytes: Vec<Option<u64>>,
+    /// 仅详情查询返回原始种子编号与长度。
+    #[serde(skip)]
+    pub file_ids: Vec<usize>,
+    #[serde(skip)]
+    pub lengths: Vec<u64>,
 }
 
 impl BtOutputs {
-    pub(super) fn snapshot(engine: &crate::Engine, id: TaskId) -> Result<Self, Error> {
+    pub(super) fn snapshot(
+        engine: &crate::Engine,
+        id: TaskId,
+        detail: bool,
+    ) -> Result<Self, Error> {
         use crate::storage::{Entry, Layout};
 
-        let (manifest, verified) = engine.bt_manifest(id)?;
+        let (disk, verified) = engine.bt_manifest(id)?;
+        let manifest = &disk.manifest;
         let Layout::Torrent { entries, .. } = &manifest.layout else {
             return Err(Error::Conflict);
         };
+        let mut file_ids = Vec::new();
+        let mut lengths = Vec::new();
         let mut outputs = Vec::with_capacity(entries.len());
         let mut verified_bytes = Vec::with_capacity(entries.len());
         for (index, entry) in entries.iter().enumerate() {
-            match entry {
+            let (path, length) = match entry {
                 Entry::Padding(_) => continue,
                 Entry::Selected {
-                    path, share: true, ..
-                } => {
-                    outputs.push(Some(path.clone()));
-                    verified_bytes.push(Some(verified.get(index).copied().unwrap_or(0)));
-                }
-                Entry::Skip(_) => {
-                    outputs.push(None);
-                    verified_bytes.push(None);
-                }
+                    path,
+                    length,
+                    share: true,
+                } => (Some(path), *length),
+                Entry::Skip(length) => (None, *length),
                 _ => return Err(Error::Unsupported),
+            };
+            if detail {
+                file_ids.push(if disk.explicit_padding() {
+                    index
+                } else {
+                    file_ids.len()
+                });
+                lengths.push(length);
             }
+            outputs.push(path.cloned());
+            verified_bytes.push(path.map(|_| verified.get(index).copied().unwrap_or(0)));
         }
         Ok(Self {
             task_id: id,
             layout_revision: manifest.layout_revision().ok_or(Error::Conflict)?,
             outputs,
             verified_bytes,
+            file_ids,
+            lengths,
         })
     }
 }
@@ -102,7 +122,11 @@ impl Management {
 
     /// 只返回已确认的真实文件布局，未选文件保留空位，填充和内部空隙不占编号。
     pub async fn bt_outputs(&self, id: TaskId) -> Result<BtOutputs, Error> {
-        self.call(|tx| Message::BtOutputs(id, tx)).await
+        self.call(|tx| Message::BtOutputs(id, false, tx)).await
+    }
+
+    pub async fn bt_file_details(&self, id: TaskId) -> Result<BtOutputs, Error> {
+        self.call(|tx| Message::BtOutputs(id, true, tx)).await
     }
 
     /// 只登记本次由管理层独占创建的目录，按创建顺序提供。旧布局或用户指定的已有目录不得登记。

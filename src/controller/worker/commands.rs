@@ -86,6 +86,62 @@ impl Worker {
     async fn apply(&mut self, pending: &mut Pending) -> Result<Outcome, Error> {
         let command = &pending.command;
         let started = pending.started;
+        if !started {
+            match command {
+                Command::Add { key, .. }
+                | Command::AddLayout { key, .. }
+                | Command::PrepareMagnet { key, .. } => {
+                    if let Some(id) = self.engine.archived_id(key) {
+                        self.activate(id).await?;
+                    }
+                }
+                Command::GlobalSharing(_)
+                | Command::SetLimit { .. }
+                | Command::Remove(_)
+                | Command::ReplaceBt(_)
+                | Command::Purge(_) => {}
+                _ => {
+                    if let Some(Target::Task(id)) = command.target() {
+                        if let Some(mut row) = self.engine.archived.get(&id).copied() {
+                            let task = &mut row.view.task;
+                            let editable = match *command {
+                                Command::Priority(_, value) => {
+                                    row.view.priority = value;
+                                    true
+                                }
+                                Command::Pause(_) => {
+                                    task.paused = true;
+                                    true
+                                }
+                                Command::Resume(_) => {
+                                    task.paused = false;
+                                    true
+                                }
+                                Command::Sharing(_, on)
+                                    if task.protocol != crate::Protocol::Http =>
+                                {
+                                    task.manual_stop = !on;
+                                    true
+                                }
+                                Command::Policy(_, policy)
+                                    if task.protocol != crate::Protocol::Http =>
+                                {
+                                    task.policy = policy;
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if editable {
+                                task.share = crate::task::completed_share(task);
+                                self.engine.archived.insert(id, row);
+                                return Ok(Outcome::Applied);
+                            }
+                        }
+                        self.activate(id).await?;
+                    }
+                }
+            }
+        }
         match *command {
             Command::PrepareMagnet { ref key, paused } => {
                 self.store.as_ref().ok_or(Error::Unsupported)?;
@@ -293,10 +349,23 @@ impl Worker {
                         Err(_) => return Err(Error::Storage),
                     }
                 } else if self.store.is_some() && !replace {
-                    let state = self.saved(id)?;
+                    let state = if self.engine.archived.contains_key(&id) {
+                        None
+                    } else {
+                        Some(self.saved(id)?)
+                    };
                     // 只在本次操作中清理，重启后不会重放删除命令。
                     let plan = self
                         .database(Change::State(Target::Task(id)), move |db| {
+                            let state = match state {
+                                Some(state) => state,
+                                None => {
+                                    let mut stored = db.stored_state(id)?;
+                                    // 删除授权仅来自本次命令，不从数据库恢复。
+                                    stored.purging = purge;
+                                    db.task_snapshot(stored, true)?.state
+                                }
+                            };
                             let plan = if purge {
                                 Some(db.cleanup(&state)?)
                             } else {

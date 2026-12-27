@@ -82,6 +82,11 @@ pub(crate) struct Managed {
 }
 
 impl Managed {
+    /// v1 的显式填充占用种子文件编号，v2 和混合种子使用不含对齐区的文件树。
+    pub(crate) fn explicit_padding(&self) -> bool {
+        matches!(self.bt_proof, Some(crate::integrity::ProofKind::V1))
+    }
+
     pub fn written(&self) -> u64 {
         self.written.load(Ordering::Acquire)
     }

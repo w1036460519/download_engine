@@ -183,6 +183,29 @@ impl Service {
         let (details, traffic) = self.kernel.take_io_changes();
         feed.update(rows, details);
         let mut page = feed.read(request.cursor.as_deref());
+        if page["reset"] == false {
+            // 与游标使用同一次采样。增量只携带公开状态，不读取来源、路径和文件数组。
+            let ids: Vec<TaskId> = serde_json::from_value(page["task_ids"].clone())
+                .map_err(|_| Error::InvalidStore)?;
+            let mut summaries = Vec::with_capacity(ids.len());
+            let mut removed = Vec::new();
+            let unavailable = self.unavailable.lock().await;
+            for id in ids {
+                if let Some(row) = feed.last.get(&id) {
+                    let mut summary = super::status::summary(*row)?;
+                    if unavailable.contains(&id) {
+                        summary["state"] = json!("Failed");
+                        summary["failure_kind"] = json!("source");
+                    }
+                    summaries.push(summary);
+                } else {
+                    removed.push(id);
+                }
+            }
+            page["summaries"] = Value::Array(summaries);
+            page["removed"] = super::value(removed)?;
+        }
+        drop(feed);
         page["bt_traffic"] = super::value(traffic)?;
         Ok(page)
     }

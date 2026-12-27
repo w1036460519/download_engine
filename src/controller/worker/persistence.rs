@@ -38,20 +38,52 @@ impl Worker {
             self.scheduler.slots = slots;
             self.slots_set = true;
         }
+        for (id, key, row) in recovered.archived {
+            self.engine.index_completed(id, key, row)?;
+        }
         for task in recovered.tasks {
             let id = task.state.id;
             let priority = task.state.priority;
             let uploaded = task.state.uploaded;
             if let Some(data) = recovered.metrics.remove(&id) {
-                self.metrics.restore(id, data, uploaded);
+                self.metrics.restore(id, data, uploaded, 0);
             } else if uploaded != 0 {
-                self.metrics.restore(id, Default::default(), uploaded);
+                self.metrics.restore(id, Default::default(), uploaded, 0);
             }
             self.engine.restore(task)?;
             self.scheduler.priority.insert(id, priority);
             self.engine.bandwidth().priority(id, priority);
         }
         self.restore_limits(recovered.limits)
+    }
+
+    /// 仅恢复需要执行的命令或分享任务。列表、事件、媒体和详情均不调用此方法。
+    pub(super) async fn activate(&mut self, id: TaskId) -> Result<(), Error> {
+        if !self.engine.archived.contains_key(&id) {
+            return Ok(());
+        }
+        if self.engine.snapshot(id)?.deleting {
+            return Err(Error::Deleting);
+        }
+        let (task, metrics) = self
+            .database(Change::Stable, move |db| {
+                let state = db.stored_state(id)?;
+                let metrics = db.stored_metrics(id)?;
+                Ok((db.task_snapshot(state, false)?, metrics))
+            })
+            .await?;
+        let priority = task.state.priority;
+        let uploaded = task.state.uploaded;
+        self.engine.activate(task)?;
+        self.scheduler.priority.insert(id, priority);
+        self.engine.bandwidth().priority(id, priority);
+        let downloaded = self
+            .engine
+            .bandwidth()
+            .usage(crate::Scope::Task(id, crate::Direction::Download))
+            .transferred;
+        self.metrics.restore(id, metrics, uploaded, downloaded);
+        Ok(())
     }
 
     /// 正常退出时先等操作收尾，再结算不足一个采样周期的正文。
@@ -108,6 +140,15 @@ impl Worker {
                 self.database(Change::Stable, move |db| db.save(&tasks))
                     .await?;
             }
+            if self.pending.is_empty() {
+                for id in self.engine.ids() {
+                    let view = self.task_view(id)?;
+                    if self.engine.release_completed(id, view) {
+                        self.metrics.remove(id);
+                        self.scheduler.priority.remove(&id);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -120,7 +161,9 @@ impl Worker {
         if result.is_ok() {
             match p.command {
                 Command::Pause(target) => self.metrics.stop(&self.engine, target)?,
-                Command::Sharing(id, false) | Command::Policy(id, _) => {
+                Command::Sharing(id, false) | Command::Policy(id, _)
+                    if !self.engine.archived.contains_key(&id) =>
+                {
                     self.metrics.refresh(&self.engine, id)?
                 }
                 Command::GlobalSharing(false) => self.metrics.refresh_active(&self.engine)?,
@@ -142,6 +185,7 @@ impl Worker {
             settings: None,
             limit: None,
         };
+        let mut archived_edit = None;
         if let Ok(outcome) = result {
             match (&p.command, outcome) {
                 (_, Outcome::Added(id)) => commit.tasks.push(self.saved(id)?),
@@ -184,7 +228,11 @@ impl Worker {
                 }
                 _ => {
                     if let Some(Target::Task(id)) = p.command.target() {
-                        commit.tasks.push(self.saved(id)?);
+                        if let Some(row) = self.engine.archived.get(&id) {
+                            archived_edit = Some((id, row.view));
+                        } else {
+                            commit.tasks.push(self.saved(id)?);
+                        }
                     }
                 }
             }
@@ -197,7 +245,18 @@ impl Worker {
             _ if matches!(p.command, Command::SetLimit { .. }) => Change::Stable,
             _ => p.command.target().map_or(Change::Stable, Change::State),
         };
-        self.database(change, move |db| db.finish(commit)).await?;
+        self.database(change, move |db| {
+            if let Some((id, view)) = archived_edit {
+                let mut state = db.stored_state(id)?;
+                state.priority = view.priority;
+                state.paused = view.task.paused;
+                state.manual_stop = view.task.manual_stop;
+                state.policy = view.task.policy;
+                commit.tasks.push(state);
+            }
+            db.finish(commit)
+        })
+        .await?;
         if result.is_ok() && matches!(p.command, Command::Pause(_)) {
             self.flush_metrics().await?;
         }

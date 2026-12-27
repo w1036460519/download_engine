@@ -5,7 +5,7 @@ use super::{
     decode, http_error,
 };
 use download_kernel::{
-    Download, Share, SharePolicy,
+    Download, SharePolicy,
     controller::Command,
     runtime::{BtState, DriverState, Ed2kState, HttpState, TaskStatus, TrackerInput},
 };
@@ -266,18 +266,12 @@ impl Service {
     async fn restore_driver(&self, row: TaskStatus, retry: bool) -> Result<(), Error> {
         let id = row.id;
         let task = row.view.task;
-        if task.deleting
+        if task.download == Download::Completed
+            || task.deleting
             || row.view.recovery_blocked
             || task.paused
             || row.view.global_paused
             || row.view.protocol_paused
-        {
-            return Ok(());
-        }
-        if task.download == Download::Completed
-            && (task.protocol == Protocol::Http
-                || task.shareable == 0
-                || matches!(task.share, Share::Stopped | Share::TargetReached))
         {
             return Ok(());
         }

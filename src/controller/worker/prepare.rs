@@ -14,6 +14,7 @@ impl Worker {
         if self.engine.recovery_blocked(id)? {
             return Err(Error::Storage);
         }
+        self.activate(id).await?;
         if !self.engine.needs_prepare(id) {
             return Ok(());
         }

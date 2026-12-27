@@ -204,10 +204,16 @@ pub(crate) async fn saved_peers(
     handle: &EngineHandle,
     id: TaskId,
 ) -> Result<Vec<PeerStatus>, Error> {
-    Ok(match SavedResume::read(handle, id).await? {
-        Some(SavedResume::Current(data)) => PeerPool::restore(data.peers, [true, true]).statuses(),
-        _ => vec![],
-    })
+    #[derive(Deserialize)]
+    struct SavedPeers {
+        peers: Vec<PeerEndpoint>,
+    }
+    let bytes = handle.task_resume(id, None).await?;
+    Ok(bytes
+        .as_deref()
+        .and_then(|data| serde_json::from_slice::<SavedPeers>(data).ok())
+        .map(|data| PeerStatus::saved(data.peers))
+        .unwrap_or_default())
 }
 
 impl SavedResume {
@@ -218,16 +224,26 @@ impl SavedResume {
             .ok()
     }
 
-    pub async fn read(handle: &EngineHandle, id: TaskId) -> Result<Option<Self>, Error> {
-        let bytes = handle.task_resume(id, None).await?;
-        Ok(bytes.as_deref().and_then(Self::decode))
-    }
-
-    pub fn announce_after_complete(&self) -> bool {
-        match self {
-            Self::Current(data) => data.announce_after_complete,
-            Self::V7(data) => data.announce,
+    /// 站点查询不需要解码对端历史，恢复驱动仍使用完整 decode。
+    pub async fn read_trackers(handle: &EngineHandle, id: TaskId) -> Result<Option<Self>, Error> {
+        #[derive(Deserialize)]
+        struct Sites {
+            trackers: Vec<Tracker>,
+            announce_after_complete: bool,
         }
+        let bytes = handle.task_resume(id, None).await?;
+        Ok(bytes.as_deref().and_then(|data| {
+            serde_json::from_slice::<Sites>(data)
+                .map(|sites| {
+                    Self::Current(BtResume {
+                        trackers: sites.trackers,
+                        announce_after_complete: sites.announce_after_complete,
+                        peers: Vec::new(),
+                    })
+                })
+                .or_else(|_| serde_json::from_slice(data).map(Self::V7))
+                .ok()
+        }))
     }
 
     /// 旧版按完整 URL 的摘要关联历史，不能用顺序猜测换过地址的站点。

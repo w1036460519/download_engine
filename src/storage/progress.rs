@@ -30,7 +30,7 @@ pub(super) fn save(conn: &Connection, id: TaskId, bytes: &[u8]) -> Result<(), Er
     Ok(())
 }
 
-fn state(conn: &Connection, id: TaskId) -> Result<TaskState, Error> {
+pub(super) fn state(conn: &Connection, id: TaskId) -> Result<TaskState, Error> {
     decode(
         conn.query_row("SELECT state FROM tasks WHERE id=?1", [id.1], |row| {
             row.get(0)
@@ -282,7 +282,7 @@ impl Database {
         save(&self.conn, id, &encode(layout)?)
     }
 
-    pub(super) fn load_http(&self, id: TaskId, length: u64) -> Result<Option<HttpLayout>, Error> {
+    pub(crate) fn load_http(&self, id: TaskId, length: u64) -> Result<Option<HttpLayout>, Error> {
         let Some(raw) = saved(&self.conn, id)? else {
             return Ok(None);
         };

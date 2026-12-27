@@ -65,6 +65,7 @@ pub(crate) struct Database {
     pub(super) namespace: i64,
     pub(super) parts_root: PathBuf,
     pub(super) pending: HashMap<i64, PendingInput>,
+    application: bool,
     last_id: i64,
     reserved_until: i64,
 }
@@ -101,6 +102,29 @@ impl Database {
                 .execute("DELETE FROM config WHERE key='app/'||?1", [key])?;
         }
         Ok(())
+    }
+
+    /// 直接借用 SQLite 的快照字节，跳过 Tracker 与 Peer 数组，兼容 v7 字段名。
+    pub(crate) fn saved_announce(&self, id: TaskId) -> Result<Option<bool>, Error> {
+        #[derive(serde::Deserialize)]
+        struct Policy {
+            #[serde(alias = "announce")]
+            announce_after_complete: bool,
+        }
+        if id.0 != self.namespace {
+            return Err(Error::Missing);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT snapshot FROM task_resume WHERE task=?1 AND snapshot IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([id.1])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let bytes = row.get_ref(0)?.as_blob().map_err(|_| Error::InvalidStore)?;
+        Ok(serde_json::from_slice::<Policy>(bytes)
+            .ok()
+            .map(|p| p.announce_after_complete))
     }
 
     /// 任务恢复数据是协议层生成的快照。固定以任务号作为主键，保留原有外键级联清理。
@@ -202,6 +226,7 @@ impl Database {
             namespace,
             parts_root,
             pending: HashMap::new(),
+            application,
             last_id,
             reserved_until: last_id,
         })
@@ -380,32 +405,175 @@ impl Database {
         })
     }
 
+    pub(crate) fn stored_state(&self, id: TaskId) -> Result<TaskState, Error> {
+        if id.0 != self.namespace {
+            return Err(Error::Missing);
+        }
+        let state = progress::state(&self.conn, id)?;
+        if state.id != id {
+            return Err(Error::InvalidStore);
+        }
+        Ok(state)
+    }
+
     pub fn recover(&mut self) -> Result<Recovery, Error> {
         let settings = decode(self.conn.query_row(
             "SELECT value FROM config WHERE key='kernel/settings' ",
             [],
             |r| r.get(0),
         )?)?;
-        let encoded = self
-            .conn
-            .prepare("SELECT id,state FROM tasks ORDER BY id")?
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut tasks = Vec::with_capacity(encoded.len());
-        for (seq, raw) in encoded {
-            let state: TaskState = decode(raw)?;
-            if state.id != TaskId(self.namespace, seq) {
-                return Err(Error::InvalidStore);
+        // 逐行投影，已完成任务一律跳过 Manifest、断点、种子和速率曲线。
+        let mut tasks = Vec::new();
+        let mut archived = Vec::new();
+        let mut metrics = HashMap::new();
+        let mut cursor = 0i64;
+        loop {
+            let before = cursor;
+            let batch = {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT t.id,t.state,r.metrics FROM tasks t LEFT JOIN task_resume r ON r.task=t.id
+                     WHERE t.id>?1 ORDER BY t.id LIMIT 64")?;
+                let mut rows = stmt.query([cursor])?;
+                let mut batch = Vec::new();
+                while let Some(row) = rows.next()? {
+                    cursor = row.get(0)?;
+                    let id = TaskId(self.namespace, cursor);
+                    let raw = row.get_ref(1)?.as_blob().map_err(|_| Error::InvalidStore)?;
+                    let data = row
+                        .get_ref(2)?
+                        .as_blob_or_null()
+                        .map_err(|_| Error::InvalidStore)?;
+                    // App 不恢复做种。独立内核有上传和验证请求，仍须恢复授权区间并校验文件归属。
+                    if self.application {
+                        let header: TaskState<Header> =
+                            serde_json::from_slice(raw).map_err(|_| Error::InvalidStore)?;
+                        if header.id != id {
+                            return Err(Error::InvalidStore);
+                        }
+                        if let Some(summary) = header.archive(data)? {
+                            archived.push((id, header.key, summary));
+                            continue;
+                        }
+                    }
+                    let state: TaskState =
+                        serde_json::from_slice(raw).map_err(|_| Error::InvalidStore)?;
+                    if state.id != id {
+                        return Err(Error::InvalidStore);
+                    }
+                    if let Some(data) = data {
+                        metrics.insert(
+                            id,
+                            serde_json::from_slice(data).map_err(|_| Error::InvalidStore)?,
+                        );
+                    }
+                    batch.push(state);
+                }
+                batch
+            };
+            if cursor == before {
+                break;
             }
-            tasks.push(super::with_task(state.id, || {
-                self.task_snapshot(state, false)
-            })?);
+            for state in batch {
+                tasks.push(super::with_task(state.id, || {
+                    self.task_snapshot(state, false)
+                })?);
+            }
         }
         Ok(Recovery {
             settings,
             limits: self.limits()?,
             tasks,
-            metrics: self.load_metrics()?,
+            metrics,
+            archived,
         })
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Header {
+    selected: u64,
+    revision: Option<crate::controller::OperationId>,
+    bt_binding: Option<String>,
+}
+
+impl TaskState<Header> {
+    fn archive(&self, metrics: Option<&[u8]>) -> Result<Option<super::Archived>, Error> {
+        use crate::{
+            Download, Protocol, Share, Snapshot,
+            controller::{TaskRates, TaskView},
+        };
+        let Some(manifest) = &self.manifest else {
+            return Ok(None);
+        };
+        if !self.completed || self.purging {
+            return Ok(None);
+        }
+        let protocol = self.key.protocol;
+        let size = self.stream_end.map_or(self.size, |end| end.length);
+        let selected = if protocol == Protocol::Http {
+            if self.stream_end.is_none() {
+                return Ok(None);
+            }
+            size
+        } else {
+            manifest.selected
+        };
+        #[derive(serde::Deserialize)]
+        struct Peaks {
+            max_download_rate: u64,
+            max_upload_rate: u64,
+        }
+        let mut rates = TaskRates::default();
+        if let Some(raw) = metrics {
+            let peaks: Peaks = serde_json::from_slice(raw).map_err(|_| Error::InvalidStore)?;
+            rates.max_download_rate = peaks.max_download_rate;
+            rates.max_upload_rate = peaks.max_upload_rate;
+        }
+        let mut task = Snapshot {
+            protocol,
+            download: Download::Completed,
+            share: Share::Unsupported,
+            policy: self.policy,
+            manual_stop: self.manual_stop,
+            paused: self.paused,
+            deleting: false,
+            size,
+            selected_size: Some(selected),
+            written: selected,
+            verified: selected,
+            recoverable: selected,
+            uploaded: self.uploaded,
+            served: self.served,
+            shareable: if protocol == Protocol::Http {
+                0
+            } else {
+                selected
+            },
+        };
+        task.share = crate::task::completed_share(&task);
+        let fingerprint = manifest
+            .bt_binding
+            .as_ref()
+            .unwrap_or(&self.key.fingerprint);
+        Ok(Some(super::Archived {
+            explicit_padding: matches!(
+                crate::integrity::ProofKind::parse(fingerprint),
+                Some(crate::integrity::ProofKind::V1)
+            ),
+            view: TaskView {
+                task,
+                rates,
+                needs_prepare: false,
+                recovery_blocked: false,
+                priority: self.priority,
+                layout_revision: if protocol == Protocol::Bt {
+                    manifest.revision
+                } else {
+                    None
+                },
+                global_paused: false,
+                protocol_paused: false,
+            },
+        }))
     }
 }
