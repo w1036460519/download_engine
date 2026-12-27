@@ -279,8 +279,19 @@ mod tests {
             "dn=%FF",
             "dn=%0D",
             "tr=http%5C://example.org",
-            "dn=foo#bar",
+            "xt=%FF",
+            "xt",
+            "tr=unce",
+            "tr=",
+            "tr=http://user:pw@example.org",
+            "x.pe=bad",
+            "broken",
+            "bad=%FF",
+            "%FF=value",
         ] {
+            assert_eq!(parse(&format!("{base}&{invalid}")).unwrap().address, base);
+        }
+        for invalid in ["dn=foo#bar", "so=%FF", "so"] {
             assert!(parse(&format!("{base}&{invalid}")).is_err());
         }
     }

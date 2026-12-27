@@ -66,14 +66,9 @@ fn topics_names_hints_and_selection_are_bounded() {
         "xt=foo",
         "xt=urn:btmh:1220abcd",
         "xt=urn:btih:000",
-        "dn=%XX",
-        "dn=%00",
-        "dn=%FF",
         "so=4-3",
         "so=0-18446744073709551615",
-        "so=0,,3",
-        "tr=http://user:pw@example.org",
-        "x.pe=127.0.0.1:0",
+        "so=,,",
     ] {
         let link = if s.starts_with("xt=") {
             format!("magnet:?{s}")
@@ -133,11 +128,43 @@ fn pasted_tracker_repair_preserves_parameters_and_authority_checks() {
         r"udp\://host:0",
         r"http%5C://example.org",
     ] {
-        assert!(matches!(
-            Magnet::parse(&format!("{base}&tr={tr}")),
-            Err(BtError::Magnet)
-        ));
+        let parsed = Magnet::parse(&format!("{base}&tr={tr}")).unwrap();
+        assert!(parsed.trackers().is_empty());
     }
+}
+
+#[test]
+fn malformed_hints_do_not_poison_other_magnet_fields() {
+    let base = uri(b"info");
+    let clean = format!("{base}&dn=ok&tr=udp://example.org:80&x.pe=127.0.0.1:6001&so=1-2");
+    let pasted = format!(
+        "magnet:?dn=%XX&dn=%00&dn=%FF&tr=%FF&x.pe=127.0.0.1:0&{}&tr=unce",
+        &clean["magnet:?".len()..]
+    );
+    let saved = download_kernel::link::parse(&pasted).unwrap().address;
+    assert_eq!(saved, clean);
+    let parsed = Magnet::parse(&pasted).unwrap();
+    assert_eq!(parsed.display_name(), Some("ok"));
+    assert_eq!(parsed.trackers().len(), 1);
+    assert_eq!(parsed.peers().len(), 1);
+    assert!(Magnet::parse("magnet:?dn=ok&tr=unce").is_err());
+}
+
+#[test]
+fn salvage_valid_topics_and_selection_items_in_any_order() {
+    let base = uri(b"sample");
+    let v2 = format!("urn:btmh:1220{}", "01".repeat(32));
+    let raw = format!(
+        "magnet:?xt=urn:btih:bad&{}&xt=urn:btmh:1220ff&xt={v2}&xt=%FF&so=bad&so=0,,%FF%2C3-5%2c8-2&so=%37&dn=ok",
+        &base[8..]
+    );
+    let expected = format!("{base}&xt={v2}&so=0,3-5&so=7&dn=ok");
+    let saved = download_kernel::link::parse(&raw).unwrap().address;
+    assert_eq!(saved, expected);
+    assert_eq!(download_kernel::link::parse(&saved).unwrap().address, saved);
+    assert!(Magnet::parse(&format!("{base}&so=bad&so=%FF")).is_err());
+    assert!(Magnet::parse(&format!("{base}&xt=urn:btih:{}", "00".repeat(20))).is_ok());
+    assert!(Magnet::parse("magnet:?xt=%FF&xt=urn:btih:bad").is_err());
 }
 
 #[test]
@@ -158,10 +185,9 @@ fn magnet_keeps_separate_bounds_for_trackers_and_peers() {
     let more = Magnet::parse(&format!("{link}&tr=udp://example.org:513&dn=end")).unwrap();
     assert_eq!(more.trackers(), parsed.trackers());
     assert_eq!(more.display_name(), Some("end"));
-    assert!(matches!(
-        Magnet::parse(&format!("{link}&x.pe=127.0.0.1:65")),
-        Err(BtError::Magnet)
-    ));
+    let more = Magnet::parse(&format!("{link}&x.pe=127.0.0.1:65&dn=end")).unwrap();
+    assert_eq!(more.peers(), parsed.peers());
+    assert_eq!(more.display_name(), Some("end"));
     assert!(matches!(
         Magnet::parse(&format!("{link}&dn={}", "x".repeat(65536))),
         Err(BtError::Magnet)

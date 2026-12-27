@@ -85,12 +85,16 @@ fn v1(s: &str) -> Result<[u8; 20]> {
     Ok(hash)
 }
 
-fn assign<const N: usize>(slot: &mut Option<[u8; N]>, value: [u8; N]) -> Result<()> {
-    if value == [0; N] || slot.is_some_and(|old| old != value) {
+// 畸形摘要可以跳过；两个合法但互相冲突的同版本摘要不能代替用户选定。
+fn assign<const N: usize>(slot: &mut Option<[u8; N]>, value: [u8; N]) -> Result<bool> {
+    if value == [0; N] {
+        return Ok(false);
+    }
+    if slot.is_some_and(|old| old != value) {
         return Err(Invalid);
     }
     *slot = Some(value);
-    Ok(())
+    Ok(true)
 }
 
 fn range(s: &str) -> Result<RangeInclusive<usize>> {
@@ -109,8 +113,26 @@ fn range(s: &str) -> Result<RangeInclusive<usize>> {
     Ok(start..=end)
 }
 
+// 先分隔再解码，防止一个损坏的转义序列连带丢弃同一 so 中的其它文件。
+fn selection_field(raw: &str, selected: &mut Vec<RangeInclusive<usize>>) -> Result<String> {
+    let mut kept = String::new();
+    for part in raw.replace("%2C", ",").replace("%2c", ",").split(',') {
+        let Ok(text) = decode(part) else { continue };
+        let Ok(indices) = range(&text) else { continue };
+        if selected.len() >= MAX_SELECTIONS {
+            return Err(Invalid);
+        }
+        selected.push(indices);
+        if !kept.is_empty() {
+            kept.push(',');
+        }
+        kept.push_str(&text);
+    }
+    Ok(kept)
+}
+
 impl Magnet {
-    /// 解析 BEP 9 链接。冲突的同版本标识、非完整 v2 摘要、无有效标识或越界的参数会返回 Magnet。
+    /// 解析 BEP 9 链接。忽略损坏的可选提示，严格校验资源标识、文件选择和容量限制。
     /// 不自动拨号，原始链接只参与任务指纹计算。跟踪器地址可能包含私有参数，不应记录到日志。
     pub fn parse(uri: &str) -> Result<Self> {
         Self::parse_normalized(uri).map(|(magnet, _)| magnet)
@@ -147,40 +169,68 @@ impl Magnet {
             selected: Vec::new(),
         };
         let mut seen = HashSet::new();
+        let mut selection_requested = false;
         let (mut hints, mut repaired, mut no_port, mut excess) = (0, 0, 0, 0);
         let mut normalized = String::from("magnet:?");
         for pair in query.split('&').filter(|p| !p.is_empty()) {
-            let (k, value) = pair.split_once('=').ok_or(Invalid)?;
-            let key = decode(k)?.to_ascii_lowercase();
-            let value = if key == "tr" {
-                hints += 1;
-                tracker_value(value, &mut repaired)?
-            } else {
-                decode(value)?
+            let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+            let Ok(key) = decode(raw_key) else { continue };
+            let key = key.to_ascii_lowercase();
+            let value = match key.as_str() {
+                "so" => {
+                    selection_requested = true;
+                    let kept = selection_field(raw_value, &mut magnet.selected)?;
+                    if kept.is_empty() {
+                        continue;
+                    }
+                    kept
+                }
+                "tr" => {
+                    hints += 1;
+                    let Ok(value) = tracker_value(raw_value, &mut repaired) else {
+                        continue;
+                    };
+                    value
+                }
+                _ => {
+                    if key.is_empty() || raw_value.is_empty() {
+                        continue;
+                    }
+                    let Ok(value) = decode(raw_value) else {
+                        continue;
+                    };
+                    value
+                }
             };
-            if normalized.len() > "magnet:?".len() {
-                normalized.push('&');
-            }
-            append_field(&mut normalized, &key, true);
-            normalized.push('=');
-            append_field(&mut normalized, &value, false);
             match key.as_str() {
                 "xt" => {
                     let lower = value.to_ascii_lowercase();
                     if let Some(s) = lower.strip_prefix("urn:btih:") {
-                        assign(&mut magnet.v1, v1(s)?)?;
-                    } else if let Some(s) = lower.strip_prefix("urn:btmh:") {
+                        let Ok(hash) = v1(s) else { continue };
+                        if !assign(&mut magnet.v1, hash)? {
+                            continue;
+                        }
+                    } else if let Some(s) = lower.strip_prefix("urn:btmh:1220") {
                         let mut hash = [0; 32];
-                        hex::decode_to_slice(s.strip_prefix("1220").ok_or(Invalid)?, &mut hash)
-                            .map_err(|_| Invalid)?;
-                        assign(&mut magnet.v2, hash)?;
+                        if hex::decode_to_slice(s, &mut hash).is_err()
+                            || !assign(&mut magnet.v2, hash)?
+                        {
+                            continue;
+                        }
+                    } else {
+                        continue;
                     }
                 }
-                "dn" if magnet.name.is_none() && !value.is_empty() => magnet.name = Some(value),
+                "dn" if magnet.name.is_none() && !value.is_empty() => {
+                    magnet.name = Some(value.clone())
+                }
                 "tr" => {
                     // 嵌套 URL 的查询参数可能以编码空格结尾，不允许 URL 解析器丢弃该字节。
-                    let url = tracker::parse_url(&crate::link::protect_trailing_space(value))
-                        .ok_or(Invalid)?;
+                    let Some(url) =
+                        tracker::parse_url(&crate::link::protect_trailing_space(value.clone()))
+                    else {
+                        continue;
+                    };
                     if !matches!(url.scheme(), "http" | "https" | "udp") {
                         continue;
                     }
@@ -190,47 +240,51 @@ impl Magnet {
                         || url.fragment().is_some()
                         || url.port() == Some(0)
                     {
-                        return Err(Invalid);
+                        continue;
                     }
                     // UDP 没有可推断的默认端口。丢弃这一条提示，保留其它发现来源。
                     if url.port_or_known_default().is_none() {
                         no_port += 1;
                         continue;
                     }
-                    if !tracker::valid(&url) || seen.contains(&url) {
+                    if !tracker::valid(&url) {
                         continue;
                     }
                     if seen.len() == tracker::MAX_TRACKERS {
-                        excess += 1;
-                    } else {
-                        seen.insert(url.clone());
-                        magnet.trackers.push(url);
+                        excess += usize::from(!seen.contains(&url));
+                        continue;
                     }
+                    if !seen.insert(url.clone()) {
+                        continue;
+                    }
+                    magnet.trackers.push(url);
                 }
                 "x.pe" => {
-                    let peer: SocketAddr = value.parse().map_err(|_| Invalid)?;
+                    let Ok(peer) = value.parse::<SocketAddr>() else {
+                        continue;
+                    };
                     if peer.port() == 0 || peer.ip().is_unspecified() || peer.ip().is_multicast() {
-                        return Err(Invalid);
+                        continue;
                     }
-                    if !magnet.peers.contains(&peer) {
-                        magnet.peers.push(peer);
+                    if magnet.peers.len() >= MAX_PEERS || magnet.peers.contains(&peer) {
+                        continue;
                     }
-                }
-                "so" => {
-                    for s in value.split(',') {
-                        if magnet.selected.len() >= MAX_SELECTIONS {
-                            return Err(Invalid);
-                        }
-                        magnet.selected.push(range(s)?);
-                    }
+                    magnet.peers.push(peer);
                 }
                 _ => {}
             }
-            if magnet.peers.len() > MAX_PEERS {
-                return Err(Invalid);
+            // 仅将通过校验的字段写回，保证重启后重新解析结果一致。
+            if normalized.len() > "magnet:?".len() {
+                normalized.push('&');
             }
+            append_field(&mut normalized, &key, true);
+            normalized.push('=');
+            append_field(&mut normalized, &value, false);
         }
-        if magnet.v1.is_none() && magnet.v2.is_none() {
+        // 空选择在下载阶段表示全部文件，不能把损坏的选项扩大为全选。
+        if (selection_requested && magnet.selected.is_empty())
+            || (magnet.v1.is_none() && magnet.v2.is_none())
+        {
             return Err(Invalid);
         }
         bt_log!(
