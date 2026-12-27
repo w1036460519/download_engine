@@ -89,6 +89,8 @@ pub(crate) struct PeerPool {
     pub active: HashMap<PeerKey, Weak<Activity>>,
     /// 本轮已提供有效元数据的地址在首次正文拨号时优先。
     pub preferred: Option<PeerKey>,
+    /// 仅在到期通告因本地容量被推迟时，给其下一次重试留一个短窗口。不持有网络许可。
+    pub tracker_retry_until: Option<Instant>,
 }
 
 #[derive(Serialize)]

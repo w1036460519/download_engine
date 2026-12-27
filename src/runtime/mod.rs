@@ -223,7 +223,7 @@ impl Runtime {
         }
         if online && let Some(port) = &self.utp_listener {
             // 重新上线应先完成本地绑定尝试。单个 UDP 端口失败不影响其他传输。
-            let _ = port.endpoint(&self.handle).await;
+            port.bind_listeners(&self.handle).await;
         }
         Ok(())
     }

@@ -702,7 +702,7 @@ async fn public_tracker_window_keeps_sliding_after_finding_peers() {
     limits.per_task = 24;
     limits.per_ip = 24;
     limits.per_origin = 24;
-    limits.dialing = 16;
+    limits.dialing = 20;
     f.h.network().configure(limits, Default::default()).unwrap();
     let listener = server().await;
     let mut link = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
@@ -725,14 +725,14 @@ async fn public_tracker_window_keeps_sliding_after_finding_peers() {
         let size =
             format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).len() + body.len();
         let (result, ()) = tokio::join!(session.next(Instant::now() + TIME), async {
-            let target = (36 - batch).min(12);
+            let target = (36 - batch).min(20);
             while requests.len() < target {
                 let (mut socket, _) = timeout(TIME, listener.accept()).await.unwrap().unwrap();
                 sent += head(&mut socket).await.len();
                 requests.push(socket);
             }
             if batch < 3 {
-                assert_eq!(f.h.network().usage().discoveries, 12);
+                assert_eq!(f.h.network().usage().discoveries, 20);
                 assert!(
                     timeout(Duration::from_millis(20), listener.accept())
                         .await

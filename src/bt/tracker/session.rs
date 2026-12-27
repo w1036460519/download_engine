@@ -375,22 +375,40 @@ impl Session {
         }
     }
 
+    fn wait_for_capacity(&self, now: Instant) -> Instant {
+        let retry = self
+            .owner
+            .handle()
+            .network()
+            .dial_retry()
+            .unwrap_or_else(|| now + Duration::from_millis(200));
+        self.owner
+            .handle()
+            .network()
+            .bt_dial_room(self.owner.id(), self.epoch, 0);
+        // Peer 可同步补位，Tracker 则要等下一次重试。仅为受阻通告短暂让位。
+        self.plan.peers.lock().unwrap().tracker_retry_until =
+            Some(retry + Duration::from_millis(250));
+        retry
+    }
+
     /// 按到期顺序向网络层申请许可，成功后才将站点从队列移到在途集合。
     /// 返回下一次唤醒时间。额度不足时保留队首，等待重试，不能给站点记一次失败。
     async fn start_due(&mut self) -> Result<Option<Instant>> {
+        let limit = self.plan.tracker_limit();
         while let Some(&(at, i)) = self.queue.first() {
             if at > Instant::now() {
                 return Ok(Some(at));
             }
             let h = self.owner.handle();
-            let lease = match h.discover(self.owner.id(), self.owner.phase()).await {
+            // 等待本会话的在途结果或额度变化，避免为已满的队列重复申请许可。
+            if self.flights.get_mut().unwrap().len() >= usize::from(limit) {
+                return Ok(None);
+            }
+            let lease = match h.discover(self.owner.id(), self.owner.phase(), limit).await {
                 Ok(l) => l,
                 Err(NetworkError::Capacity) => {
-                    return Ok(Some(
-                        h.network()
-                            .dial_retry()
-                            .unwrap_or_else(|| Instant::now() + Duration::from_millis(200)),
-                    ));
+                    return Ok(Some(self.wait_for_capacity(Instant::now())));
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -571,12 +589,11 @@ impl Session {
             ) => {
                 drop(sample);
                 // 本地额度不足或操作被取消，不代表远端不可用。短暂让出调度机会。
-                let retry = self
-                    .owner
-                    .handle()
-                    .network()
-                    .dial_retry()
-                    .unwrap_or_else(|| now + Duration::from_millis(200));
+                let retry = if matches!(reply, Err(Failure::Network(NetworkError::Capacity))) {
+                    self.wait_for_capacity(now)
+                } else {
+                    now + Duration::from_millis(200)
+                };
                 self.queue.insert((retry, i));
                 return Ok(None);
             }

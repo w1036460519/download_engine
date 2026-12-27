@@ -449,3 +449,33 @@ async fn dht_candidate_keeps_seeding_on_the_same_utp_port_after_v2_download() {
     b.close().await;
     c.close().await;
 }
+
+#[tokio::test]
+async fn dual_stack_utp_slots_are_independent_and_reusable() {
+    let f = Fixture::new().await;
+    let v4 = bind(&f).await;
+    let addr = (std::net::Ipv6Addr::LOCALHOST, v4.local_addr().port()).into();
+    let bind6 = || UtpEndpoint::bind(&f.h, addr, Arc::new(|a| a.ip().is_loopback()));
+    let v6 = bind6().await.unwrap();
+    assert_eq!(v6.local_addr(), addr);
+    assert!(matches!(
+        bind6().await,
+        Err(BtError::Network(
+            download_kernel::network::NetworkError::Capacity
+        ))
+    ));
+    v4.shutdown().await;
+    assert!(f.h.network().usage().utp_bound);
+    let v4 = bind(&f).await;
+    v6.shutdown().await;
+    assert!(f.h.network().usage().utp_bound);
+    let v6 = bind6().await.unwrap();
+    f.h.network().network_changed().unwrap();
+    timeout(TIME, async {
+        tokio::join!(v4.shutdown(), v6.shutdown());
+    })
+    .await
+    .unwrap();
+    assert!(!f.h.network().usage().utp_bound);
+    f.close().await;
+}

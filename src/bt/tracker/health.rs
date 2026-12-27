@@ -189,6 +189,23 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// 增加发现额度时唤醒等待在途结果的会话。缩容不撤销已有许可。
+    pub(super) fn tracker_limit(&self) -> u8 {
+        // 新增或换网重置的站点也参加首轮。成功、失败和超时均算已检查。
+        if self
+            .samples
+            .lock()
+            .unwrap()
+            .rows
+            .values()
+            .any(|s| s.lock().unwrap().status.state == Reachability::Unchecked)
+        {
+            crate::network::BT_TASK_CONNECTIONS
+        } else {
+            1
+        }
+    }
+
     /// 创建此任务独享的站点列表和统计。
     fn new(private: bool, client: Option<Client>, sites: Vec<TrackerSite>, announce: bool) -> Self {
         Self {
@@ -634,6 +651,19 @@ mod tests {
             .map(|u| TrackerSite::manual(Url::parse(u).unwrap()))
             .collect();
         Plan::new(false, None, sites, true)
+    }
+
+    #[test]
+    fn maintenance_waits_for_both_swarms_and_reopens_for_new_sites() {
+        let p = plan(&[]);
+        let a = p.sample(Swarm::V1, 1);
+        let b = p.sample(Swarm::V2, 1);
+        a.lock().unwrap().status.state = Reachability::Available;
+        assert_eq!(p.tracker_limit(), 20);
+        b.lock().unwrap().status.state = Reachability::Timeout;
+        assert_eq!(p.tracker_limit(), 1);
+        p.sample(Swarm::V1, 2);
+        assert_eq!(p.tracker_limit(), 20);
     }
 
     fn config() -> Config {

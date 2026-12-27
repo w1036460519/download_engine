@@ -140,6 +140,7 @@ impl State {
         task: TaskId,
         attempt: Option<AttemptId>,
         connection: Option<ConnectionId>,
+        bt_peer: bool,
     ) -> Result<()> {
         let mut conns: HashSet<_> = self
             .draining
@@ -165,11 +166,15 @@ impl State {
                 conns.insert(p.connection);
             }
         }
+        // BT 入站与出站共用 Peer 配额。DHT 复用全局套接字，不重复占任务物理名额。
+        if bt_peer && conns.len() >= BT_PEERS {
+            return Err(NetworkError::Capacity);
+        }
         if conns.len()
             + self
                 .discoveries
-                .keys()
-                .filter(|(id, _)| *id == task)
+                .iter()
+                .filter(|((id, _), r)| *id == task && r.kind.dedicated())
                 .count()
             >= self.limits()?.per_task
         {

@@ -459,7 +459,8 @@ async fn pasted_magnet_downloads_from_next_tracker_after_empty_announce() {
     drop(stalled);
     task.bind_files(files(&dir, 4)).await.unwrap();
     download(&mut socket(&peer, hash).await).await;
-    finished(&site).await;
+    // 首轮后一次只通告一站。两站都必须收尾，监听端不能假设到达顺序。
+    tokio::join!(finished(&site), finished(&empty));
     wait(&mut task, BtState::Seeding).await;
     assert_eq!(std::fs::read(dir.path().join("out")).unwrap(), b"data");
     let quality = app.management().session().await.unwrap().bt_quality;
@@ -481,8 +482,6 @@ async fn pasted_magnet_downloads_from_next_tracker_after_empty_announce() {
     for private in ["127.0.0.1", "magnet:", &hex::encode(hash)] {
         assert!(!events.to_string().contains(private));
     }
-    // 两站均已 Started，即使候选为空也必须独立收尾。
-    finished(&empty).await;
     let (result, (), ()) = tokio::join!(app.shutdown(), stopped(&site), stopped(&empty));
     result.unwrap();
 }

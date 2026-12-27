@@ -69,6 +69,7 @@ impl Transport {
             Self::Tcp => return attempt(peer, resolving, None, config, deadline).await,
             Self::Utp(ep) => ep.clone(),
             Self::TcpFirst(port, h) => {
+                let v6 = peer.address().is_ipv6();
                 if !invited {
                     let result = attempt(peer, resolving, None, config, deadline).await;
                     if !connection_failed(&result)
@@ -77,8 +78,22 @@ impl Transport {
                     {
                         return result;
                     }
+                    match port.endpoint_for(h, v6).await {
+                        Ok(ep) => ep,
+                        Err(BtError::Io(kind)) => {
+                            // 本机 UDP 不可用时保留已经发生的 TCP 结果，只结算一次。
+                            bt_log!("peer.route stage=bind path=Utp ipv6={v6} reason={kind:?}");
+                            return result;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    let ep = port.endpoint_for(h, v6).await?;
+                    if !port.accepts(&ep) {
+                        return Err(BtError::Cancelled);
+                    }
+                    ep
                 }
-                port.endpoint(h).await?
             }
         };
         // C 已收到一次性邀请，直接从共享 UDP 端口建连，避免浪费会合窗口。
@@ -100,6 +115,10 @@ impl Transport {
 }
 
 impl PeerPool {
+    fn yield_to_tracker(&self, now: Instant, dialing_limit: usize) -> usize {
+        usize::from(dialing_limit > 1 && self.tracker_retry_until.is_some_and(|until| now < until))
+    }
+
     /// 暂停回收连接时不新增处罚。已交付整片的连接仍应清除此前的失败记录。
     fn finish_paused(&mut self, key: Key, activity: &Activity) {
         if activity.verified.load(std::sync::atomic::Ordering::Relaxed)
@@ -338,10 +357,14 @@ impl<'a> Peers<'a> {
     }
 
     pub fn fill(&mut self, config: &BtConfig, h: &EngineHandle) -> Option<Instant> {
-        let mut limit = self.limits.per_task.min(self.limits.connections);
+        let mut limit = self
+            .limits
+            .per_task
+            .min(self.limits.connections)
+            .min(crate::network::BT_PEERS);
         if self.resolving {
             // 允许多个握手竞争，首份通过校验的元数据结束本轮并取消其余连接。
-            limit = limit.min(4).min(self.limits.dialing);
+            limit = limit.min(self.limits.dialing);
         }
         if self.pending.len() >= limit {
             return None;
@@ -364,6 +387,7 @@ impl<'a> Peers<'a> {
             .saturating_sub(usage.dialing)
             .min(self.limits.connections.saturating_sub(usage.occupied));
         if free == 0 {
+            network.bt_dial_room(self.task, self.epoch, 0);
             // 达到物理连接上限时，普通拨号尚未进入准入层。只为真正到期的候选让位。
             if usage.occupied >= self.limits.connections && usage.dialing < self.limits.dialing {
                 network.make_room();
@@ -377,6 +401,14 @@ impl<'a> Peers<'a> {
         // 的候选还没有进入 usage.dialing，不能给本任务的普通直连重复分配这份余量。
         // 只限制本轮新增数，实际拨号仍需重新准入。驱动启动后由网络层计数。
         let free = free.saturating_sub(network.pending_introductions(self.task, self.epoch));
+        let free = free.saturating_sub(
+            self.plan
+                .peers
+                .lock()
+                .unwrap()
+                .yield_to_tracker(now, self.limits.dialing),
+        );
+        let free = network.bt_dial_room(self.task, self.epoch, free);
         // 状态通知可能先于新建 Future 的第一次轮询，不能重复消费尚未反映到 usage 的空位。
         limit = limit
             .min(self.pending.len().saturating_add(free))
@@ -525,6 +557,18 @@ mod tests {
     use super::*;
     use crate::bt::Swarm;
     use std::net::SocketAddr;
+
+    #[test]
+    fn tracker_gets_one_bounded_retry_window_only_when_waiting() {
+        let now = Instant::now();
+        let mut pool = PeerPool::default();
+        assert_eq!(pool.yield_to_tracker(now, 16), 0);
+        let until = now + Duration::from_millis(450);
+        pool.tracker_retry_until = Some(until);
+        assert_eq!(pool.yield_to_tracker(now, 16), 1);
+        assert_eq!(pool.yield_to_tracker(now, 1), 0);
+        assert_eq!(pool.yield_to_tracker(until, 16), 0);
+    }
 
     #[test]
     fn late_results_respect_the_retry_limit_across_candidate_rotations() {

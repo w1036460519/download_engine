@@ -209,11 +209,20 @@ class NativeTest(LoopbackApi):
             busy.bind(("127.0.0.1", 0))
             addr = busy.getsockname()
             self.config.update(bt_inbound=True, bt_port=addr[1])
-            self.port = self.launch()
-            self.assertEqual(self.call("session")["inbound"],
-                             {"bt": "listening", "bt_utp": "unavailable", "ed2k": "disabled"})
-            self.call("online", {"online": False})
-            self.assertEqual(self.call("session")["inbound"]["bt_utp"], "waiting")
+            with ExitStack() as stack:
+                if socket.has_ipv6:
+                    busy6 = stack.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_DGRAM))
+                    busy6.bind(("::1", addr[1]))
+                self.port = self.launch()
+                self.assertEqual(self.call("session")["inbound"],
+                                 {"bt": "listening", "bt_utp": "unavailable", "ed2k": "disabled"})
+                self.call("online", {"online": False})
+                self.assertEqual(self.call("session")["inbound"]["bt_utp"], "waiting")
+            if socket.has_ipv6:
+                # IPv4 仍被占用，只有 IPv6 可以恢复通告端口。
+                self.call("online", {"online": True})
+                self.assertEqual(self.call("session")["inbound"]["bt_utp"], "listening")
+                self.call("online", {"online": False})
         self.call("online", {"online": True})
         self.assertEqual(self.call("session")["inbound"]["bt_utp"], "listening")
         self.command({"Pause": {"Protocol": "Bt"}})

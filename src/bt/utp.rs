@@ -13,7 +13,16 @@ impl UtpEndpoint {
     pub async fn bind(h: &EngineHandle, local: SocketAddr, allow: PeerPolicy) -> Result<Self> {
         let net = h.network();
         let epoch = Self::check_bind(&net, local)?;
-        let socket = UdpSocket::bind(local).await?;
+        let socket = if local.is_ipv6() {
+            // 必须在 bind 前设置，避免双栈系统的通配绑定抢占 IPv4 端口。
+            let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?;
+            socket.set_only_v6(true)?;
+            socket.set_nonblocking(true)?;
+            socket.bind(&local.into())?;
+            UdpSocket::from_std(socket.into())?
+        } else {
+            UdpSocket::bind(local).await?
+        };
         let local = socket.local_addr()?;
         Ok(Self::attach(
             net,

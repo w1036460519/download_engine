@@ -202,7 +202,7 @@ impl State {
             .map(|(key, _)| *key)
             .min_by_key(|key| key.0);
         if let Some(key) = reusable {
-            self.check_task(src.task, None, Some(key))?;
+            self.check_task(src.task, None, Some(key), src.protocol == Protocol::Bt)?;
             self.streams
                 .get_mut(&id)
                 .ok_or(NetworkError::Stale)?
@@ -216,14 +216,14 @@ impl State {
                 && (p.path != Path::Assisted || can_assist)
                 && self.compatible(src, p.source, p.path)
         }) {
-            self.check_task(src.task, Some(key), None)?;
+            self.check_task(src.task, Some(key), None, src.protocol == Protocol::Bt)?;
             self.streams
                 .get_mut(&id)
                 .ok_or(NetworkError::Stale)?
                 .attempt = Some(key);
             return Ok(Step::Waiting(p.done.clone()));
         }
-        self.check_task(src.task, None, None)?;
+        self.check_task(src.task, None, None, src.protocol == Protocol::Bt)?;
         let mut retry = None;
         let route = spec.routes.iter().copied().find(|r| {
             if self.policy.proxy.is_some() && r.path != Path::Tcp {

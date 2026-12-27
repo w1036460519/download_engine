@@ -311,7 +311,7 @@ impl Incoming {
             return Ok(id);
         }
         let pending = u.attempt;
-        s.check_task(source.task, pending, None)?;
+        s.check_task(source.task, pending, None, source.protocol == Protocol::Bt)?;
         let a = s.incoming.remove(&self.id).ok_or(NetworkError::Stale)?;
         let path = a
             .callback

@@ -80,14 +80,17 @@ impl Runtime {
         }
         validate_timeout(config.session_timeout, config.connection.idle_timeout)?;
         let port = config.utp.clone().ok_or(Error::InvalidInput)?;
-        let _ = port.endpoint(&self.handle).await;
+        port.bind_listeners(&self.handle).await;
+        for v6 in port.families() {
+            self.listeners.spawn(serve_utp(
+                self.handle.clone(),
+                self.requests.downgrade(),
+                self.stop_listeners.clone(),
+                config.clone(),
+                v6,
+            ));
+        }
         self.utp_listener = Some(port);
-        self.listeners.spawn(serve_utp(
-            self.handle.clone(),
-            self.requests.downgrade(),
-            self.stop_listeners.clone(),
-            config,
-        ));
         Ok(())
     }
 
@@ -307,6 +310,7 @@ async fn serve_utp(
     requests: mpsc::WeakSender<Request>,
     stop: CancellationToken,
     config: Arc<BtConfig>,
+    v6: bool,
 ) {
     let Some(port) = &config.utp else {
         return;
@@ -322,7 +326,7 @@ async fn serve_utp(
                 }
                 continue;
             }
-            let Ok(ep) = port.endpoint(&h).await else {
+            let Ok(ep) = port.endpoint_for(&h, v6).await else {
                 sleep(Duration::from_secs(2)).await;
                 continue;
             };

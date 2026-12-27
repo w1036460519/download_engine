@@ -356,8 +356,9 @@ impl EngineHandle {
         &self,
         task: TaskId,
         phase: SourcePhase,
+        limit: u8,
     ) -> Result<crate::network::Discovery, NetworkError> {
-        self.discover_with(task, phase, crate::network::DiscoveryKind::Tracker)
+        self.discover_with(task, phase, crate::network::DiscoveryKind::Tracker(limit))
             .await
     }
     pub(crate) async fn discover_with(

@@ -1,4 +1,4 @@
-//! BEP 29。每个引擎共用一个 UDP 端口，按来源和接收编号分派。连接名额由公共网络层管理。
+//! BEP 29。每个引擎每种地址族共用一个 UDP 端口，按来源和接收编号分派。连接名额由公共网络层管理。
 mod congestion;
 mod driver;
 mod flow;
@@ -40,13 +40,20 @@ struct Arrival {
 }
 
 struct Finished {
+    slot: usize,
+    owner: CancellationToken,
     net: Network,
     done: CancellationToken,
 }
 impl Drop for Finished {
     fn drop(&mut self) {
         // Router 的 Drop 先于 socket 字段释放，只有这里才能向外宣告端口已可复用。
-        self.net.inner.lock().unwrap().utp = None;
+        let mut state = self.net.inner.lock().unwrap();
+        let slot = &mut state.utp[self.slot];
+        if slot.as_ref() == Some(&self.owner) {
+            *slot = None;
+        }
+        drop(state);
         self.net.changed.notify_one();
         self.done.cancel();
     }
@@ -102,7 +109,7 @@ impl Endpoint {
         if !s.policy.p2p || s.policy.proxy.is_some() || s.bt_paused || local.ip().is_multicast() {
             return Err(NetworkError::Policy);
         }
-        if s.utp.is_some() {
+        if s.utp[usize::from(local.is_ipv6())].is_some() {
             return Err(NetworkError::Capacity);
         }
         Ok(s.epoch)
@@ -124,15 +131,17 @@ impl Endpoint {
             if s.epoch != epoch || !s.policy.p2p || s.policy.proxy.is_some() || s.bt_paused {
                 return Err(NetworkError::Stale);
             }
-            if s.utp.is_some() {
+            if s.utp[usize::from(local.is_ipv6())].is_some() {
                 return Err(NetworkError::Capacity);
             }
-            s.utp = Some(stop.clone());
+            s.utp[usize::from(local.is_ipv6())] = Some(stop.clone());
         }
         let resends = Arc::new(AtomicU64::new(0));
         let done = CancellationToken::new();
         let router = Arc::new(Router {
             _finished: Finished {
+                slot: usize::from(local.is_ipv6()),
+                owner: stop.clone(),
                 net: net.clone(),
                 done: done.clone(),
             },
@@ -251,6 +260,9 @@ impl Router {
         now.saturating_duration_since(self.origin).as_micros() as u32
     }
     fn open(self: &Arc<Self>, address: SocketAddr, mode: Open) -> io::Result<Stream> {
+        if self.socket.local_addr()?.is_ipv6() != address.is_ipv6() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
         if !self.allowed(address) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }

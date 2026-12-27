@@ -44,8 +44,9 @@ impl BtDht {
 
 pub struct BtUtp {
     local: SocketAddr,
+    secondary: Option<SocketAddr>,
     allow: PeerPolicy,
-    port: Mutex<Option<UtpEndpoint>>,
+    ports: [Mutex<Option<UtpEndpoint>>; 2],
     pub(super) tcp_first: bool,
     pub(super) allow_invites: bool,
     preferred: Option<std::num::NonZeroU16>,
@@ -56,7 +57,8 @@ impl BtUtp {
         Self {
             local,
             allow,
-            port: Mutex::new(None),
+            secondary: None,
+            ports: Default::default(),
             tcp_first: false,
             allow_invites: false,
             preferred: None,
@@ -68,6 +70,30 @@ impl BtUtp {
         Self {
             tcp_first: true,
             ..Self::new(local, allow)
+        }
+    }
+
+    /// 使用同一个通告配置和授权策略，按对端地址族延迟绑定独立的 UDP 端口。
+    pub fn after_tcp_dual_stack(
+        v4: SocketAddrV4,
+        v6: std::net::SocketAddrV6,
+        allow: PeerPolicy,
+    ) -> Self {
+        Self {
+            secondary: Some(v6.into()),
+            ..Self::after_tcp(v4.into(), allow)
+        }
+    }
+
+    pub(in crate::runtime) fn families(&self) -> impl Iterator<Item = bool> + '_ {
+        std::iter::once(self.local)
+            .chain(self.secondary)
+            .map(|addr| addr.is_ipv6())
+    }
+
+    pub(in crate::runtime) async fn bind_listeners(&self, h: &EngineHandle) {
+        for v6 in self.families() {
+            let _ = self.endpoint_for(h, v6).await;
         }
     }
 
@@ -88,12 +114,13 @@ impl BtUtp {
         &self,
         port: Option<std::num::NonZeroU16>,
     ) -> Option<std::num::NonZeroU16> {
-        if self.allow_invites
-            && port.is_some()
-            && self.preferred == port
-            && self.bound().await.is_none()
-        {
-            return None;
+        if self.allow_invites && port.is_some() && self.preferred == port {
+            // 扩展握手共用一个端口字段，不能用一个地址族的绑定证明另一族可达。
+            for v6 in self.families() {
+                if self.bound_for(v6).await.is_none() {
+                    return None;
+                }
+            }
         }
         port
     }
@@ -104,7 +131,16 @@ impl BtUtp {
     }
 
     pub(in crate::runtime) async fn bound(&self) -> Option<SocketAddr> {
-        self.port
+        for v6 in self.families() {
+            if let Some(addr) = self.bound_for(v6).await {
+                return Some(addr);
+            }
+        }
+        None
+    }
+
+    async fn bound_for(&self, v6: bool) -> Option<SocketAddr> {
+        self.ports[usize::from(v6)]
             .lock()
             .await
             .as_ref()
@@ -116,7 +152,21 @@ impl BtUtp {
         &self,
         h: &EngineHandle,
     ) -> Result<UtpEndpoint, BtError> {
-        let mut saved = self.port.lock().await;
+        self.endpoint_for(h, self.local.is_ipv6()).await
+    }
+
+    pub(in crate::runtime) async fn endpoint_for(
+        &self,
+        h: &EngineHandle,
+        v6: bool,
+    ) -> Result<UtpEndpoint, BtError> {
+        let local = if self.local.is_ipv6() == v6 {
+            self.local
+        } else {
+            self.secondary
+                .ok_or(BtError::Io(std::io::ErrorKind::AddrNotAvailable))?
+        };
+        let mut saved = self.ports[usize::from(v6)].lock().await;
         if let Some(port) = saved.as_ref() {
             if port.check(&h.network()).is_ok() {
                 return Ok(port.clone());
@@ -127,13 +177,13 @@ impl BtUtp {
             }
             port.shutdown().await;
         }
-        let mut preferred = self.local;
+        let mut preferred = local;
         if let Some(port) = self.preferred {
             preferred.set_port(port.get());
         }
         let port = match UtpEndpoint::bind(h, preferred, self.allow.clone()).await {
-            Err(BtError::Io(_)) if preferred != self.local => {
-                UtpEndpoint::bind(h, self.local, self.allow.clone()).await?
+            Err(BtError::Io(_)) if preferred != local => {
+                UtpEndpoint::bind(h, local, self.allow.clone()).await?
             }
             result => result?,
         };

@@ -3,6 +3,8 @@ mod capacity;
 pub(crate) mod direct;
 mod directory;
 mod discovery;
+pub(crate) const BT_TASK_CONNECTIONS: u8 = 20;
+pub(crate) const BT_PEERS: usize = BT_TASK_CONNECTIONS as usize - 1;
 mod expiry;
 #[cfg(test)]
 mod fixture;
@@ -137,13 +139,15 @@ struct State {
     bt_grants: CancellationToken, // 单独关闭 P2P 时撤销 BT 发现授权，保留 HTTP 网络版本
     dht: Option<CancellationToken>, // 由监听任务退出时释放
     kad: Option<kad::Port>,       // ED2K 协议暂停时保留端口并撤销本轮查询
-    utp: Option<CancellationToken>, // 切换网络后撤销端口及全部会话
+    utp: [Option<CancellationToken>; 2], // 切换网络后撤销端口及全部会话
     bt_paused: bool,              // 全局或 BT 暂停期间禁止服务和查询
     bt_generation: u64,           // 丢弃暂停前已排队的响应
     ed2k_paused: bool,            // 全局或 ED2K 暂停期间关闭 Server 并禁止重拨
     server_owner: Option<CancellationToken>, // 当前网络唯一的 Server 驱动
     server_link: Option<server::Link>, // 从准入到套接字实际释放一直计费
     discoveries: HashMap<(TaskId, u8), discovery::Request>,
+    // 每个受阻的 BT 任务只有一个短期请求，Tracker 和 Peer 共用。
+    bt_waiting: VecDeque<(TaskId, Instant)>,
     // 同一任务等待共同邻居应答的数量。只影响该任务的新发现请求，不占物理拨号名额。
     introductions: HashMap<(TaskId, u64), usize>,
     disabled: HashSet<TaskId>,
@@ -182,13 +186,14 @@ impl Network {
                 bt_grants: CancellationToken::new(),
                 dht: None,
                 kad: None,
-                utp: None,
+                utp: [None, None],
                 bt_paused: false,
                 bt_generation: 0,
                 ed2k_paused: false,
                 server_owner: None,
                 server_link: None,
                 discoveries: HashMap::new(),
+                bt_waiting: VecDeque::new(),
                 introductions: HashMap::new(),
                 disabled: HashSet::new(),
                 privacy: HashMap::new(),
@@ -323,7 +328,7 @@ impl Network {
             dht_bound: s.dht.is_some(),
             kad_bound: s.kad.is_some(),
             kad_queries: s.kad_queries(),
-            utp_bound: s.utp.is_some(),
+            utp_bound: s.utp.iter().any(Option::is_some),
             ed2k_server: s.server_link.is_some(),
             discoveries: s.discoveries.len(),
             probes: s.probes(),
@@ -557,7 +562,10 @@ impl Network {
             {
                 let s = self.inner.lock().unwrap();
                 debug_assert!(s.closed);
-                if s.dht.is_none() && s.utp.is_none() && s.kad.is_none() && s.server_owner.is_none()
+                if s.dht.is_none()
+                    && s.utp.iter().all(Option::is_none)
+                    && s.kad.is_none()
+                    && s.server_owner.is_none()
                 {
                     return;
                 }

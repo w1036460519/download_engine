@@ -223,22 +223,39 @@ async fn paused_restart_rejects_changed_files_and_preserves_the_first_verified_p
 
 #[tokio::test]
 async fn public_torrent_transfers_over_encrypted_utp_and_stops_on_completion() {
-    transfer_utp(false, false).await;
+    transfer_utp(false, false, false).await;
 }
 
 #[tokio::test]
 async fn tcp_refused_retries_encrypted_utp_with_the_same_tracker_grant() {
-    transfer_utp(true, false).await;
+    transfer_utp(true, false, false).await;
 }
 
 #[tokio::test]
 async fn shared_listener_busy_udp_port_still_allows_outbound_utp_fallback() {
-    transfer_utp(true, true).await;
+    transfer_utp(true, true, false).await;
 }
 
-async fn transfer_utp(tcp_first: bool, busy_port: bool) {
+#[tokio::test]
+async fn dual_stack_tcp_failure_retries_encrypted_utp_over_ipv6() {
+    transfer_utp(true, false, true).await;
+}
+
+fn dual_stack() -> BtUtp {
+    BtUtp::after_tcp_dual_stack(
+        dht::local(),
+        "[::1]:0".parse().unwrap(),
+        Arc::new(|a| a.ip().is_loopback()),
+    )
+}
+
+async fn transfer_utp(tcp_first: bool, busy_port: bool, v6: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let mut app = open(&dir).await;
+    // 未监听的 TCP 端口可能静默丢包。单次拨号时限须为 µTP 回退留出会话时间。
+    let mut limits = common::limits();
+    limits.inbound = 4;
+    limits.attempt_timeout = Duration::from_secs(3);
+    let mut app = open_with_limits(&dir, limits).await;
     let f = Fixture::new().await;
     let data = mse::content();
     let seed = mse::seed(&f, &data).await;
@@ -246,8 +263,19 @@ async fn transfer_utp(tcp_first: bool, busy_port: bool) {
     let (sender, _tcp) = if tcp_first {
         let mut attempts = 0;
         loop {
-            let socket = tokio::net::TcpSocket::new_v4().unwrap();
-            socket.bind(dht::local().into()).unwrap();
+            let socket = if v6 {
+                tokio::net::TcpSocket::new_v6()
+            } else {
+                tokio::net::TcpSocket::new_v4()
+            }
+            .unwrap();
+            socket
+                .bind(if v6 {
+                    "[::1]:0".parse().unwrap()
+                } else {
+                    dht::local().into()
+                })
+                .unwrap();
             let address = socket.local_addr().unwrap();
             let endpoint = download_kernel::bt::UtpEndpoint::bind(
                 &f.h,
@@ -283,6 +311,8 @@ async fn transfer_utp(tcp_first: bool, busy_port: bool) {
         utp: Some(Arc::new(if busy_port {
             BtUtp::after_tcp(dht::local().into(), Arc::new(|a| a.ip().is_loopback()))
                 .prefer_port(sender.local_addr().port().try_into().unwrap())
+        } else if v6 {
+            dual_stack()
         } else if tcp_first {
             BtUtp::after_tcp(dht::local().into(), Arc::new(|a| a.ip().is_loopback()))
         } else {
@@ -311,7 +341,19 @@ async fn transfer_utp(tcp_first: bool, busy_port: bool) {
     )
     .await;
     command(&app, Command::Resume(Target::Task(task.id()))).await;
-    let first = reply(&site, &response(&compact(sender.local_addr()))).await;
+    let body = match sender.local_addr() {
+        std::net::SocketAddr::V4(_) => response(&compact(sender.local_addr())),
+        std::net::SocketAddr::V6(addr) => {
+            let peer = [addr.ip().octets().as_slice(), &addr.port().to_be_bytes()].concat();
+            encoding::dict(&[
+                (b"interval", encoding::int(1)),
+                (b"peers", encoding::bytes(&[])),
+                (b"peers6", encoding::bytes(&peer)),
+                (b"tracker id", encoding::bytes(b"A+&")),
+            ])
+        }
+    };
+    let first = reply(&site, &body).await;
     assert!(first.contains("event=started"));
     let (_, sent) = tokio::join!(
         async {
@@ -402,15 +444,21 @@ async fn failed_p2p_bt_denied_tracker_preserves_diagnostics_until_reauthorized()
 
 #[tokio::test]
 async fn shared_listener_accepts_encrypted_seed_and_rejects_plain_when_required() {
-    incoming_seed(false).await;
+    incoming_seed(false, None).await;
 }
 
 #[tokio::test]
 async fn shared_listener_routes_encrypted_utp_and_releases_port() {
-    incoming_seed(true).await;
+    incoming_seed(true, None).await;
 }
 
-async fn incoming_seed(via_utp: bool) {
+#[tokio::test]
+async fn dual_stack_accepts_ipv6_when_ipv4_listener_is_busy() {
+    let busy = tokio::net::UdpSocket::bind(dht::local()).await.unwrap();
+    incoming_seed(true, Some(busy.local_addr().unwrap().port())).await;
+}
+
+async fn incoming_seed(via_utp: bool, busy_v4: Option<u16>) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open(&dir).await;
     let f = Fixture::new().await;
@@ -434,10 +482,10 @@ async fn incoming_seed(via_utp: bool) {
             ..mse::required()
         },
         tracker: Some(Client::new(approved).unwrap()),
-        utp: Some(Arc::new(BtUtp::after_tcp(
-            dht::local().into(),
-            Arc::new(|a| a.ip().is_loopback()),
-        ))),
+        utp: Some(Arc::new(match busy_v4 {
+            Some(port) => dual_stack().prefer_port(port.try_into().unwrap()),
+            None => BtUtp::after_tcp(dht::local().into(), Arc::new(|a| a.ip().is_loopback())),
+        })),
         ..settings()
     });
     app.listen_bt(
@@ -468,7 +516,18 @@ async fn incoming_seed(via_utp: bool) {
     bad.write_all(&handshake(hash, OUR)).await.unwrap();
     assert!(timeout(TIME, bad.read_u8()).await.unwrap().is_err());
     let udp = app.bt_utp_addr().await;
-    let sender = utp::bind(&f).await;
+    let sender = if let Some(port) = busy_v4 {
+        assert_eq!(udp, Some((std::net::Ipv6Addr::LOCALHOST, port).into()));
+        download_kernel::bt::UtpEndpoint::bind(
+            &f.h,
+            "[::1]:0".parse().unwrap(),
+            Arc::new(|a| a.ip().is_loopback()),
+        )
+        .await
+        .unwrap()
+    } else {
+        utp::bind(&f).await
+    };
     let peer = if let Some(addr) = udp {
         let sender = sender.clone();
         tokio::spawn(async move {

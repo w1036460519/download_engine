@@ -158,15 +158,15 @@ impl Settings {
                 completed_history: 256.try_into().unwrap(),
             },
             network: Limits {
-                connections: 128,
-                per_task: 32,
+                connections: 200,
+                per_task: 20,
                 per_ip: 32,
                 per_origin: 32,
                 streams_per_connection: 16,
                 task_streams: 32,
                 sources: 512,
                 routes: 32,
-                dialing: 16,
+                dialing: 200,
                 dials_per_second: 20,
                 inbound: if self.bt_inbound || self.ed2k_inbound {
                     32

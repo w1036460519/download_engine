@@ -204,11 +204,11 @@ pub async fn start_torrent(
 
 - [调度和恢复](src/runtime/bittorrent/driver.rs)按任务实例运行。同一运行期重复绑定须复用同一个配置 `Arc`，不会改变已有授权。原生管理层根据已保存的种子导入请求或磁链、元数据和当前文件选择构造 `BtSource`，调用 `restore_bt(id, source, config)`。原件丢失不妨碍恢复。未绑定的磁链在取得元数据后由 Rust [自动准备文件](native/src/api/tasks/imports.rs)。删除后的旧实例不会通过恢复重建。
 - 公开任务至少指定 Tracker 或 DHT。混合种子按可用版本分别查找。私有资源只接受可信种子及其受信 Tracker，混合私有种子沿用单个 v1 通告会话，握手允许升级。磁力中的直接地址和文件名不会自动变成授权。PEX 仅在公开任务绑定文件后启用。
-- 使用同一个 `Arc<BtDht>` 或 `Arc<BtUtp>` 在引擎内共享[端口](src/runtime/bittorrent/ports.rs)。未配置时使用 TCP。`BtUtp::new` 只用 µTP。`BtUtp::after_tcp` 先用 TCP 获取元数据或传输正文，建连被拒绝、超时或不可达时，在同一网络和剩余时限内按需绑定共享端口，再用 µTP 尝试一次。两次拨号各自检查授权和资源额度。MSE 策略沿用 `connection.encryption`。换网时调用 `network_changed()`，离线时调用 `set_online(false)`。应用负责提供真实可达的通告端口。默认不监听 TCP 入站。
+- 使用同一个 `Arc<BtDht>` 或 `Arc<BtUtp>` 在引擎内共享[端口](src/runtime/bittorrent/ports.rs)。未配置时使用 TCP。`BtUtp::new` 只用 µTP。`BtUtp::after_tcp` 先用 TCP 获取元数据或传输正文，建连被拒绝、超时或不可达时，在同一网络和剩余时限内按需绑定共享端口，再用 µTP 尝试一次。`BtUtp::after_tcp_dual_stack` 按目标地址族选择独立的 IPv4 或 IPv6 端口，两族共享连接和带宽限制。两次拨号各自检查授权和资源额度。MSE 策略沿用 `connection.encryption`。换网时调用 `network_changed()`，离线时调用 `set_online(false)`。应用负责提供真实可达的通告端口。默认不监听 TCP 入站。
 - 主动调用 [`runtime.listen_bt(listener, config.clone(), allow)`](src/runtime/inbound.rs) 可以向同一配置实例下正在下载或做种的公开任务分派 TCP 连接。明文和 MSE 使用同一批候选。v1 与 v2 按握手标识选取任务，歧义、私有种子和未绑定文件的磁力任务都不接入。同一引擎的 TCP 和 µTP 共用入站上限及单 IP 限额。
-- [`runtime.listen_bt_utp(config.clone()).await`](src/runtime/inbound.rs) 在 `config.utp` 的共享 UDP 端口启动入站。仅配置出站不会接收新会话。可对 `BtUtp::after_tcp` 指定 `.prefer_port(port)`，优先绑定通告端口，被占用时仅出站回退到原配置地址。查询 `runtime.bt_utp_addr().await` 可取得接收入站的实际地址。协议暂停时停止应答 SYN 并撤销等待握手的连接。离线或换网后旧端口及在途会话失效，恢复在线时重新绑定。
+- [`runtime.listen_bt_utp(config.clone()).await`](src/runtime/inbound.rs) 在 `config.utp` 的共享 UDP 端口启动入站。仅配置出站不会接收新会话。可对 `BtUtp::after_tcp` 指定 `.prefer_port(port)`，优先绑定通告端口，被占用时仅出站回退到原配置地址。查询 `runtime.bt_utp_addr().await` 可取得接收入站的实际地址，双栈优先返回 IPv4，其次返回 IPv6。协议暂停时停止应答 SYN 并撤销等待握手的连接。离线或换网后旧端口及在途会话失效，恢复在线时重新绑定。
 - [托管连接](src/bt/session/lifecycle.rs)在暂停时停止发现、拨号和正文传输，归还窗口及选片权。已握手的文件传输连接可保留到 `connection.idle_timeout`，对端断开、资源紧张、换网、禁网或删除会提前回收。有效正文收发、暂停或恢复会重置空闲计时，控制帧不会。继续时复用存活连接，所有暂停范围解除后才恢复传输。直接调用底层 `task.connect` 或 `task.accept` 的会话仍随暂停退出。
-- [发现等待](src/bt/discovery/session/live.rs)按来源保留在途请求。[Peer 调度](src/runtime/bittorrent/peers.rs)按版本和地址去重，解析期每个任务最多并行向四个节点取元数据，正文期继续服从共享连接、下载和上传名额以及动态令牌。[到期队列](src/runtime/bittorrent/peers/schedule.rs)在限时会合邀请和直连候选之间轮流分配名额。Tracker、DHT、PEX 和显式地址共用直连队列，同一地址合并来源后保留排队位置和已有退避。
+- [发现等待](src/bt/discovery/session/live.rs)按来源保留在途请求。[Peer 调度](src/runtime/bittorrent/peers.rs)按版本和地址去重，解析期每个任务最多并行向 19 个节点尝试获取元数据，正文期继续服从共享连接、下载和上传名额以及动态令牌。[到期队列](src/runtime/bittorrent/peers/schedule.rs)在限时会合邀请和直连候选之间轮流分配名额。Tracker、DHT、PEX 和显式地址共用直连队列，同一地址合并来源后保留排队位置和已有退避。
 - Peer 连接失败、中断及下载超时共用一个计数，每次增加 10 秒，最长 30 分钟。数据校验、身份及协议错误独立计数，每次增加 60 秒，最长 2 小时。握手成功保留计数，取得有效元数据或通过整片校验后清零。内建 BT 路径只做短暂冷却，暂停和本机资源不足不增加失败次数。
 - [选片](src/bt/pieces.rs)每个 Peer 同时领取一片。校验提交成功后保留完成标记，继续领取下一片。下载或校验失败时，未提交的片立即回到待选集合，失败的 Peer 按原因退避。退避结束后仍可领取同一片，无需记录每片的历次领取者。
 - 来源失败可用 `task.last_error()` 查看。若出现 `Failed`，修正来源后可通过 `restore_bt` 重新授权。
@@ -433,7 +433,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 4. 用 `pending.magnet().selection(metadata.torrent())` 获取与 `Torrent::files()` 同序的选择建议。[BEP 53 草案](https://www.bittorrent.org/beps/bep_0053.html) 的编号从零开始，区间含两端。零长文件保留编号，混合和纯 v2 使用真实文件顺序，纯 v1 的显式填充保留位置且不选中。调用方按 K7 提供本地路径与分享授权。
 5. [pending.bind(metadata.into_torrent(), entries)](src/bt/magnet/mod.rs) 等待同一任务的解析通道退出，核对身份、实例和布局后创建文件，返回原编号的 BT 任务。后续使用 `connect` 或 `accept` 下载和分享。直接使用底层接口时，调用方需管理 `metadata.metainfo()`、原始链接与授权。API 5 由 Rust 保存校验过的交换元数据，按实例恢复磁链、文件选择及输出授权。最小种子仅含原始 `info` 和必要的片层。
 
-自动解析时，每个任务在连接和拨号预算内最多同时尝试 4 个候选，优先轮换尚未尝试的节点。握手成功后才获取元数据许可，每引擎同时最多两次元数据获取，超限返回 `Busy`。首份通过校验的元数据会结束本轮，释放其余连接。每条连接只留一个在途请求，不拼接不同来源的前缀。重建后的种子上限为 16 MiB，按根去重后获取全部必需片层，包含尚未选中的文件。解析数据和证明走共享控制预算，不计入正文流量或分享倍率。控制消息上限须能容纳实际帧，最大扩展帧为 32774 字节，未解析布局前最大位图帧为 131077 字节。只有持有上传通道并允许上传的会话才响应元数据请求，每连接最多发送两份种子所需的块数。
+自动解析时，每个任务在连接和拨号预算内最多同时尝试 19 个候选，同优先级在已经到期的 IPv4、IPv6 地址间轮换。TCP 建连最多等待 5 秒，握手、µTP 和 Tracker 沿用各自原有时限。握手成功后才获取元数据许可，每引擎同时最多两次元数据获取，超限返回 `Busy`。首份通过校验的元数据会结束本轮，释放其余连接。每条连接只留一个在途请求，不拼接不同来源的前缀。重建后的种子上限为 16 MiB，按根去重后获取全部必需片层，包含尚未选中的文件。解析数据和证明走共享控制预算，不计入正文流量或分享倍率。控制消息上限须能容纳实际帧，最大扩展帧为 32774 字节，未解析布局前最大位图帧为 131077 字节。只有持有上传通道并允许上传的会话才响应元数据请求，每连接最多发送两份种子所需的块数。
 
 **隐私边界**　仅凭磁力摘要无法提前获知 `private`。本批不自动使用任何发现来源。手工指定的对端在获取 `info` 时已知寻址标识，若解析发现私有标志，立即停止，不再请求片层或传输正文。已知私有资源不得交给手工对端。严格私有模式先提供可信种子，按 B5.2 筛选所属 Tracker。
 
@@ -442,7 +442,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 ### B5.2 HTTP、HTTPS 和 UDP Tracker（本机已验收）
 
 1. 从 [bt::tracker::Settings](src/bt/tracker/mod.rs) 设置本机 Peer ID、实际监听端口、Tracker 和 Peer 地址策略。调用 `Client::new` 使用 WebPKI 信任集，`with_trusted_roots` 接受替代的 DER 根证书。访问策略先核准原 URL，解析后再核准固定地址。Peer 策略在接收列表和新建连接前各执行一次。应用负责限制允许访问的网络范围。
-2. 已有种子用 `client.session(&task, swarm)`。外层 `announce-list` 优先于 `announce`，按 [BEP 12](https://www.bittorrent.org/beps/bep_0012.html) 分组，同层打乱顺序，优先使用当前成功站点。公开混合任务允许两种寻址版本分别建会话，同一版本只允许一个。两个版本共用网络层的单任务 12 个 Tracker 名额。
+2. 已有种子用 `client.session(&task, swarm)`。外层 `announce-list` 优先于 `announce`，按 [BEP 12](https://www.bittorrent.org/beps/bep_0012.html) 分组，同层打乱顺序，优先使用当前成功站点。公开混合任务允许两种寻址版本分别建会话，同一版本只允许一个。两个版本共用网络层的单任务 20 个 Tracker 首轮名额。
 3. 只有明确允许公开发现的磁力任务才用 `client.public_magnet(&pending, swarm)`。从报告中的候选调用 `peer.fetch(config, deadline)`，按 B5.1 选择并授权文件。用 `session.bind(metadata, entries)` 获得原任务和仍有效的候选，保留通告密钥及重询时间。通过 `peer.connect(config, deadline)` 下载和分享，握手使用通告时的本机 Peer ID。
 4. 调用方循环等待 [session.next(deadline)](src/bt/tracker/session.rs)，每次返回一个成功通告或本轮错误。首次发开始事件，后续按重询时间等待。任务完成、策略停传、恢复和换网会触发状态复核。公开任务的种子内置站点、磁链站点和追加站点统一按各自的到期时间排队，任一请求结束就提交结果并继续调度。开始写入正文后仍持续查询到期站点。每站仍遵守自己的重询间隔，已有授权不会延期。某个站点成功返回空列表也不会阻塞其他站点。仅私有任务保留单站授权和故障切换。获取报告后由上层决定连接哪些候选。销毁会话会撤销授权及关联连接。正常退出或删除前如需通知站点，应先等待 `session.stop(deadline)`，再释放会话。直接暂停、强制删除和关闭引擎只撤销网络操作，避免暂停期间额外发包。
 5. `left` 包含未选文件中尚未验证的真实字节，排除虚拟填充。磁力解析前使用 1 避免宣称做种。启动即完整和仅完成部分选择均不发整种完成事件。Tracker 上下行统计读取本次运行的任务正文计数，独立于持久化的分享倍率。[BT 任务恢复数据](src/bt/resume.rs)按站点保存完整 URL、来源和种子分层。同一站点下的 V1、V2 通告各自记录间隔、下次时间、失败退避和流量。恢复时从任务输入重新核对原始站点，公开任务再合并手动追加项。Tracker ID、临时连接和来源授权不持久化。
@@ -451,7 +451,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 
 | 边界 | 处理 |
 | --- | --- |
-| [发现许可](src/network/discovery.rs) | Tracker 每任务最多 12 个在途请求，与其它协议共用连接、每任务、每 IP、拨号速率和控制预算。等待重询不占套接字和正文名额。可用 `network.usage().discoveries` 查询在途数量。强制代理且无对应驱动时，在 DNS 前拒绝。 |
+| [发现许可](src/network/discovery.rs) | Tracker 首轮最多 20 个在途请求，全部站点已有结果后最多 1 个。Peer 最多 19 个，合计服从[任务连接上限](docs/connection-budget.md)。收尾通告仍受网络硬上限约束。等待重询不占套接字和正文名额。可用 `network.usage().discoveries` 查询在途数量。强制代理且无对应驱动时，在 DNS 前拒绝。 |
 | [HTTP(S)](src/http/wire.rs) | HTTP/1.1 控制请求复用头、长度和分块检查。禁止自动跳转和内容解压。拒绝覆盖内核通告参数，限制外层 URL 为 4096 字节、去重后 64 个，响应体最多 256 KiB。普通列表只收数字地址，紧凑列表支持 IPv4 和 IPv6。 |
 | [UDP](src/bt/tracker/udp.rs) | 校验源地址、事务号、动作和地址宽度。按 15 秒起步指数重传，受单次尝试和调用方截止时间限制。连接 ID 满一分钟刷新。按 BEP 41 分段发送路径和查询，通告超过 1200 字节拒绝。 |
 | 重询及错误 | 取 interval 和 min interval 较大值，限制在 60 秒到 7 天内。每个站点按寻址版本独立计算连续失败次数，每次增加 30 秒，最长 30 分钟。有效回复清零，空列表也算成功。恢复任务只缩短超出新策略的失败等待，保留服务端给出的成功通告间隔。本地容量不足先等额度，暂停超过预定时间后只补发一轮，保留单任务暂停。候选最多 1024 个并受网络来源上限约束。 |

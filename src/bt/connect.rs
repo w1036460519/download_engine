@@ -145,22 +145,37 @@ impl Protocol for Connector {
         if let Some((_, activity)) = &self.punch {
             activity.dialing();
         }
+        let map_error = |e: io::Error| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                super::bt_log!(
+                    "peer.policy stage=dial reason=permission path={:?} ipv6={}",
+                    self.path(),
+                    address.is_ipv6()
+                );
+            }
+            dial_error(e)
+        };
         let stream = match &self.utp {
             Some(ep) if self.punch.is_some() => ep.punch(address).map(Stream::Utp),
             Some(ep) => ep.outgoing(address).map(Stream::Utp),
-            None => TcpStream::connect(address)
-                .await
-                .map(|s| Stream::bt_tcp(s, &self.budget)),
+            // 只限制 TCP 建连，给同一会话的 µTP 回退留出时间。握手和正文仍使用原期限。
+            None => tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                TcpStream::connect(address),
+            )
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            .map(|s| Stream::bt_tcp(s, &self.budget)),
         }
-        .map_err(dial_error)?;
+        .map_err(map_error)?;
         // µTP 创建字节流时还未收到 SYN 的响应。等它就绪后才进入 BT 握手阶段。
         if let (Some((quality, activity)), Stream::Utp(socket)) = (&self.punch, &stream) {
             socket
                 .start_with(|| quality.syn(activity))
                 .await
-                .map_err(dial_error)?;
+                .map_err(map_error)?;
         } else {
-            stream.start().await.map_err(dial_error)?;
+            stream.start().await.map_err(map_error)?;
         }
         Ok(stream)
     }

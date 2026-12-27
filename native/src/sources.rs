@@ -9,7 +9,7 @@ use download_kernel::{
     transfer::DiskId,
 };
 use std::{
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     num::NonZeroU16,
     path::PathBuf,
     sync::Arc,
@@ -111,7 +111,16 @@ impl Sources {
                 peer: peer.clone(),
             })
             .map_err(|_| -3)?;
-            let utp = BtUtp::after_tcp(bind(local).into(), peer.clone());
+            let ip6 = if local {
+                Ipv6Addr::LOCALHOST
+            } else {
+                Ipv6Addr::UNSPECIFIED
+            };
+            let utp = BtUtp::after_tcp_dual_stack(
+                bind(local),
+                SocketAddrV6::new(ip6, 0, 0, 0),
+                peer.clone(),
+            );
             let utp = Arc::new(if s.bt_inbound {
                 utp.prefer_port(port).accept_holepunches()
             } else {

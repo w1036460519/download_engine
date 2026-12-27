@@ -197,22 +197,23 @@ async fn mass_resume_and_network_rotation_never_reset_the_shared_dial_window() {
     close(h, w).await;
 }
 
-/// 只使用内存握手，分批拨号后同时持有全部连接。每次换网都复用四个任务，
+/// 只使用内存握手，分批拨号后同时持有全部连接。每次换网都复用十个 BT 任务和一个 ED2K 任务，
 /// 让上代来源、连接或计数残留在下一轮实际阻塞准入。
 #[tokio::test(start_paused = true)]
 async fn full_pool_reclaims_every_slot_across_network_rotations() {
     let mut l = limits();
-    l.connections = 128;
-    l.per_task = 32;
+    l.connections = 200;
+    l.per_task = 20;
     l.task_streams = 32;
     l.sources = 32;
-    l.dialing = 16;
+    l.dialing = 200;
     l.dials_per_second = 20;
     l.callback_reserve = 0;
     let (h, w) = start(l, policy());
     let net = h.network();
     let mut tasks = Vec::new();
-    for (i, protocol) in [Bt, Ed2k, Bt, Ed2k].into_iter().enumerate() {
+    for i in 0..11 {
+        let protocol = if i < 10 { Bt } else { Ed2k };
         tasks.push((task(&h, protocol, &format!("pool-{i}")).await, protocol));
     }
     let mut epoch = net.usage().epoch;
@@ -227,7 +228,8 @@ async fn full_pool_reclaims_every_slot_across_network_rotations() {
             if i % l.dials_per_second == 0 {
                 advance(Duration::from_secs(1)).await;
             }
-            let (id, protocol) = tasks[i % tasks.len()];
+            // 每个 BT 任务占满 19 个 Peer，剩余位置交给 ED2K。
+            let (id, protocol) = tasks[i / 19];
             let mut candidate = spec(protocol, (i + 1) as u8);
             candidate.epoch = epoch;
             let lease = channel(&h, source(&h, id, candidate).await).await;

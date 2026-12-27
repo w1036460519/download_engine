@@ -253,7 +253,12 @@ impl Peer {
         Self {
             owner,
             swarm,
-            address,
+            address: match address {
+                SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some() => {
+                    SocketAddr::new(address.ip().to_canonical(), address.port())
+                }
+                _ => address,
+            },
             epoch,
             local,
             grants: vec![grant],
@@ -322,6 +327,10 @@ impl Peer {
         if grants.is_empty() {
             return Err(if denied {
                 // 撤销后的本地地址策略拒绝不能记成对端身份错误。
+                super::bt_log!(
+                    "peer.policy stage=authorize reason=address ipv6={}",
+                    self.address.is_ipv6()
+                );
                 crate::network::NetworkError::Policy.into()
             } else {
                 BtError::Cancelled

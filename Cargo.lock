@@ -700,6 +700,7 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "sha2",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",

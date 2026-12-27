@@ -29,7 +29,9 @@ pub(super) struct Entry {
 
 #[derive(Default)]
 pub(super) struct Schedule {
-    queues: [BTreeSet<Entry>; 2],
+    queues: [[BTreeSet<Entry>; 2]; 2],
+    // 每个优先级独立轮换地址族，首次仍按原有排序选择。
+    prefer: [Option<usize>; 2],
     /// 一轮跨越多次 fill。网络每次只放行一条时，持续引荐也不能饿死普通候选。
     served: [bool; 2],
 }
@@ -39,7 +41,7 @@ impl Schedule {
     /// 重复通告不重复入队，候选消失或已在拨号时从队列删除。
     pub(super) fn refresh(&mut self, entries: impl Iterator<Item = Entry>) {
         let mut pending: HashMap<_, _> = entries.map(|e| (e.key, e)).collect();
-        for queue in &mut self.queues {
+        for queue in self.queues.iter_mut().flatten() {
             queue.retain(|old| {
                 let Some(next) = pending.get(&old.key) else {
                     return false;
@@ -57,12 +59,17 @@ impl Schedule {
     }
 
     pub(super) fn insert(&mut self, entry: Entry) {
-        self.queues[entry.priority as usize].insert(entry);
+        self.queues[entry.priority as usize][usize::from(entry.key.1.is_ipv6())].insert(entry);
     }
 
     /// 只检查各队首。全部未到期时按最早截止时间唤醒，不能因等待协调而阻塞其他地址。
     pub(super) fn first(&self, now: Instant) -> Option<Entry> {
-        let heads = self.queues.iter().filter_map(|q| q.first().copied());
+        let heads = self.queues.iter().enumerate().filter_map(|(i, pair)| {
+            self.prefer[i]
+                .and_then(|family| pair[family].first().filter(|e| e.at <= now))
+                .or_else(|| pair.iter().filter_map(BTreeSet::first).min())
+                .copied()
+        });
         // min_by_key 保留相同权重的第一项。未服务的队列排在前面，同轮按枚举顺序选择。
         heads
             .clone()
@@ -72,19 +79,19 @@ impl Schedule {
     }
 
     pub(super) fn discard(&mut self, entry: Entry) {
-        self.queues[entry.priority as usize].remove(&entry);
+        self.queues[entry.priority as usize][usize::from(entry.key.1.is_ipv6())].remove(&entry);
     }
 
     /// 只有提交拨号后才计入本轮。查询容量和丢弃过期候选都不占用机会。
     pub(super) fn dispatch(&mut self, entry: Entry, now: Instant) {
         self.discard(entry);
         let i = entry.priority as usize;
-        if !self
-            .queues
-            .iter()
-            .enumerate()
-            .any(|(j, q)| j != i && q.first().is_some_and(|e| e.at <= now))
-        {
+        self.prefer[i] = Some(usize::from(entry.key.1.is_ipv4()));
+        if !self.queues.iter().enumerate().any(|(j, q)| {
+            j != i
+                && q.iter()
+                    .any(|family| family.first().is_some_and(|e| e.at <= now))
+        }) {
             // 独占空闲名额时不预先消耗下一轮的机会。
             self.served.fill(false);
             return;
@@ -115,6 +122,33 @@ mod tests {
         assert!(e.at <= now);
         queue.dispatch(e, now);
         e
+    }
+
+    #[test]
+    fn families_alternate_only_when_ready_and_authorized() {
+        let mut q = Schedule::default();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(3);
+        let mut v6 = entry(4, now, Ordinary);
+        v6.key.1 = "[::1]:4".parse().unwrap();
+        let mut delayed = v6;
+        delayed.key.1.set_port(5);
+        delayed.at = later;
+        for item in [
+            entry(1, now, Ordinary),
+            entry(2, now, Ordinary),
+            entry(3, now, Ordinary),
+            v6,
+            delayed,
+        ] {
+            q.insert(item);
+        }
+        assert_eq!(take(&mut q, now).key.1.port(), 1);
+        assert_eq!(take(&mut q, now), v6);
+        assert_eq!(take(&mut q, now).key.1.port(), 2);
+        assert_eq!(take(&mut q, now).key.1.port(), 3);
+        assert_eq!(q.first(now), Some(delayed));
+        assert_eq!(take(&mut q, later), delayed);
     }
 
     #[test]

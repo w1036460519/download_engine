@@ -1,20 +1,17 @@
 //! 来源发现请求与 Peer 共享物理连接、地址和拨号窗口。发现端点没有 Peer 身份，不进入协助或复用流程。
 use super::*;
 
-// 默认全局拨号上限为 16，单任务留出余量给 Peer 和其它任务。
-const TRACKERS_PER_TASK: u8 = 12;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiscoveryKind {
-    Tracker,   // 独占一个通告连接
-    Dht,       // 复用引擎的 UDP 端口
-    Ed2kQueue, // 仅对已排队的 Peer 单次 UDP 重询
+    Tracker(u8), // 任务当前允许的通告并发，仍受网络硬上限约束
+    Dht,         // 复用引擎的 UDP 端口
+    Ed2kQueue,   // 仅对已排队的 Peer 单次 UDP 重询
 }
 
 impl DiscoveryKind {
     pub(crate) fn protocol(self) -> Protocol {
         match self {
-            Self::Tracker | Self::Dht => Protocol::Bt,
+            Self::Tracker(_) | Self::Dht => Protocol::Bt,
             Self::Ed2kQueue => Protocol::Ed2k,
         }
     }
@@ -97,6 +94,45 @@ impl Network {
 }
 
 impl State {
+    // 只调整新拨号顺序。真实占用仍以网络层的在途拨号为准，不重复计费。
+    fn bt_turn(&mut self, task: TaskId, room: usize, now: Instant) -> usize {
+        self.bt_waiting.retain(|(_, expires)| *expires > now);
+        if room > 0 && self.bt_waiting.is_empty() {
+            return room;
+        }
+        // 现有拨号滑窗为一秒。等待提示跨过这次重试，失去需求后自行失效。
+        let until = now + Duration::from_millis(1500);
+        if let Some((_, expires)) = self.bt_waiting.iter_mut().find(|(id, _)| *id == task) {
+            *expires = until;
+        } else {
+            self.bt_waiting.push_back((task, until));
+        }
+        if room == 0 {
+            return 0;
+        }
+        let winner = self
+            .bt_waiting
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (id, _))| {
+                self.attempts()
+                    .filter(|p| p.source.task == *id && p.address.is_some())
+                    .count()
+                    + self
+                        .discoveries
+                        .iter()
+                        .filter(|((owner, _), r)| owner == id && r.address.is_some())
+                        .count()
+            })
+            .map(|(i, _)| i)
+            .unwrap();
+        if self.bt_waiting[winner].0 != task {
+            return 0;
+        }
+        self.bt_waiting.remove(winner);
+        if self.bt_waiting.is_empty() { room } else { 1 }
+    }
+
     fn debit_discovery(&mut self, task: TaskId, address: SocketAddr) -> Result<()> {
         if let Some(&waiting) = self.introductions.get(&(task, self.epoch))
             && self.dialing().saturating_add(waiting) >= self.limits()?.dialing
@@ -123,6 +159,12 @@ impl Discovery {
             .ok_or(NetworkError::Stale)?;
         // 换地址前上一次的套接字必须已经退出。
         entry.address = None;
+        if self.task.1 != 0
+            && !state.bt_waiting.is_empty()
+            && state.bt_turn(self.task.0, 1, Instant::now()) == 0
+        {
+            return Err(NetworkError::Capacity);
+        }
         state.debit_discovery(self.task.0, address)?;
         state
             .discoveries
@@ -134,6 +176,14 @@ impl Discovery {
 }
 
 impl Network {
+    pub(crate) fn bt_dial_room(&self, task: TaskId, epoch: u64, room: usize) -> usize {
+        let mut state = self.inner.lock().unwrap();
+        if state.epoch != epoch || state.bt_paused || state.closed {
+            return 0;
+        }
+        state.bt_turn(task, room, Instant::now())
+    }
+
     // 网络代号和授权必须在同一把锁下读取，避免新授权搭配旧网络。
     pub(crate) fn bt_grant(&self) -> (u64, CancellationToken) {
         let s = self.inner.lock().unwrap();
@@ -208,8 +258,17 @@ impl Network {
         }
         // Tracker 每个在途站点独立占用一个物理名额，两个 Swarm 共享任务上限。
         // DHT 和 ED2K 的逻辑轮次使用槽 0，仍按原有上限准入。
-        let slot = if kind == DiscoveryKind::Tracker {
-            (1..=TRACKERS_PER_TASK)
+        let slot = if let DiscoveryKind::Tracker(limit) = kind {
+            // 缩容时原有许可继续有效。必须统计所有槽，不能只检查低编号槽是否空闲。
+            if s.discoveries
+                .keys()
+                .filter(|(id, n)| *id == task && *n != 0)
+                .count()
+                >= usize::from(limit)
+            {
+                return Err(NetworkError::Capacity);
+            }
+            (1..=BT_TASK_CONNECTIONS)
                 .find(|slot| !s.discoveries.contains_key(&(task, *slot)))
                 .ok_or(NetworkError::Capacity)?
         } else {
@@ -224,7 +283,9 @@ impl Network {
         {
             return Err(NetworkError::Capacity);
         }
-        s.check_task(task, None, None)?;
+        if kind.dedicated() {
+            s.check_task(task, None, None, false)?;
+        }
         if kind.dedicated() && !s.ordinary_room(limits) {
             return Err(NetworkError::Capacity);
         }
@@ -326,9 +387,10 @@ impl State {
     }
 
     pub(super) fn cancel_bt_discovery(&mut self) {
+        self.bt_waiting.clear();
         self.bt_grants.cancel();
         self.bt_grants = CancellationToken::new();
-        if let Some(token) = &self.utp {
+        for token in self.utp.iter().flatten() {
             token.cancel();
         }
         if let Some(token) = &self.dht {
@@ -428,5 +490,54 @@ impl Drop for Query<'_> {
         {
             q.pending.retain(|a| *a != self.address);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn competing_tasks_rotate_and_unused_turns_expire() {
+        let net = fixture::isolated(32, 4, Duration::from_secs(5));
+        let mut s = net.inner.lock().unwrap();
+        let a = TaskId(1, 1);
+        let b = TaskId(1, 2);
+        let now = Instant::now();
+        assert_eq!(s.bt_turn(a, 16, now), 16);
+        for _ in 0..3 {
+            assert_eq!(s.bt_turn(b, 0, now), 0);
+        }
+        assert_eq!(s.bt_waiting.len(), 1);
+        assert_eq!(s.bt_turn(a, 2, now), 0);
+        assert_eq!(s.bt_turn(b, 2, now), 1);
+        assert_eq!(s.bt_turn(b, 1, now), 0);
+        assert_eq!(s.bt_turn(a, 1, now), 1);
+        assert_eq!(s.bt_turn(a, 16, now + Duration::from_secs(2)), 16);
+        assert!(s.bt_waiting.is_empty());
+    }
+
+    #[test]
+    fn shrinking_tracker_budget_counts_high_slots_without_cancelling_them() {
+        let net = fixture::isolated(32, 4, Duration::from_secs(5));
+        let mut limits = net.inner.lock().unwrap().limits().unwrap();
+        limits.connections = 20;
+        limits.per_task = 20;
+        limits.dialing = 20;
+        net.configure(limits, Policy::default()).unwrap();
+        let task = TaskId(1, 9);
+        let claim = |limit| net.discover(task, DiscoveryKind::Tracker(limit));
+        let mut active: Vec<_> = (0..20).map(|_| claim(20).unwrap()).collect();
+        assert!(matches!(claim(20), Err(NetworkError::Capacity)));
+        active.drain(..19);
+        assert!(active.iter().all(|slot| !slot.cancel.is_cancelled()));
+        assert!(matches!(claim(1), Err(NetworkError::Capacity)));
+        active.pop();
+        active.push(claim(1).unwrap());
+        assert!(matches!(claim(1), Err(NetworkError::Capacity)));
+        active.push(claim(8).unwrap());
+        assert_eq!(net.usage().discoveries, 2);
+        drop(active);
+        assert_eq!(net.usage().discoveries, 0);
     }
 }
