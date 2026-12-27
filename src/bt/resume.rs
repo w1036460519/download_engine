@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{EngineHandle, Error, TaskId};
 use peers::PeerEndpoint;
-pub(crate) use peers::{PeerKey, PeerPool, Retry};
+pub(crate) use peers::{PeerKey, PeerPool, PeerStatus, Retry};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -198,6 +198,16 @@ impl LegacyTracker {
 pub(super) enum SavedResume {
     Current(BtResume),
     V7(LegacyResume),
+}
+
+pub(crate) async fn saved_peers(
+    handle: &EngineHandle,
+    id: TaskId,
+) -> Result<Vec<PeerStatus>, Error> {
+    Ok(match SavedResume::read(handle, id).await? {
+        Some(SavedResume::Current(data)) => PeerPool::restore(data.peers, [true, true]).statuses(),
+        _ => vec![],
+    })
 }
 
 impl SavedResume {

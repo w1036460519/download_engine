@@ -110,6 +110,9 @@ impl Service {
         torrent: Vec<u8>,
         remote: bool,
     ) -> Value {
+        if remote && path == "/bt/peers" {
+            return json!({"code":4,"msg":"local only","data":null});
+        }
         let mut response = match self.dispatch(method, path, body, torrent).await {
             Ok(data) => json!({"code":0,"msg":"","data":data}),
             Err(error) => json!({"code":match error{Error::InvalidInput=>3,Error::Closed=>1,_=>5},
@@ -309,6 +312,9 @@ impl Service {
                 let req: Update = decode(body)?;
                 self.update_trackers(req.task_id, req.urls, req.announce_after_complete)
                     .await
+            }
+            ("POST", "/bt/peers") => {
+                value(self.kernel.bt_peers(decode::<Task>(body)?.task_id).await?)
             }
             ("POST", "/bt/trackers") => value(
                 self.kernel

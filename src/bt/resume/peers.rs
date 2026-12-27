@@ -2,7 +2,7 @@
 use super::{Swarm, wall_ms};
 use crate::{
     backoff::{BT_TRANSPORT, BT_VALIDATION},
-    bt::discovery::Source,
+    bt::discovery::{Activity, Source},
     network::address_ok,
 };
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
+    sync::{Weak, atomic::Ordering},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -84,11 +85,66 @@ impl Retry {
 #[derive(Default)]
 pub(crate) struct PeerPool {
     pub retry: HashMap<PeerKey, Retry>,
+    // 仅供本机查询，不持有连接、不写入恢复记录。
+    pub active: HashMap<PeerKey, Weak<Activity>>,
     /// 本轮已提供有效元数据的地址在首次正文拨号时优先。
     pub preferred: Option<PeerKey>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct PeerStatus {
+    endpoint: SocketAddr,
+    swarm: Swarm,
+    state: &'static str,
+    #[serde(flatten)]
+    stats: PeerStats,
+    transport_failures: u8,
+    validation_failures: u8,
+}
+
 impl PeerPool {
+    pub fn statuses(&self) -> Vec<PeerStatus> {
+        let now = wall_ms();
+        let mut rows: Vec<_> = self
+            .retry
+            .iter()
+            .map(|(&(swarm, endpoint), retry)| {
+                let activity = self.active.get(&(swarm, endpoint)).and_then(Weak::upgrade);
+                let mut stats = retry.stats;
+                stats.next_at_ms = stats.next_at_ms.filter(|&t| t > now && activity.is_none());
+                let state = match activity {
+                    Some(a) if a.connected.load(Ordering::Relaxed) => "connected",
+                    Some(_) => "connecting",
+                    None if stats.next_at_ms.is_some() => "backoff",
+                    None if stats.last_attempt_at_ms.is_some() => "idle",
+                    None => "discovered",
+                };
+                PeerStatus {
+                    endpoint,
+                    swarm,
+                    state,
+                    stats,
+                    transport_failures: retry.failures[0],
+                    validation_failures: retry.failures[1],
+                }
+            })
+            .collect();
+        rows.sort_unstable_by_key(|r| {
+            (
+                match r.state {
+                    "connected" => 0,
+                    "connecting" => 1,
+                    "discovered" => 2,
+                    "idle" => 3,
+                    _ => 4,
+                },
+                r.endpoint,
+                r.swarm,
+            )
+        });
+        rows
+    }
+
     /// 保留最近调度的记录。以地址和版本打破并列，避免 HashMap 随机遍历引起重复写库。
     fn recent(&self) -> Vec<PeerKey> {
         let mut keys: Vec<_> = self.retry.keys().copied().collect();

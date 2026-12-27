@@ -461,6 +461,18 @@ impl Runtime {
         tracker::task_statuses(&self.handle, id).await
     }
 
+    /// 仅供本机管理面板。读取任务自己的候选及历史，不启动发现或拨号。
+    pub async fn bt_peers(&self, id: TaskId) -> Result<impl serde::Serialize, Error> {
+        let task = self.handle.snapshot(id).await?.task;
+        if task.protocol != Protocol::Bt {
+            return Err(Error::Unsupported);
+        }
+        if let Some(plan) = self.handle.bt.trackers.get(id) {
+            return Ok(plan.peers.lock().unwrap().statuses());
+        }
+        bt::resume::saved_peers(&self.handle, id).await
+    }
+
     /// 本机面板按站点编号读取脱敏地址，不发起通告。
     pub async fn bt_tracker_endpoints(&self, id: TaskId) -> Result<Vec<String>, Error> {
         tracker::task_endpoints(&self.handle, id).await

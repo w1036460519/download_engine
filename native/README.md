@@ -196,6 +196,7 @@ try {
 | POST `/api/{clientId}/bt/selection/update` | `{"task_id":[1,2],"expected":[1,3],"selected":[0,2]}`。携带刚读取的布局版本和完整的原始文件编号集合。空集合、重复、越界或填充编号无效。旧版本返回 `Stale`。成功返回 `null`，发生修改后通过任务事件刷新详情 |
 | POST `/api/{clientId}/bt/outputs` | `{"task_id":[1,2]}`。只读当前清单，返回 `task_id`、`layout_revision` 和非填充文件的 `outputs`。未选文件保留空位 |
 | POST `/api/{clientId}/tasks/detail` | `{"task_id":[1,2]}`。返回原始状态、连接信息、跨启动统计 `metrics` 和本次运行的 `session_body.download`。HTTP 另含 `pieces`，无可恢复分片时为空数组。每片的 `start`、`end`、`written`、`next` 均为绝对字节位置，区间不含 `end`。实时进度用 `(written - start) / (end - start)`，完成用 `next == end`。BT 和 ED2K 另含 `session_body.upload`。不含 `display`，任务不存在时成功返回 `null` |
+| POST `/api/{clientId}/bt/peers` | 仅本机。按任务号查询 BT 候选和历史，按地址及 V1/V2 分开统计。成功次数为交付有效元数据或校验分片的已结算连接数。查询不会发起拨号。 |
 | POST `/api/{clientId}/bt/trackers` | `{"task_id":[1,2]}`。按寻址版本返回站点状态，暂停时仍可查询。查询不触发联网。驱动尚未加载时读取已保存的脱敏历史，没有记录时返回空列表 |
 | POST `/api/{clientId}/bt/trackers/update` | `{"task_id":[1,2],"urls":["https://example.org/announce"],"announce_after_complete":false}`。地址和开关可分别更新。返回 `added`、`duplicated`、`invalid`、`blocked`、`exceeded`、`total` 和当前开关。私有任务禁止外加站点 |
 | POST `/api/{clientId}/tasks/retry-http` | `{"task_id":[1,2]}`。重试已经失败的 HTTP 任务 |

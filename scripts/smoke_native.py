@@ -737,6 +737,11 @@ class NativeTest(LoopbackApi):
         with listener.accept()[0] as conn:
             receive, send = handshake(conn, False)
             self.assertEqual(receive(), b"\x05\0")
+            rows = self.call("bt/peers", key)
+            row = next(r for r in rows if r["endpoint"] == f"127.0.0.1:{listener.getsockname()[1]}")
+            self.assertEqual(row["state"], "connected")
+            self.assertTrue(row["sources"]["tracker"])
+            self.assertEqual(row["swarm"], "V1")
             send(b"\x05\x80")
             self.assertEqual(receive(), b"\x02")
             send(b"")

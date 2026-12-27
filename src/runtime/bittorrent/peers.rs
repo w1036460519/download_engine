@@ -407,9 +407,10 @@ impl<'a> Peers<'a> {
             } else {
                 0
             };
+            let activity = Arc::default();
+            pool.active.insert(k, Arc::downgrade(&activity));
             drop(pool);
             let mut peer = self.candidates[&k].clone();
-            let activity = Arc::default();
             self.busy.insert(k, Arc::clone(&activity));
             peer.activity = Some(activity);
             let connection = config.connection;
@@ -458,6 +459,7 @@ impl<'a> Peers<'a> {
         let key = entry.key;
         let activity = self.busy.remove(&key).expect("active peer");
         let mut pool = self.plan.peers.lock().unwrap();
+        pool.active.remove(&key);
         self.plan.changed();
         // 暂停本身不算失败。但在等待 B 答复时，直连已明确失败，继续后仍要保留其退避。
         if paused && !connection_failed(&result) {
@@ -506,6 +508,7 @@ impl Drop for Peers<'_> {
         if !self.busy.is_empty() {
             let mut pool = self.plan.peers.lock().unwrap();
             for (&key, activity) in &self.busy {
+                pool.active.remove(&key);
                 pool.finish_paused(key, activity);
             }
             self.plan.changed();
