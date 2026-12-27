@@ -461,6 +461,11 @@ impl Runtime {
         tracker::task_statuses(&self.handle, id).await
     }
 
+    /// 本机面板按站点编号读取脱敏地址，不发起通告。
+    pub async fn bt_tracker_endpoints(&self, id: TaskId) -> Result<Vec<String>, Error> {
+        tracker::task_endpoints(&self.handle, id).await
+    }
+
     /// 尚未恢复来源的任务没有活跃配置。
     pub fn bt_announce_after_complete(&self, id: TaskId) -> Option<bool> {
         self.handle

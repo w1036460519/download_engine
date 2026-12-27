@@ -119,6 +119,21 @@ impl Service {
         if remote {
             return response;
         }
+        // 仅为本机统计补充站点地址，远程接口仍只返回编号。Hybrid 两行共用编号。
+        if path == "/bt/trackers"
+            && let Some(rows) = response["data"].as_array_mut()
+            && !rows.is_empty()
+            && let Ok(task) = decode::<Task>(body)
+            && let Ok(endpoints) = self.kernel.bt_tracker_endpoints(task.task_id).await
+        {
+            for row in rows {
+                if let Some(index) = row["index"].as_u64().and_then(|n| n.checked_sub(1))
+                    && let Some(endpoint) = endpoints.get(index as usize)
+                {
+                    row["endpoint"] = json!(endpoint);
+                }
+            }
+        }
         let events = self.logs.storage.drain();
         if !events.is_empty() {
             response["storage_events"] = json!(events);

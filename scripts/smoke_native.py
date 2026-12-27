@@ -791,7 +791,7 @@ class NativeTest(LoopbackApi):
         self.call("bt/layout", dict(query, uri=None), code=3)
         self.assertFalse(list(self.root.glob("*.torrent")))
 
-    def test_tracker_health_uses_announces_and_never_exposes_addresses(self):
+    def test_tracker_health_exposes_only_local_endpoints(self):
         requests = []
 
         class Tracker(Origin):
@@ -836,7 +836,8 @@ class NativeTest(LoopbackApi):
         for direction in ["received", "sent"]:
             self.assertEqual(sum(s["traffic"][direction] for s in states),
                              self.call("session")["bt_traffic"]["tracker_http"][direction])
-        for sensitive in ["127.0.0.1", "secret", "pass=", "blocked.invalid", "ab" * 20]:
+        self.assertEqual([s["endpoint"] for s in states], ["http://blocked.invalid", base, base])
+        for sensitive in ["secret", "pass=", "/announce", "/b?", "ab" * 20]:
             self.assertNotIn(sensitive, json.dumps(states))
         self.command({"Remove": key["task_id"]})
 

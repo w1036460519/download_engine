@@ -580,6 +580,34 @@ pub(crate) async fn task_statuses(
         .unwrap_or_default())
 }
 
+/// 仅供本机站点面板。只取协议和主机端口，私有路径和查询参数不离开内核。
+pub(crate) async fn task_endpoints(
+    handle: &EngineHandle,
+    id: TaskId,
+) -> Result<Vec<String>, Error> {
+    let endpoint = |site: &TrackerSite| {
+        let url = &site.url;
+        format!(
+            "{}://{}",
+            url.scheme(),
+            &url[url::Position::BeforeHost..url::Position::AfterPort]
+        )
+    };
+    if let Some(plan) = handle.bt.trackers.get(id) {
+        return Ok(plan.options.borrow().sites.iter().map(endpoint).collect());
+    }
+    // v7 只有摘要，不能按顺序猜测。
+    Ok(match SavedResume::read(handle, id).await? {
+        Some(SavedResume::Current(data)) => data
+            .trackers
+            .iter()
+            .take(MAX_TRACKERS)
+            .map(|t| endpoint(&t.site))
+            .collect(),
+        _ => vec![],
+    })
+}
+
 pub(crate) async fn saved_announce(
     handle: &EngineHandle,
     id: TaskId,
@@ -660,6 +688,10 @@ mod tests {
         assert_eq!(saved_announce(&h, id).await.unwrap(), Some(false));
         let rows = task_statuses(&h, id).await.unwrap();
         assert_eq!(rows.len(), 2);
+        assert_eq!(
+            task_endpoints(&h, id).await.unwrap(),
+            ["https://tracker.example"; 2]
+        );
         assert_eq!(
             (rows[0].swarm, rows[0].index, rows[0].requests),
             (Swarm::V1, 2, 4)

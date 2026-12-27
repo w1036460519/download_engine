@@ -401,7 +401,19 @@ impl Session {
             let event = self.event(i);
             let message = self.message(event);
             let site = &mut self.sites[i];
-            site.sample.lock().unwrap().status.in_flight = true;
+            let first = {
+                let mut sample = site.sample.lock().unwrap();
+                sample.status.in_flight = true;
+                sample.status.requests == 0
+            };
+            // 公开任务还有站点排队时，首次通告给整个站点一个超时窗口。
+            // 防止一个多 IP 的慢站连续占用名额；后续重试仍可逐地址尝试。
+            let bounded = first
+                && !self.owner.private()
+                && self
+                    .queue
+                    .first()
+                    .is_some_and(|(at, _)| *at <= Instant::now());
             let request = scheduler::Request {
                 task: self.owner.id(),
                 index: i + 1,
@@ -416,7 +428,15 @@ impl Session {
             self.flights.get_mut().unwrap().push(Box::pin(async move {
                 let begin = Instant::now();
                 let left = message.left;
-                let reply = request.run(lease, message).await;
+                let timeout = lease.limits.attempt_timeout;
+                let exchange = request.run(lease, message);
+                let reply = if bounded {
+                    timeout_at(begin + timeout, exchange)
+                        .await
+                        .unwrap_or(Err(Failure::Timeout))
+                } else {
+                    exchange.await
+                };
                 Outcome {
                     index: i,
                     event,

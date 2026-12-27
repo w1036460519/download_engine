@@ -10,7 +10,7 @@ mod session;
 mod udp;
 mod wire;
 pub use health::UpdateResult;
-pub(crate) use health::{Plan, Registry, saved_announce, task_statuses};
+pub(crate) use health::{Plan, Registry, saved_announce, task_endpoints, task_statuses};
 pub use health::{Reachability, TrackerStatus, statuses};
 pub use session::Session;
 pub(super) use wire::{parse_url, tiers, valid};
