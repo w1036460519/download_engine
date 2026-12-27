@@ -1,6 +1,9 @@
 //! 来源发现请求与 Peer 共享物理连接、地址和拨号窗口。发现端点没有 Peer 身份，不进入协助或复用流程。
 use super::*;
 
+// 默认全局拨号上限为 16，单任务留出余量给 Peer 和其它任务。
+const TRACKERS_PER_TASK: u8 = 12;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiscoveryKind {
     Tracker,   // 独占一个通告连接
@@ -203,10 +206,10 @@ impl Network {
         if kind == DiscoveryKind::Ed2kQueue && s.ed2k_paused {
             return Err(NetworkError::Policy);
         }
-        // Tracker 每个在途站点独立占用一个物理名额，两个 Swarm 共用十个槽。
+        // Tracker 每个在途站点独立占用一个物理名额，两个 Swarm 共享任务上限。
         // DHT 和 ED2K 的逻辑轮次使用槽 0，仍按原有上限准入。
         let slot = if kind == DiscoveryKind::Tracker {
-            (1..=10)
+            (1..=TRACKERS_PER_TASK)
                 .find(|slot| !s.discoveries.contains_key(&(task, *slot)))
                 .ok_or(NetworkError::Capacity)?
         } else {

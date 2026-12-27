@@ -442,7 +442,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 ### B5.2 HTTP、HTTPS 和 UDP Tracker（本机已验收）
 
 1. 从 [bt::tracker::Settings](src/bt/tracker/mod.rs) 设置本机 Peer ID、实际监听端口、Tracker 和 Peer 地址策略。调用 `Client::new` 使用 WebPKI 信任集，`with_trusted_roots` 接受替代的 DER 根证书。访问策略先核准原 URL，解析后再核准固定地址。Peer 策略在接收列表和新建连接前各执行一次。应用负责限制允许访问的网络范围。
-2. 已有种子用 `client.session(&task, swarm)`。外层 `announce-list` 优先于 `announce`，按 [BEP 12](https://www.bittorrent.org/beps/bep_0012.html) 分组，同层打乱顺序，优先使用当前成功站点。公开混合任务允许两种寻址版本分别建会话，同一版本只允许一个。两个版本共用网络层的单任务 10 个 Tracker 名额。
+2. 已有种子用 `client.session(&task, swarm)`。外层 `announce-list` 优先于 `announce`，按 [BEP 12](https://www.bittorrent.org/beps/bep_0012.html) 分组，同层打乱顺序，优先使用当前成功站点。公开混合任务允许两种寻址版本分别建会话，同一版本只允许一个。两个版本共用网络层的单任务 12 个 Tracker 名额。
 3. 只有明确允许公开发现的磁力任务才用 `client.public_magnet(&pending, swarm)`。从报告中的候选调用 `peer.fetch(config, deadline)`，按 B5.1 选择并授权文件。用 `session.bind(metadata, entries)` 获得原任务和仍有效的候选，保留通告密钥及重询时间。通过 `peer.connect(config, deadline)` 下载和分享，握手使用通告时的本机 Peer ID。
 4. 调用方循环等待 [session.next(deadline)](src/bt/tracker/session.rs)，每次返回一个成功通告或本轮错误。首次发开始事件，后续按重询时间等待。任务完成、策略停传、恢复和换网会触发状态复核。公开任务的种子内置站点、磁链站点和追加站点统一按各自的到期时间排队，任一请求结束就提交结果并继续调度。开始写入正文后仍持续查询到期站点。每站仍遵守自己的重询间隔，已有授权不会延期。某个站点成功返回空列表也不会阻塞其他站点。仅私有任务保留单站授权和故障切换。获取报告后由上层决定连接哪些候选。销毁会话会撤销授权及关联连接。正常退出或删除前如需通知站点，应先等待 `session.stop(deadline)`，再释放会话。直接暂停、强制删除和关闭引擎只撤销网络操作，避免暂停期间额外发包。
 5. `left` 包含未选文件中尚未验证的真实字节，排除虚拟填充。磁力解析前使用 1 避免宣称做种。启动即完整和仅完成部分选择均不发整种完成事件。Tracker 上下行统计读取本次运行的任务正文计数，独立于持久化的分享倍率。[BT 任务恢复数据](src/bt/resume.rs)按站点保存完整 URL、来源和种子分层。同一站点下的 V1、V2 通告各自记录间隔、下次时间、失败退避和流量。恢复时从任务输入重新核对原始站点，公开任务再合并手动追加项。Tracker ID、临时连接和来源授权不持久化。
@@ -451,7 +451,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 
 | 边界 | 处理 |
 | --- | --- |
-| [发现许可](src/network/discovery.rs) | Tracker 每任务最多 10 个在途请求，与其它协议共用连接、每任务、每 IP、拨号速率和控制预算。等待重询不占套接字和正文名额。可用 `network.usage().discoveries` 查询在途数量。强制代理且无对应驱动时，在 DNS 前拒绝。 |
+| [发现许可](src/network/discovery.rs) | Tracker 每任务最多 12 个在途请求，与其它协议共用连接、每任务、每 IP、拨号速率和控制预算。等待重询不占套接字和正文名额。可用 `network.usage().discoveries` 查询在途数量。强制代理且无对应驱动时，在 DNS 前拒绝。 |
 | [HTTP(S)](src/http/wire.rs) | HTTP/1.1 控制请求复用头、长度和分块检查。禁止自动跳转和内容解压。拒绝覆盖内核通告参数，限制外层 URL 为 4096 字节、去重后 64 个，响应体最多 256 KiB。普通列表只收数字地址，紧凑列表支持 IPv4 和 IPv6。 |
 | [UDP](src/bt/tracker/udp.rs) | 校验源地址、事务号、动作和地址宽度。按 15 秒起步指数重传，受单次尝试和调用方截止时间限制。连接 ID 满一分钟刷新。按 BEP 41 分段发送路径和查询，通告超过 1200 字节拒绝。 |
 | 重询及错误 | 取 interval 和 min interval 较大值，限制在 60 秒到 7 天内。每个站点按寻址版本独立计算连续失败次数，每次增加 30 秒，最长 30 分钟。有效回复清零，空列表也算成功。恢复任务只缩短超出新策略的失败等待，保留服务端给出的成功通告间隔。本地容量不足先等额度，暂停超过预定时间后只补发一轮，保留单任务暂停。候选最多 1024 个并受网络来源上限约束。 |

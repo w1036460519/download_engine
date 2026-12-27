@@ -695,7 +695,7 @@ async fn partial_selection_and_padding_never_report_full_seed_or_send_completed(
 }
 
 #[tokio::test]
-async fn ten_network_grants_slide_without_waiting_for_the_slowest_tracker() {
+async fn public_tracker_window_keeps_sliding_after_finding_peers() {
     let f = Fixture::new().await;
     let mut limits = common::limits();
     limits.connections = 32;
@@ -706,7 +706,7 @@ async fn ten_network_grants_slide_without_waiting_for_the_slowest_tracker() {
     f.h.network().configure(limits, Default::default()).unwrap();
     let listener = server().await;
     let mut link = format!("magnet:?xt=urn:btih:{}", "ab".repeat(20));
-    for i in 0..12 {
+    for i in 0..36 {
         link.push_str(&format!(
             "&tr=http://{}/{i}",
             listener.local_addr().unwrap()
@@ -720,19 +720,19 @@ async fn ten_network_grants_slide_without_waiting_for_the_slowest_tracker() {
     let mut requests = vec![];
     let mut sent = 0usize;
     let mut received = 0usize;
-    let body = response(&[]);
-    let size =
-        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).len() + body.len();
-    for batch in 0..12 {
+    for batch in 0..36 {
+        let body = response(&[127, 0, 0, 1, 32, batch as u8]);
+        let size =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).len() + body.len();
         let (result, ()) = tokio::join!(session.next(Instant::now() + TIME), async {
-            let target = (12 - batch).min(10);
+            let target = (36 - batch).min(12);
             while requests.len() < target {
                 let (mut socket, _) = timeout(TIME, listener.accept()).await.unwrap().unwrap();
                 sent += head(&mut socket).await.len();
                 requests.push(socket);
             }
             if batch < 3 {
-                assert_eq!(f.h.network().usage().discoveries, 10);
+                assert_eq!(f.h.network().usage().discoveries, 12);
                 assert!(
                     timeout(Duration::from_millis(20), listener.accept())
                         .await
@@ -745,8 +745,12 @@ async fn ten_network_grants_slide_without_waiting_for_the_slowest_tracker() {
         assert_eq!(result.unwrap().event, Event::Started);
     }
     let sites = statuses(&f.h, task.id());
-    assert_eq!(sites.len(), 12);
-    assert!(sites.iter().all(|s| s.successes == 1 && !s.in_flight));
+    assert_eq!(sites.len(), 36);
+    assert!(
+        sites
+            .iter()
+            .all(|s| s.successes == 1 && s.peers_accepted == 1 && !s.in_flight)
+    );
     assert_eq!(
         sites.iter().map(|s| s.traffic.sent).sum::<u128>(),
         sent as u128
