@@ -515,7 +515,7 @@ impl Driver {
         let mut live = session.live(ctx.explicit.as_ref()).map_err(Peer)?;
         let mut peers = Peers::new(
             ctx.id,
-            ctx.limits,
+            &ctx.limits,
             epoch,
             transport,
             matches!(bound, Bound::Pending(_)),

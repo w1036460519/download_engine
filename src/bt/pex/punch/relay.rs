@@ -61,13 +61,13 @@ impl Channel {
         let round = NEXT.fetch_add(1, Ordering::Relaxed);
         state.offers.insert(
             key,
-            Invitation {
+            Arc::new(Invitation {
                 valid: lane.valid.clone(),
                 via: self.id,
                 round,
                 until: now + INVITE,
-                used: Arc::default(),
-            },
+                used: AtomicBool::default(),
+            }),
         );
         drop(book);
         bt_log!(

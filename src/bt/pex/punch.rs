@@ -39,7 +39,7 @@ type Reply = std::result::Result<(), u32>;
 pub(super) struct State {
     lanes: HashMap<ConnectionId, Lane>,
     waiting: HashMap<Key, Waiting>,
-    offers: HashMap<(Swarm, SocketAddr), Invitation>,
+    offers: HashMap<(Swarm, SocketAddr), Arc<Invitation>>,
 }
 
 /// 仅包含发给这个已握手邻居的有界控制队列。不能因此延长套接字寿命。
@@ -164,7 +164,7 @@ impl State {
         false
     }
 
-    pub(super) fn invitations(&mut self) -> Vec<(Swarm, SocketAddr, Invitation)> {
+    pub(super) fn invitations(&mut self) -> Vec<(Swarm, SocketAddr, Arc<Invitation>)> {
         let now = Instant::now();
         self.offers.retain(|_, v| v.available(now));
         self.offers
@@ -175,13 +175,12 @@ impl State {
 }
 
 /// B 发给 C 的邀请不可重放。所有发现快照共享同一个消费标记。
-#[derive(Clone)]
 pub(crate) struct Invitation {
     pub(in crate::bt) valid: CancellationToken,
     pub(in crate::bt) via: ConnectionId,
     pub(in crate::bt) round: u64,
     until: Instant,
-    used: Arc<AtomicBool>,
+    used: AtomicBool,
 }
 impl Invitation {
     pub(in crate::bt) fn available(&self, now: Instant) -> bool {
@@ -379,7 +378,7 @@ pub(in crate::bt) async fn request(
             via,
             round,
             until: deadline,
-            used: Arc::default(),
+            used: AtomicBool::default(),
         };
         let (tx, rx) = oneshot::channel();
         book.punch.waiting.insert(

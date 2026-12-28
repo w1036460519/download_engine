@@ -222,29 +222,12 @@ impl Node {
 
     /// 为已绑定的公开任务创建指定寻址版本的查找会话。私有任务在任何查找前拒绝。
     pub fn session(&self, task: &Task, swarm: Swarm) -> Result<Session> {
-        let meta = task.torrent();
-        if meta.is_private() {
-            return Err(Failure::Private);
-        }
-        Session::new(
-            self.clone(),
-            Owner::Task(task.clone()),
-            swarm,
-            meta.info_hash_v1(),
-            meta.info_hash_v2(),
-        )
+        Session::new(self.clone(), Owner::task(task), swarm)
     }
 
     /// 只有确认可公开发现的磁力任务才能使用此入口。未验证元数据时只查找，不发布。
     pub fn public_magnet(&self, pending: &MagnetTask, swarm: Swarm) -> Result<Session> {
-        let m = pending.magnet();
-        Session::new(
-            self.clone(),
-            Owner::Magnet(pending.clone()),
-            swarm,
-            m.info_hash_v1(),
-            m.info_hash_v2(),
-        )
+        Session::new(self.clone(), Owner::magnet(pending), swarm)
     }
 
     /// 撤销该端口的全部会话并等待监听器和在途查询释放。保留任务与已落盘内容。

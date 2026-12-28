@@ -429,7 +429,7 @@ impl Plan {
             if self
                 .client
                 .as_ref()
-                .is_none_or(|c| !(c.settings.tracker)(&url, None))
+                .is_none_or(|c| !(c.0.settings.tracker)(&url, None))
             {
                 result.blocked += 1;
                 continue;

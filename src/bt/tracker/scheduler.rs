@@ -1,6 +1,6 @@
 //! 每次通告都持有网络层颁发的独立许可。没有许可时不启动 DNS 或计时。
 use super::*;
-use crate::{EngineHandle, bt::bt_log, network::Discovery};
+use crate::{bt::bt_log, network::Discovery};
 use std::sync::Arc;
 use tokio::net::lookup_host;
 use url::{Host, Url};
@@ -9,22 +9,20 @@ use url::{Host, Url};
 pub(super) struct Request {
     /// 对外站点编号，从 1 开始。日志使用此编号以隐藏 URL 中的访问参数。
     pub index: usize,
-    /// 所属任务，用于关联日志中的站点编号。
-    pub task: TaskId,
+    /// 共享会话的任务引用，用于获取网络、带宽预算和日志标识。
+    pub owner: Owner,
     /// 可能带有私有访问参数，日志只提取协议名。
     pub url: Arc<Url>,
     /// 本站上次返回的 Tracker ID，仅用于 HTTP(S) 请求。
     pub id: Option<Vec<u8>>,
     /// 提供 Tracker 访问策略和 HTTPS 信任配置。
     pub client: Client,
-    /// 从所属引擎获取共享的网络和带宽预算。
-    pub handle: EngineHandle,
 }
 
 impl Request {
     /// 持有网络许可直到请求结束。暂停、删除或换网撤销许可时，立即放弃本轮交换。
     pub async fn run(self, lease: Discovery, message: Announce) -> Result<Response> {
-        let udp = self.handle.network().task_scoped() && self.url.scheme() == "udp";
+        let udp = self.owner.handle().network().task_scoped() && self.url.scheme() == "udp";
         // 站点的所有地址共享总截止，DNS 和两个数据报阶段均包含在内。
         let end = udp.then(|| tokio::time::Instant::now() + lease.limits.timeout);
         // 撤销与回复同时就绪时优先处理撤销，避免接纳旧网络的候选。
@@ -51,12 +49,12 @@ impl Request {
     ) -> Result<Response> {
         let site = self;
         let url = &site.url;
-        let policy = &self.client.settings.tracker;
+        let policy = &self.client.0.settings.tracker;
         if !policy(url, None) {
             return Err(Failure::Untrusted);
         }
         // 拨号窗口已满时，不要在本地等待期间反复查询 DNS 或把排队记成网络请求。
-        let network = self.handle.network();
+        let network = self.owner.handle().network();
         if !network.task_scoped()
             && (network.usage().dialing >= lease.limits.dialing || network.dial_retry().is_some())
         {
@@ -68,7 +66,7 @@ impl Request {
             Host::Ipv6(a) => a.to_string(),
         };
         let port = url.port_or_known_default().ok_or(Failure::Untrusted)?;
-        let budget = self.handle.bandwidth();
+        let budget = self.owner.handle().bandwidth();
         let timeout = lease.limits.attempt_timeout;
         // DNS 查询和每个目标地址的交换分别计时，外层会话还可提前取消。
         let addresses = tokio::time::timeout(timeout, lookup_host((host.as_str(), port)))
@@ -88,7 +86,7 @@ impl Request {
             lease.dial(addr)?;
             bt_log!(
                 "tracker.request task={} index={} scheme={} event={:?}",
-                self.task.1,
+                self.owner.id().1,
                 site.index,
                 url.scheme(),
                 message.event
@@ -104,7 +102,7 @@ impl Request {
                 let response = http::control_get(
                     &target,
                     addr,
-                    &self.client.tls,
+                    &self.client.0.tls,
                     budget.clone(),
                     timeout,
                     wire::MAX_BODY,

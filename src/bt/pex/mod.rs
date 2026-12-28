@@ -65,7 +65,7 @@ impl Core {
 /// 公开任务的 PEX 开关与候选视图。丢弃后停止本次交换并撤销据此发起的连接。
 /// 直接连接、Tracker 和 DHT 的独立授权不受影响。换网后需重新建立会话。
 pub struct Session {
-    task: Task,                   // 与候选使用相同的文件和分片授权
+    task: Arc<Task>,              // 与候选使用相同的文件和分片授权
     core: Arc<Core>,              // 当前任务唯一的交换范围
     changed: watch::Receiver<()>, // 合并批量地址变更，不积压通知
 }
@@ -80,11 +80,11 @@ impl Session {
     /// 为已经绑定元数据的公开任务开启交换。私有种子、删除中的任务、网络策略拒绝
     /// 或同一任务已有活动会话时失败。需在建立初始连接前调用。
     pub async fn new(task: &Task, settings: Settings) -> Result<Self> {
-        Self::configured(task, settings, None).await
+        Self::configured(Arc::new(task.clone()), settings, None).await
     }
 
     pub(super) async fn configured(
-        task: &Task,
+        task: Arc<Task>,
         settings: Settings,
         punches: Option<bool>,
     ) -> Result<Self> {
@@ -117,8 +117,9 @@ impl Session {
             changed: tx,
         });
         *slot = Arc::downgrade(&core);
+        drop(slot);
         Ok(Self {
-            task: task.clone(),
+            task,
             core,
             changed,
         })

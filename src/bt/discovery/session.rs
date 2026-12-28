@@ -76,12 +76,12 @@ impl Drop for Session {
 impl Session {
     /// 为文件任务创建空会话。私有资源只允许受信 Tracker。
     pub fn new(task: &Task, peer_id: [u8; 20]) -> Self {
-        Self::empty(Owner::Task(task.clone()), peer_id)
+        Self::empty(Owner::task(task), peer_id)
     }
 
     /// 仅适用于已经允许公开发现的磁力地址。绑定前不接受 PEX，私有资源须从可信种子创建。
     pub fn public_magnet(pending: &MagnetTask, peer_id: [u8; 20]) -> Self {
-        Self::empty(Owner::Magnet(pending.clone()), peer_id)
+        Self::empty(Owner::magnet(pending), peer_id)
     }
 
     fn empty(owner: Owner, local: [u8; 20]) -> Self {
@@ -112,11 +112,8 @@ impl Session {
         if self.channels.contains_key(&source) {
             return Err(Failure::Tracker(tracker::Failure::Busy));
         }
-        let driver = match &self.owner {
-            Owner::Task(t) => client.session(t, swarm),
-            Owner::Magnet(m) => client.public_magnet(m, swarm),
-        }
-        .map_err(Failure::Tracker)?;
+        let driver = tracker::Session::new(client.clone(), self.owner.clone(), swarm)
+            .map_err(Failure::Tracker)?;
         self.channels
             .insert(source, Driver::Tracker(Box::new(driver)));
         Ok(())
@@ -138,11 +135,8 @@ impl Session {
         if self.channels.contains_key(&source) {
             return Err(Failure::Dht(dht::Failure::Busy));
         }
-        let driver = match &self.owner {
-            Owner::Task(t) => node.session(t, swarm),
-            Owner::Magnet(m) => node.public_magnet(m, swarm),
-        }
-        .map_err(Failure::Dht)?;
+        let driver =
+            dht::Session::new(node.clone(), self.owner.clone(), swarm).map_err(Failure::Dht)?;
         self.channels.insert(source, Driver::Dht(driver));
         Ok(())
     }
@@ -169,7 +163,7 @@ impl Session {
         if self.channels.contains_key(&Source::Pex) {
             return Err(Error::Conflict.into());
         }
-        let driver = pex::Session::configured(task, settings, punches).await?;
+        let driver = pex::Session::configured(task.clone(), settings, punches).await?;
         self.channels.insert(Source::Pex, Driver::Pex(driver));
         Ok(())
     }
@@ -210,13 +204,15 @@ impl Session {
     /// 校验失败时保持解析期状态。旧的磁力候选不能用于文件下载。
     pub async fn bind(&mut self, metadata: Metadata, entries: Vec<Entry>) -> Result<Task> {
         let task = self.owner.bind_task(metadata, entries).await?;
+        let shared = std::sync::Arc::new(task.clone());
         for channel in self.channels.values_mut() {
             match channel {
-                Driver::Tracker(t) => t.promote(&task),
-                Driver::Dht(d) => d.promote(&task),
+                Driver::Tracker(t) => t.promote(&shared),
+                Driver::Dht(d) => d.promote(&shared),
                 Driver::Pex(_) => continue,
             }
         }
+        self.owner = Owner::Task(shared);
         Ok(task)
     }
 

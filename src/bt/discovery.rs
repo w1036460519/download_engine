@@ -28,13 +28,13 @@ pub enum Source {
 
 #[derive(Clone)]
 pub(super) struct Grant {
-    pub invitation: Option<super::pex::Invitation>, // BEP 55 一次性连接通知，不能作为普通直连授权
-    pub source: Source,                             // 单个会话的授权，不在不同任务和版本之间合并
-    pub remote: Option<[u8; 20]>,                   // Tracker 普通列表中的预期握手标识
-    pub until: Option<Instant>,                     // 只限制新拨号，显式地址随会话撤销
-    pub session: CancellationToken,                 // 关闭发现会话同时撤销关联连接
-    pub referral: Option<CancellationToken>,        // PEX 最后一个引荐方离开时撤销尚未完成的握手
-    pub allow: PeerPolicy,                          // 实际拨号前复查对应来源的地址策略
+    pub invitation: Option<Arc<super::pex::Invitation>>, // BEP 55 一次性连接通知，不能作为普通直连授权
+    pub source: Source,             // 单个会话的授权，不在不同任务和版本之间合并
+    pub remote: Option<[u8; 20]>,   // Tracker 普通列表中的预期握手标识
+    pub until: Option<Instant>,     // 只限制新拨号，显式地址随会话撤销
+    pub session: CancellationToken, // 关闭发现会话同时撤销关联连接
+    pub referral: Option<CancellationToken>, // PEX 最后一个引荐方离开时撤销尚未完成的握手
+    pub allow: PeerPolicy,          // 实际拨号前复查对应来源的地址策略
 }
 
 impl Grant {
@@ -131,12 +131,32 @@ impl Origin<'_> {
     }
 }
 
+// 发现会话和候选共享任务，地址、授权和网络版本仍由每个候选独立持有。
 #[derive(Clone)]
 pub(super) enum Owner {
-    Task(Task),
-    Magnet(MagnetTask),
+    Task(Arc<Task>),
+    Magnet(Arc<MagnetTask>),
 }
 impl Owner {
+    pub(super) fn task(task: &Task) -> Self {
+        Self::Task(Arc::new(task.clone()))
+    }
+
+    pub(super) fn magnet(task: &MagnetTask) -> Self {
+        Self::Magnet(Arc::new(task.clone()))
+    }
+
+    pub(super) fn swarm_hash(&self, swarm: Swarm) -> Option<[u8; 20]> {
+        let (v1, v2) = match self {
+            Self::Task(t) => (t.torrent().info_hash_v1(), t.torrent().info_hash_v2()),
+            Self::Magnet(m) => (m.magnet().info_hash_v1(), m.magnet().info_hash_v2()),
+        };
+        match swarm {
+            Swarm::V1 => v1,
+            Swarm::V2 => v2.map(|h| h[..20].try_into().unwrap()),
+        }
+    }
+
     // 绑定时只提升仍在原网络、原授权期内的候选，两种发现方式遵循相同约束。
     pub(super) async fn bind(
         &mut self,
@@ -145,12 +165,12 @@ impl Owner {
         entries: Vec<crate::storage::Entry>,
     ) -> super::Result<(Task, Vec<Peer>)> {
         let task = self.bind_task(metadata, entries).await?;
-        self.promote(&task, candidates);
+        self.promote(&Arc::new(task.clone()), candidates);
         Ok((task, std::mem::take(candidates)))
     }
 
     // 只提升同一实例当前网络内仍有有效授权的候选，所有来源共用这条绑定边界。
-    pub(super) fn promote(&mut self, task: &Task, peers: &mut Vec<Peer>) {
+    pub(super) fn promote(&mut self, task: &Arc<Task>, peers: &mut Vec<Peer>) {
         debug_assert_eq!(self.id(), task.id());
         *self = Owner::Task(task.clone());
         let epoch = task.h.network().epoch();
@@ -161,7 +181,7 @@ impl Owner {
     }
 
     async fn bind_task(
-        &mut self,
+        &self,
         metadata: Metadata,
         entries: Vec<crate::storage::Entry>,
     ) -> super::Result<Task> {
@@ -171,9 +191,7 @@ impl Owner {
         if metadata.torrent().is_private() {
             return Err(BtError::Private);
         }
-        let task = pending.bind(metadata.into_torrent(), entries).await?;
-        *self = Owner::Task(task.clone());
-        Ok(task)
+        pending.bind(metadata.into_torrent(), entries).await
     }
 
     pub(super) fn handle(&self) -> &EngineHandle {
@@ -421,7 +439,7 @@ impl Peer {
         }
         let (config, origin) = self.authorize_route(config, reply.is_none())?;
         let ticket = reply
-            .or_else(|| origin.grants.iter().find_map(|g| g.invitation.as_ref()))
+            .or_else(|| origin.grants.iter().find_map(|g| g.invitation.as_deref()))
             .ok_or(BtError::Cancelled)?;
         if !ticket.claim() {
             return Err(BtError::Cancelled);

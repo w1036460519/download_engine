@@ -69,7 +69,7 @@ struct Session<'a> {
     extensions: Option<Extensions>, // 仅当前连接协商的扩展编号和发送配额
     swarm: Swarm,                   // 当前连接协商的帧格式，不改变任务的校验要求
     task: &'a Task,
-    config: Config,
+    config: &'a Config,
     link: Link,
     writer: Writer,
     uploads: upload::Queue,
@@ -146,7 +146,7 @@ pub(super) async fn run(
         proofs,
         asking: None,
         task,
-        config,
+        config: &config,
         link,
         writer: writer.clone(),
         uploads,

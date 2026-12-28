@@ -2,7 +2,7 @@
 
 **目标定义**　任务本身、恢复数据和元数据分别持久化。任务获准运行后按需构建会话。暂停或完成后，应用不再保留该任务的驱动、连接、候选池、定时器或完整状态副本。列表与详情读取持久化数据不会启动任务。
 
-**验证范围**　内核基线为 `5815fa0`。共享归属、授权、Tracker 请求和配置借用已在独立副本编译及回归。以下数据分层、暂停释放、历史地址拨号和回收时限是目标设计，尚未接入正式代码。结构体表达字段归属，已有持久化格式通过适配层读取，无需把四类数据拼成一个长驻大对象。
+**验证范围**　发现会话和候选共享任务引用，Tracker 复用客户端，Peer 会话借用配置。第 5 节记录这些改动的实测结果。下文的数据分层、暂停时完整卸载驱动、恢复地址拨号和回收时限仍为目标设计。当前应用的资源配额与暂停行为见[任务级资源配额](connection-budget.md)。
 
 ## 1　四类数据与生命周期
 
@@ -287,26 +287,29 @@ struct WaitGuard {
 
 ## 5　内存优化验证
 
-基线 `5815fa0` 与隔离副本均使用 Rust 1.101.0、aarch64-apple-darwin、同一组依赖与 dev 构建参数。下表是编译器报告的类型本体大小，单位为字节。不含容器容量、共享分配、套接字、异步任务栈和文件缓存。包含关系会重复计入，不能对各行求和。
+修改前为 `7d4ba37`，两版使用 Rust 1.101.0、aarch64-apple-darwin、同一组依赖和 dev 构建参数。下表是编译器报告的类型本体大小，单位为字节。不含容器容量、共享分配、套接字和文件缓存。各行有包含关系，不能求和。
 
-| 类型 | 原值 | 副本 | 调整 |
+| 类型 | 修改前 | 修改后 | 调整 |
 |---|---:|---:|---|
-| 任务驱动 Driver | 1472 | 1160 | 发现会话随 Owner 缩小 |
-| 任务归属 Owner | 328 | 16 | 共享 Arc<Task> 或 Arc<MagnetTask> |
-| 发现 Session | 400 | 88 | 共享 Owner |
-| 发现 Driver 枚举 | 408 | 96 | 最大变体随 DHT 会话缩小 |
-| 候选 Peer | 432 | 120 | 去除每个候选内嵌的完整任务句柄 |
-| 单来源 Grant | 128 | 80 | 只有存在打洞邀请才分配共享 Invitation |
-| 候选调度 Peers | 512 | 352 | 借用同一轮 Limits |
-| Tracker Session | 640 | 272 | 共享任务归属与 Client |
-| Tracker Request | 376 | 72 | 由 Owner 取得任务和引擎，复用 Client |
-| DHT Session | 408 | 96 | 共享 Owner |
-| PEX Session | 296 | 32 | 持有 Arc<Task> |
+| 任务驱动 Driver | 1376 | 1096 | 内嵌的发现会话缩小 |
+| 任务归属 Owner | 296 | 16 | 每个联合发现会话共享一份任务或磁链句柄 |
+| 发现 Session | 368 | 88 | 跨发现来源复用 Owner |
+| 发现 Driver 枚举 | 376 | 96 | 最大变体随 DHT 会话缩小 |
+| 候选 Peer | 400 | 120 | 独立保存地址和授权，复用任务句柄 |
+| 单来源 Grant | 120 | 80 | 打洞邀请和一次性消费标记一起共享 |
+| 候选调度 Peers | 504 | 344 | 借用同一轮 Limits |
+| Tracker Plan | 336 | 280 | 共享客户端配置和 TLS 连接器 |
+| Tracker Session | 608 | 272 | 复用 Owner 和 Client |
+| Tracker Request | 336 | 64 | 由 Owner 取得引擎和任务标识，复用 Client |
+| DHT Session | 376 | 96 | 复用 Owner |
+| PEX Session | 264 | 32 | 复用文件任务引用 |
 | 正文 Peer Session | 632 | 568 | 借用会话入口的 Config |
 
-一个满载 512 个候选的连续数组，仅候选本体从 216 KiB 降到 60 KiB。若每个候选只有一份普通授权，512 份授权本体另少 24 KiB。共享任务与客户端有少量额外分配，邀请密集场景也有间接访问成本。不能据此推断进程常驻内存下降比例。实际进程峰值仍需用运行中任务测量。
+**候选列表实测**　回环 Tracker 给一个磁链任务返回 406 个不同地址，每个地址一份普通授权。分别独立编译两版，连续三次获取并释放 `discovery.peers()` 返回的列表，容量均为 512。测试线程在释放列表时记录的堆分配从 1,219 块降到 407 块，字节数从 306,300 降到 93,920，减少 69.3%。共享后每个候选省去任务指纹、目标路径的字符串副本。
 
-**验证结果**　隔离副本执行 download-kernel 全测试，887 项通过，0 失败，8 项按套件配置忽略。实际编译运行的是上表的共享与借用改动。尚未验证四层持久化重构、真正卸载暂停任务、恢复地址转候选、应用端事件改造或新的回收策略。现有测试中依赖跨暂停保留连接、只保存 Peer 历史的断言要按新需求单独调整。
+仅统计这一份列表释放时交还给分配器的字节。共享任务和客户端此时仍由会话持有，进程常驻内存、下载吞吐量需另测。测量工具只用于测试副本。
+
+**验证结果**　Cargo 默认工作区测试通过 921 项，0 失败，按配置忽略 10 项。macOS 通用原生库通过 34 项冒烟测试和 5 项设备测试。三 Peer 回环验证了扩展握手等待、元数据大小检查和暂停释放连接。完整卸载暂停任务和已完成任务索引的调整不在本次范围内。
 
 ## 6　落地验收
 
@@ -319,7 +322,7 @@ struct WaitGuard {
 
 ## 7　各类 Session 的目标字段
 
-以下按模块展开同名 Session。已试验的共享与借用改动保留。原 Session.parked 的跨暂停保活语义移除，停止令牌跟随本次运行。旧的分片和证明起止时间统一收进 RequestSlot。此节描述最终接口布局，具体生命周期与借用仍需实现验证。
+以下按模块展开同名 Session。第 5 节的共享与借用改动已实现。原 Session.parked 的跨暂停保活语义移除，停止令牌跟随本次运行。旧的分片和证明起止时间统一收进 RequestSlot。此节描述最终接口布局，具体生命周期与借用仍需实现验证。
 
 ```rust
 // discovery。每个活跃 BT 任务一个。Owner 共享已验证任务或待解析磁链
@@ -356,10 +359,11 @@ struct Grant {
 
 ```rust
 // Tracker。每个有效 Swarm 独立的调度状态
+struct Client(Arc<ClientConfig>);
 struct TrackerSession {
     registration: Registration,
     candidates: Vec<Peer>,
-    client: Arc<Client>,
+    client: Client,
     owner: Owner,
     swarm: Swarm,
     hash: [u8; 20],
@@ -378,7 +382,7 @@ struct TrackerSession {
 }
 struct Site {
     url: Arc<Url>,
-    sample: Arc<Mutex<Sample>>,
+    schedule: Arc<Mutex<TrackerAnnounce>>,
     next: Instant,
     id: Option<Vec<u8>>,
     started: bool,
@@ -391,12 +395,11 @@ struct TrackerRequest {
     owner: Owner,
     url: Arc<Url>,
     id: Option<Vec<u8>>,
-    sample: Arc<Mutex<Sample>>,
-    client: Arc<Client>,
+    client: Client,
 }
 ```
 
-单次通告时限在执行器中随调用传递。站点回复返回后先更新内存采样，再合并写回恢复数据。保留已发送 started、completed、站点 Tracker ID、V1/V2 和私有站点切换语义。站点运行时的 next 用单调时钟，展示用的 next_at_ms 由恢复模型承载。
+单次通告时限在执行器中随调用传递。会话收到回复后更新站点调度状态。请求只持有共享的任务和客户端引用及发包所需的站点字段。保留已发送 started、completed、站点 Tracker ID、V1/V2 和私有站点切换语义。运行时使用单调时钟计算下一次通告时间。
 
 ```rust
 // DHT 与 PEX。节点及共享端口由引擎持有

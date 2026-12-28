@@ -26,7 +26,7 @@ use crate::{
     http::{self, TargetPolicy},
     network::NetworkError,
 };
-use std::{collections::BTreeMap, io, net::SocketAddr, num::NonZeroU16, time::Duration};
+use std::{collections::BTreeMap, io, net::SocketAddr, num::NonZeroU16, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_rustls::{TlsConnector, rustls::RootCertStore};
 use tokio_util::sync::CancellationToken;
@@ -49,7 +49,9 @@ pub struct Settings {
 
 /// 同一监听身份可复用的 Tracker 客户端。授权策略和证书信任集在创建时固定。
 #[derive(Clone)]
-pub struct Client {
+pub struct Client(Arc<ClientConfig>);
+
+struct ClientConfig {
     /// 客户端固定的本机身份和两类访问策略。
     settings: Settings,
     /// HTTPS 连接器，只协商 HTTP/1.1。
@@ -198,11 +200,11 @@ fn random() -> Result<u32> {
 impl Client {
     /// 提供与 Tracker 通告一致的本机 Peer ID。
     pub(crate) fn peer_id(&self) -> [u8; 20] {
-        self.settings.peer_id
+        self.0.settings.peer_id
     }
 
     pub(crate) fn peer_policy(&self) -> super::PeerPolicy {
-        self.settings.peer.clone()
+        self.0.settings.peer.clone()
     }
 
     /// 使用 WebPKI 根证书创建客户端。禁止 HTTPS 降级和自动重定向。
@@ -224,35 +226,19 @@ impl Client {
 
     /// 统一用指定的信任集构建 HTTP/1.1 客户端。
     fn with_roots(settings: Settings, roots: RootCertStore) -> Result<Self> {
-        Ok(Self {
+        Ok(Self(Arc::new(ClientConfig {
             settings,
             tls: http::connector(roots, false).map_err(|_| Failure::Tls)?,
-        })
+        })))
     }
 
     /// 从种子内的分组创建会话。私有任务只使用授权站点，公开托管任务可从空列表等待追加。
     pub fn session(&self, task: &Task, swarm: Swarm) -> Result<Session> {
-        let meta = task.torrent();
-        Session::new(
-            self.clone(),
-            Owner::Task(task.clone()),
-            swarm,
-            meta.info_hash_v1(),
-            meta.info_hash_v2(),
-            meta.trackers().to_vec(),
-        )
+        Session::new(self.clone(), Owner::task(task), swarm)
     }
 
     /// 仅用于调用方确认可公开发现的磁力地址。未知隐私时不应调用，严格私有模式需先提供可信种子。
     pub fn public_magnet(&self, task: &MagnetTask, swarm: Swarm) -> Result<Session> {
-        let m = task.magnet();
-        Session::new(
-            self.clone(),
-            Owner::Magnet(task.clone()),
-            swarm,
-            m.info_hash_v1(),
-            m.info_hash_v2(),
-            m.trackers().iter().cloned().map(|url| vec![url]).collect(),
-        )
+        Session::new(self.clone(), Owner::magnet(task), swarm)
     }
 }

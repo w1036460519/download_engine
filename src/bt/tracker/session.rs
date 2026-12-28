@@ -118,19 +118,18 @@ impl Drop for Session {
 
 impl Session {
     /// 选择通告哈希并登记会话。保留种子的分层规则，公开磁链的地址可并行调度。
-    pub(super) fn new(
-        client: Client,
-        owner: Owner,
-        swarm: Swarm,
-        v1: Option<[u8; 20]>,
-        v2: Option<[u8; 32]>,
-        tiers: Vec<Vec<Url>>,
-    ) -> Result<Self> {
-        let hash = match swarm {
-            Swarm::V1 => v1,
-            Swarm::V2 => v2.map(|h| h[..20].try_into().unwrap()),
-        }
-        .ok_or(Failure::Unsupported)?;
+    pub(in crate::bt) fn new(client: Client, owner: Owner, swarm: Swarm) -> Result<Self> {
+        let hash = owner.swarm_hash(swarm).ok_or(Failure::Unsupported)?;
+        let tiers = match &owner {
+            Owner::Task(t) => t.torrent().trackers().to_vec(),
+            Owner::Magnet(m) => m
+                .magnet()
+                .trackers()
+                .iter()
+                .cloned()
+                .map(|url| vec![url])
+                .collect(),
+        };
         let registration = (owner.id(), (!owner.private()).then_some(swarm));
         let registry = &owner.handle().bt.trackers;
         let managed = registry.get(owner.id());
@@ -158,7 +157,7 @@ impl Session {
         if !(urls.is_empty() && managed.is_some() && !owner.private())
             && !urls
                 .iter()
-                .any(|u| wire::valid(u) && (client.settings.tracker)(u, None))
+                .any(|u| wire::valid(u) && (client.0.settings.tracker)(u, None))
         {
             return Err(Failure::Untrusted);
         }
@@ -197,7 +196,7 @@ impl Session {
         for url in urls.into_iter().skip(self.sites.len()) {
             let i = self.sites.len();
             let schedule = self.plan.schedule(self.swarm, i + 1);
-            let disabled = !wire::valid(&url) || !(self.client.settings.tracker)(&url, None);
+            let disabled = !wire::valid(&url) || !(self.client.0.settings.tracker)(&url, None);
             let next = {
                 let mut s = schedule.lock().unwrap();
                 if disabled {
@@ -315,7 +314,7 @@ impl Session {
     }
 
     /// 把磁链会话绑定到文件任务，保留通告标识和重询期限，避免重复发送 started。
-    pub(in crate::bt) fn promote(&mut self, task: &Task) {
+    pub(in crate::bt) fn promote(&mut self, task: &Arc<Task>) {
         self.cancel_pending();
         self.owner.promote(task, &mut self.candidates);
     }
@@ -351,8 +350,8 @@ impl Session {
         Announce {
             event,
             hash: self.hash,
-            peer_id: self.client.settings.peer_id,
-            port: self.client.settings.port.get(),
+            peer_id: self.client.0.settings.peer_id,
+            port: self.client.0.settings.port.get(),
             key: self.key,
             left: self.left(),
             down: bytes(Direction::Download),
@@ -422,12 +421,11 @@ impl Session {
                     .first()
                     .is_some_and(|(at, _)| *at <= Instant::now());
             let request = scheduler::Request {
-                task: self.owner.id(),
+                owner: self.owner.clone(),
                 index: i + 1,
                 url: site.url.clone(),
                 id: site.id.clone(),
                 client: self.client.clone(),
-                handle: h.clone(),
             };
             site.pending = Some(event);
             let limit = lease.limits.sources;
@@ -613,7 +611,7 @@ impl Session {
                     if reply.id.is_some() {
                         site.id = reply.id;
                     }
-                    let settings = &self.client.settings;
+                    let settings = &self.client.0.settings;
                     let empty = reply.peers.is_empty();
                     for (address, remote) in reply.peers {
                         if peers.len() >= r.limit {

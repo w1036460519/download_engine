@@ -247,7 +247,7 @@ pub(super) struct Peers<'a> {
     plan: &'a Plan,
     task: TaskId,
     capacity_retry: Option<Instant>,
-    limits: Limits,
+    limits: &'a Limits,
     epoch: u64,
     transport: Transport,
     resolving: bool,
@@ -260,7 +260,7 @@ pub(super) struct Peers<'a> {
 impl<'a> Peers<'a> {
     pub fn new(
         task: TaskId,
-        limits: Limits,
+        limits: &'a Limits,
         epoch: u64,
         transport: Transport,
         resolving: bool,

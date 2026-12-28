@@ -11,7 +11,7 @@ use crate::{
     network::{Discovery, DiscoveryKind, NetworkError},
     storage::Entry,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -53,26 +53,15 @@ fn may_publish(task: &Snapshot) -> bool {
 }
 
 impl Session {
-    pub(super) fn new(
-        node: Node,
-        owner: Owner,
-        swarm: Swarm,
-        v1: Option<Id>,
-        v2: Option<[u8; 32]>,
-    ) -> Result<Self> {
+    pub(in crate::bt) fn new(node: Node, owner: Owner, swarm: Swarm) -> Result<Self> {
+        if owner.private() {
+            return Err(Failure::Private);
+        }
         let core = node.core()?;
         if !core.net.same(&owner.handle().network()) {
             return Err(Failure::Invalid);
         }
-        let target = match swarm {
-            Swarm::V1 => v1,
-            Swarm::V2 => v2.map(|h| {
-                let mut id = [0; 20];
-                id.copy_from_slice(&h[..20]);
-                id
-            }),
-        }
-        .ok_or(Failure::Unsupported)?;
+        let target = owner.swarm_hash(swarm).ok_or(Failure::Unsupported)?;
         if !core.sessions.lock().unwrap().insert((owner.id(), swarm)) {
             return Err(Failure::Busy);
         }
@@ -105,7 +94,7 @@ impl Session {
     }
 
     // 联合发现已完成一次持久化绑定，其它会话只切换使用同一任务，保留重询时钟。
-    pub(in crate::bt) fn promote(&mut self, task: &Task) {
+    pub(in crate::bt) fn promote(&mut self, task: &Arc<Task>) {
         self.owner.promote(task, &mut self.candidates);
     }
 
