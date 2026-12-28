@@ -19,7 +19,6 @@ pub mod pex;
 mod pieces;
 mod proof;
 mod proof_upload;
-pub mod quality;
 pub(crate) mod resume;
 mod session;
 pub mod tracker;
@@ -30,7 +29,7 @@ mod wire;
 
 pub use magnet::{Magnet, MagnetTask, Metadata};
 pub use meta::{File, Torrent};
-pub use mse::{Encryption, Handshakes, ModeCounts, Payload, Policy};
+pub use mse::{Encryption, Payload, Policy};
 pub(crate) use pieces::Registry;
 pub use pieces::Task;
 
@@ -61,6 +60,7 @@ pub struct Config {
 pub enum BtError {
     Magnet,                // 无效或相互矛盾的磁力参数
     Identity,              // 完整元数据与请求的标识不一致
+    MetadataSize,          // 元数据扩展握手未给出有效的总字节数
     MetadataRejected,      // 对端不支持、禁用或明确拒绝元数据和片层请求
     Private,               // 未通过私有资源的来源限制
     Metainfo,              // 非法的 bencode 或种子元数据
@@ -85,6 +85,7 @@ impl std::fmt::Display for BtError {
         match self {
             Self::Magnet => f.write_str("无效的磁力链接"),
             Self::Identity => f.write_str("磁力标识与元数据不匹配"),
+            Self::MetadataSize => f.write_str("对端未提供有效的元数据大小"),
             Self::MetadataRejected => f.write_str("对端无法提供所需元数据或片层"),
             Self::Private => f.write_str("私有种子需要指定 Tracker 授权的来源"),
             Self::Metainfo => f.write_str("无效的种子元数据"),

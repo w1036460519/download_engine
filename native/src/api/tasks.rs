@@ -226,10 +226,18 @@ impl Service {
         Ok(result)
     }
 
-    async fn detail(&self, task: download_kernel::runtime::TaskStatus) -> Result<Value, Error> {
+    async fn detail(
+        &self,
+        task: download_kernel::runtime::TaskStatus,
+        display: bool,
+    ) -> Result<Value, Error> {
         let id = task.id;
         let mut data = super::status::summary(task)?;
-        data["connections"] = value(self.kernel.management().connections(id).await?)?;
+        if display {
+            data["connection_count"] = value(self.kernel.task_connection_count(id))?;
+        } else {
+            data["connections"] = value(self.kernel.management().connections(id).await?)?;
+        }
         // 与 /traffic 的 Task 层同源。列表不读取流量，打开详情时也无需额外 HTTP 往返。
         let mut body = Value::Object(Default::default());
         body["download"] = value(self.kernel.task_transferred(id, Direction::Download))?;

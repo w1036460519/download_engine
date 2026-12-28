@@ -67,7 +67,6 @@ struct Session<'a> {
     cancelled: Cancelled,
     pex: Option<pex::Channel>,      // 已验证连接的登记和引荐授权
     extensions: Option<Extensions>, // 仅当前连接协商的扩展编号和发送配额
-    mode: Mode,                     // 只对本连接下载并验证的片记录贡献
     swarm: Swarm,                   // 当前连接协商的帧格式，不改变任务的校验要求
     task: &'a Task,
     config: Config,
@@ -84,11 +83,10 @@ struct Session<'a> {
     peer_interested: bool,
     choked: bool,
     peer_choked: bool,
-    requested: bool, // 每条连接只记录一次正文请求
     // 每个连接独立选片，未领取前不持有请求窗口。
     cursor: usize,
     piece: Option<Arc<Reservation>>,
-    /// 根据响应速度加性增长、慢响应减半，仍受全局窗口约束。
+    /// 根据响应速度加性增长、慢响应减半，仍受传输窗口约束。
     depth: usize,
 }
 
@@ -122,6 +120,7 @@ pub(super) async fn run(
         .and_then(|channel| channel.inbox(gate.clone()));
     let (input, output) = socket.into_split();
     let swarm = negotiated.swarm;
+    super::diagnostics::connected(task.id, &negotiated, utp.is_some(), false);
     let mode = negotiated.mode;
     let extensions = negotiated.extended.then(Extensions::default);
     let (input, encoder) = negotiated.split(input);
@@ -143,7 +142,6 @@ pub(super) async fn run(
         cancelled: Cancelled::default(),
         pex,
         extensions,
-        mode,
         swarm,
         proofs,
         asking: None,
@@ -160,7 +158,6 @@ pub(super) async fn run(
         peer_interested: false,
         choked: true,
         peer_choked: true,
-        requested: false,
         piece: None,
         cursor: 0,
         depth: 2,
@@ -171,22 +168,33 @@ pub(super) async fn run(
         utp.is_some(),
         mode != Mode::Plain
     );
+    // 业务空闲与单个请求的应答时限独立。保活帧不刷新业务空闲。
+    let scoped = task.h.network().task_scoped();
+    let idle = if scoped {
+        config.idle_timeout.min(Duration::from_secs(30))
+    } else {
+        config.idle_timeout
+    };
     let result = tokio::select! {
         // 同一时刻到期时，优先让请求分支归还窗口并尽力发送 Cancel。
         biased;
         res = session.drive(&mut reader) => res,
-        res = progress.monitor(gate.clone(),config.idle_timeout)=>res,
+        res = progress.monitor(gate.clone(),idle) => {
+            // 只是没有业务可做时按正常断开处理，不累计对端传输失败。
+            if scoped && res == Err(BtError::Timeout) && session.pending_count() == 0 && session.asking.is_none() {
+                Ok(())
+            } else {res}
+        },
         res = pex::serve(sender,writer.clone(),gate.clone())=>res,
         res = pex::serve_punches(punches,writer.clone())=>res,
         res = upload::serve(task, config, swarm, rx, writer.clone(), &clock,&progress) => res,
         res = proof_upload::serve(task, source, config, proof_rx, writer, &clock), if swarm == Swarm::V2 => res,
     };
     super::bt_log!(
-        "peer.closed task={} interested={} choked={} requested={} result={result:?}",
+        "peer.closed task={} interested={} choked={} result={result:?}",
         task.id.1,
         session.interested,
         session.choked,
-        session.requested
     );
     // 先释放窗口与选片权，避免等待快照或 µTP 收尾时继续占用正文资源。
     drop(session);
@@ -427,6 +435,7 @@ impl Session<'_> {
                 FrameKind::DownloadRequest,
             )
             .await?;
+            self.progress.record();
             self.asking = Some((
                 query,
                 Instant::now()
@@ -613,10 +622,7 @@ impl Session<'_> {
                         Err(BtError::Kernel(Error::Blocked)) => continue,
                         other => other?,
                     }
-                    if !self.requested {
-                        self.requested = true;
-                        super::bt_log!("peer.first_request task={} piece={}", self.task.id.1, block.index);
-                    }
+                    self.progress.record();
                     self.piece_mut()?.sent(block, window);
                 }
             }
@@ -685,9 +691,8 @@ impl Session<'_> {
         };
 
         // 半帧、写盘失败或任务撤销都不会走到这里。已收字节数不能替代整块完成标识。
-        let plain = self.mode == Mode::Plain;
         self.piece_mut()?
-            .written(block.begin..block.begin + block.length, plain)?;
+            .written(block.begin..block.begin + block.length)?;
         if response < Duration::from_secs(1) {
             self.depth = (self.depth + 1).min(32);
         } else if response > Duration::from_secs(3) {
@@ -800,22 +805,25 @@ impl Session<'_> {
             }
             Err(error) => return Err(error.into()),
         }
-        if downloaded {
-            if let Clock::Managed(Some(activity)) = self.clock
-                && !activity
-                    .verified
-                    .swap(true, std::sync::atomic::Ordering::Relaxed)
-            {
-                self.task.h.bt.quality.delivered(activity);
-                super::bt_log!(
-                    "peer.verified task={} conn={:?} piece={} cross_file={}",
-                    self.task.id.1,
-                    self.link.main.connection(),
-                    piece.index,
-                    piece.is_cross_file()
-                );
-            }
-            self.task.record_verified(!piece.has_plain());
+        if downloaded
+            && let Clock::Managed(Some(activity)) = self.clock
+            && !activity
+                .verified
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            crate::diagnostics::bt(
+                self.task.id,
+                "peer_verified",
+                false,
+                format_args!("piece={}", piece.index),
+            );
+            super::bt_log!(
+                "peer.verified task={} conn={:?} piece={} cross_file={}",
+                self.task.id.1,
+                self.link.main.connection(),
+                piece.index,
+                piece.is_cross_file()
+            );
         }
         let finished = piece.verified();
         let publication = self.publish(false).await;

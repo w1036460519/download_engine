@@ -97,7 +97,7 @@ impl State {
             + self
                 .discoveries
                 .values()
-                .filter(|r| r.kind.dedicated())
+                .filter(|r| self.quotas.is_none() && r.kind.dedicated())
                 .count()
             + self.pending.len()
             + self.draining.len()
@@ -170,6 +170,13 @@ impl State {
         if bt_peer && conns.len() >= BT_PEERS {
             return Err(NetworkError::Capacity);
         }
+        if self.quotas.is_some() {
+            return if conns.len() >= self.limits()?.per_task {
+                Err(NetworkError::Capacity)
+            } else {
+                Ok(())
+            };
+        }
         if conns.len()
             + self
                 .discoveries
@@ -192,8 +199,27 @@ impl State {
             + self
                 .discoveries
                 .values()
+                .filter(|q| self.quotas.is_none() || !matches!(q.kind, DiscoveryKind::Tracker(_)))
                 .map(|q| usize::from(q.address.is_some()) + q.pending.len())
                 .sum::<usize>()
+    }
+
+    pub(super) fn debit_task(
+        &mut self,
+        task: TaskId,
+        address: SocketAddr,
+        except: Option<AttemptId>,
+    ) -> Result<()> {
+        let limit = self.limits()?.dials_per_second;
+        let Some(tasks) = &mut self.quotas else {
+            return self.debit(address, except);
+        };
+        let times = tasks.dials.entry(task).or_default();
+        if times.len() >= limit {
+            return Err(NetworkError::Capacity);
+        }
+        times.push_back(Instant::now());
+        Ok(())
     }
 
     pub(super) fn debit(&mut self, address: SocketAddr, except: Option<AttemptId>) -> Result<()> {

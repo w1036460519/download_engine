@@ -272,20 +272,25 @@ impl Dispatcher {
         }
     }
 
-    fn launch(&mut self, id: TaskId) {
+    fn launch(&mut self, id: TaskId, slot: crate::network::DownloadSlot) {
         let job = &self.jobs[&id];
         let Some(deadline) = Instant::now().checked_add(self.config.retry.attempt_timeout) else {
             job.publish(HttpState::Failed(Error::InvalidInput.into()));
             return;
         };
         let (url, disk) = (job.source.url.clone(), job.source.disk);
-        let h = self.h.clone();
+        let h = self.h.for_task(id);
         let client = self.config.http.clone();
         job.publish(HttpState::Running);
         let stop = self.stop_http.clone();
         self.active.spawn(async move {
             let epoch = h.network().epoch();
-            let result = match client.run_until(&h, id, &url, disk, deadline, &stop).await {
+            let attempt = tokio::select! {
+                biased;
+                _ = slot.revoked() => Err(HttpError::Cancelled),
+                result = client.run_until(&h, id, &url, disk, deadline, &stop) => result,
+            };
+            let result = match attempt {
                 // 解析和登记之间换网，旧地址没有拨号权。按撤销重新调度，在新网络重做解析与授权。
                 // 同代连接失效仍消耗原重试预算，应用的地址拒绝也不能通过换网绕过。
                 Err(HttpError::Network(NetworkError::Stale | NetworkError::Policy))
@@ -347,10 +352,16 @@ impl Dispatcher {
         });
         // 同优先级沿用创建顺序。后台等待不占探测、连接或下载许可。
         ready.sort_by_key(|(priority, _)| *priority);
-        let max = self.config.http_jobs.get().min(session.slots.downloads);
+        let max = if self.h.network().task_scoped() {
+            session.slots.downloads
+        } else {
+            self.config.http_jobs.get().min(session.slots.downloads)
+        };
         for (_, id) in ready {
-            if self.active.len() < max {
-                self.launch(id);
+            if self.active.len() < max
+                && let Some(slot) = self.h.network().start_download(id, crate::Protocol::Http)
+            {
+                self.launch(id, slot);
             } else {
                 self.jobs[&id].publish(HttpState::Queued);
             }
@@ -359,6 +370,7 @@ impl Dispatcher {
     }
 
     async fn drive(&mut self, mut incoming: mpsc::Receiver<Request>) -> Result<(), Error> {
+        let mut runs = self.h.network().changes();
         let mut updates = self.h.updates.clone();
         let mut availability = self.h.bandwidth().availability();
         let mut wake = None;
@@ -403,6 +415,7 @@ impl Dispatcher {
                         let _ = reply.send(self.retry(id).await);
                     }
                 },
+                changed = runs.changed() => changed.map_err(|_| Error::Closed)?,
                 changed = updates.changed() => changed.map_err(|_| Error::Closed)?,
                 result = self.bt.reap() => { result?; self.h.events.publish(); continue; }
                 result = self.ed2k.jobs.reap() => { result?; self.h.events.publish(); continue; }

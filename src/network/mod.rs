@@ -1,10 +1,13 @@
 //! N1 网络管理。只在短临界区内分配许可和更新引用，握手、拨号和协商一律在锁外执行。
+mod admission;
+pub(crate) use admission::DownloadSlot;
+use admission::TaskQuotas;
 mod capacity;
 pub(crate) mod direct;
 mod directory;
 mod discovery;
-pub(crate) const BT_TASK_CONNECTIONS: u8 = 20;
-pub(crate) const BT_PEERS: usize = BT_TASK_CONNECTIONS as usize - 1;
+pub(crate) const BT_TRACKERS: u8 = 20;
+pub(crate) const BT_PEERS: usize = 30;
 mod expiry;
 #[cfg(test)]
 mod fixture;
@@ -159,8 +162,26 @@ struct State {
     draining: HashMap<AttemptId, Pending>,
     live: HashMap<ConnectionId, Connection>,
     incoming: HashMap<ConnectionId, pool::Admission>,
+    // 共享服务与无任务归属的拨号使用 dials。宿主的普通拨号按任务独立计时。
+    quotas: Option<TaskQuotas>,
     dials: VecDeque<Instant>,
     stale: u64,
+}
+
+impl State {
+    // 同一物理连接可能有上传、下载两条流，详情和数量共用可见性判断。
+    fn task_streams(
+        &self,
+        task: TaskId,
+    ) -> impl Iterator<Item = (ConnectionId, &Stream, &Connection)> {
+        self.streams
+            .values()
+            .filter(move |u| u.source.task == task && !u.cancel.is_cancelled())
+            .filter_map(|u| {
+                let id = u.connection?;
+                Some((id, u, self.live.get(&id)?))
+            })
+    }
 }
 
 impl Network {
@@ -204,6 +225,7 @@ impl Network {
                 draining: HashMap::new(),
                 live: HashMap::new(),
                 incoming: HashMap::new(),
+                quotas: None,
                 dials: VecDeque::new(),
                 stale: 0,
             })),
@@ -270,6 +292,15 @@ impl Network {
         Ok(())
     }
 
+    pub(crate) fn scope_by_task(&self, slots: usize) {
+        self.pool.scope_by_task();
+        self.inner.lock().unwrap().quotas = Some(TaskQuotas::new(slots));
+    }
+
+    pub(crate) fn task_scoped(&self) -> bool {
+        self.pool.task_scoped()
+    }
+
     /// 启动来源发现、解析或票据验证前读取版本。换网后不得沿用旧结果。
     pub fn epoch(&self) -> u64 {
         self.inner.lock().unwrap().epoch
@@ -277,14 +308,25 @@ impl Network {
 
     // 分段下载可能在一秒内用尽拨号次数。按滑动窗口的最早过期时间唤醒，不忙等。
     pub(crate) fn dial_retry(&self) -> Option<Instant> {
+        self.retry_for(None)
+    }
+
+    pub(crate) fn task_dial_retry(&self, task: TaskId) -> Option<Instant> {
+        self.retry_for(Some(task))
+    }
+
+    fn retry_for(&self, task: Option<TaskId>) -> Option<Instant> {
         let mut state = self.inner.lock().unwrap();
         state.sweep();
         let limit = state.limits().ok()?.dials_per_second;
-        if state.dials.len() < limit {
+        let dials = match (&state.quotas, task) {
+            (Some(tasks), Some(id)) => tasks.dials.get(&id)?,
+            _ => &state.dials,
+        };
+        if dials.len() < limit {
             return None;
         }
-        state
-            .dials
+        dials
             .front()
             .map(|t| *t + std::time::Duration::from_secs(1))
     }
@@ -333,7 +375,12 @@ impl Network {
             discoveries: s.discoveries.len(),
             probes: s.probes(),
             inbound: s.inbound_count(),
-            recent_dials: s.dials.len(),
+            recent_dials: s.dials.len()
+                + s.quotas
+                    .iter()
+                    .flat_map(|m| m.dials.values())
+                    .map(VecDeque::len)
+                    .sum::<usize>(),
             stale: s.stale,
         }
     }
@@ -342,17 +389,7 @@ impl Network {
     pub fn connections(&self, task: TaskId) -> Vec<ConnectionView> {
         let s = self.inner.lock().unwrap();
         let mut items = HashMap::new();
-        for u in s
-            .streams
-            .values()
-            .filter(|u| u.source.task == task && !u.cancel.is_cancelled())
-        {
-            let Some(id) = u.connection else {
-                continue;
-            };
-            let Some(c) = s.live.get(&id) else {
-                continue;
-            };
+        for (id, u, c) in s.task_streams(task) {
             let item = items.entry(id).or_insert(ConnectionView {
                 id,
                 path: c.path,
@@ -366,9 +403,20 @@ impl Network {
                 Direction::Upload => item.uploads += 1,
             }
         }
+        drop(s);
         let mut views: Vec<_> = items.into_values().collect();
         views.sort_by_key(|view| view.id.0);
         views
+    }
+
+    pub(crate) fn connection_count(&self, task: TaskId) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .task_streams(task)
+            .map(|(id, _, _)| id)
+            .collect::<HashSet<_>>()
+            .len()
     }
 
     // 单连接诊断只核对该任务仍持有的通道，避免每次采样都复制并排序整份连接列表。
@@ -418,9 +466,14 @@ impl Network {
         self.inner.lock().unwrap().live.get(&id).map(|c| c.path)
     }
 
-    /// 暂停只保留显式登记的 BT 长连接。返回 true 表示仍需等待其他工作收尾。
+    /// 宿主暂停时撤销整轮联网。直接使用内核的调用方仍可保留已登记的 BT 长连接。
     pub(crate) fn pause(&self, target: Target) -> bool {
-        self.drain(target, false, true)
+        if self.task_scoped() {
+            self.cancel_downloads(target);
+            self.stop(target, false)
+        } else {
+            self.drain(target, false, true)
+        }
     }
 
     pub(crate) fn stop(&self, target: Target, uploads: bool) -> bool {
@@ -611,6 +664,17 @@ impl State {
             .is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(1))
         {
             self.dials.pop_front();
+        }
+        if let Some(tasks) = &mut self.quotas {
+            tasks.dials.retain(|_, times| {
+                while times
+                    .front()
+                    .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(1))
+                {
+                    times.pop_front();
+                }
+                !times.is_empty()
+            });
         }
         self.incoming.retain(|_, a| {
             if now >= a.deadline {

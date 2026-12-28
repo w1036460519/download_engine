@@ -1,12 +1,12 @@
 # Rust Manager 与内存 Engine 的任务加载设计
 
-本文说明 API 5 的任务输入、恢复数据和 BT 元数据。实际接口见[原生管理协议](../native/README.md#管理协议)，改造前的对照问题见[历史审查](task-lifecycle-review.md)，回归边界见[实施与验收](task-lifecycle-implementation.md)。
+本文说明 API 7 的任务输入、恢复数据和 BT 元数据。实际接口见[原生管理协议](../native/README.md#管理协议)，改造前的对照问题见[历史审查](task-lifecycle-review.md)，回归边界见[实施与验收](task-lifecycle-implementation.md)。
 
 ## 1. 谁负责什么
 
 | 层次 | 职责 |
 | --- | --- |
-| Flutter | 提交链接、目录、选片和用户操作，提供网络策略。订阅 SSE 后按通知刷新界面。只在内存里保留展示数据和游标，不另存来源或待办 |
+| Flutter | 提交链接、目录、选片和用户操作，提供网络策略。订阅 WebSocket 后按通知刷新界面。只在内存里保留展示数据和游标，不另存来源或待办 |
 | [Rust 原生管理层](../native/src/api/tasks/input.rs) | 规范化链接，查重，处理种子预览与磁链布局，按实例恢复驱动。管理端从同一份输入和当前文件清单生成[展示信息](../native/src/api/tasks/display.rs) |
 | [控制器](../src/controller/management.rs)与[存储](../src/storage/schema.sql) | 串行处理任务意图、操作回执和文件归属。将输入、清单、进度、校验证据及分享策略提交到 SQLite |
 | [运行时](../src/runtime/mod.rs)与协议驱动 | 按当前授权调度下载、分享、连接、限速和校验。连接、令牌和在途请求只在当前运行期有效 |
@@ -64,7 +64,7 @@ flowchart TD
     I --> J
 ~~~
 
-- **本地种子**　Flutter 调用 `POST /v1/bt/preview` 提交原件的绝对路径。Rust 一次读取并解析，返回整份输入的 SHA-256 指纹和文件列表。确认时提交请求摘要、指纹、保存目录、名称与文件编号。即使预览后原件已被移走，也不会重开文件。
+- **本地种子**　Flutter 调用 `POST /api/{clientId}/bt/preview`，在 `Request.torrent` 中提交种子原件。Rust 返回整份输入的 SHA-256 指纹和文件列表。确认添加时再次携带原件和结构化来源，详见[原生管理协议](../native/README.md)。
 - **导入结束**　Rust 每个服务仅保留最近一次成功预览，确认导入时消费。元数据、关联和本任务的 Tracker 分开存放，在同一建档事务中提交。已提交但响应丢失时，变更同步可重新读出任务。原件由用户自行管理，不进入任务文件清单。
 - **磁链**。在发起元数据发现前，按 `xt` 查完整哈希索引及混合种子别名。核对全部声明和必要片层。命中时可离线展示文件树，应用该磁链的选片提示，跳过元数据请求。下载文件内容时仍按需发现 Peer。未命中才走网络获取。数据库暂时不可读、身份冲突或内容损坏时报告错误。
 - **删除后重加**　新实例可以复用通过校验的元数据。被删实例的路径、选择、位图、Tracker 和 Peer 不继承。保留了原下载文件时，沿用[重名规则](task-output-paths.md)。更换目录走单独的替换流程，交界片须依据新任务的种子重新校验。
@@ -75,7 +75,7 @@ flowchart TD
 |---|---|
 | 原始 bencode `info` 字典 | `task_metadata.exchange` 保留原始字节，包括名称、文件布局、分片长度、v1 分片摘要、v2 文件树和根、私有标志及未知字段。通过 [BEP 9](https://www.bittorrent.org/beps/bep_0009.html) 的 `ut_metadata` 只发送这部分 |
 | v2 和混合种子的必要片层 | 随同一行的最小交换种子保存，纯 v1 无此部分。由 [BEP 52](https://www.bittorrent.org/beps/bep_0052.html) 的哈希请求和应答提供可验证的哈希。它不拼入 `info`，也不随 `ut_metadata` 发送。需要更细的证明时仍须具备相应的树节点或已验证正文 |
-| `announce`、`announce-list`、磁链 `tr` 和新增的 Tracker | 原始输入由 `tasks.trackers` 和 `tasks.input` 按任务保存，站点及其各版本通告历史归入 `task_resume`。同一 URL 在任务内去重 |
+| `announce`、`announce-list`、磁链 `tr` 和新增的 Tracker | 原始输入由 `tasks.trackers` 和 `tasks.input` 按任务保存，站点及其各版本最近通告状态归入 `task_resume`。同一 URL 在任务内去重 |
 | 磁链 `x.pe` 与引导配置 | 磁链随任务输入保存，DHT 引导由本次启动配置提供，候选节点仍须通过当前地址策略 |
 | Tracker、DHT、[PEX](https://www.bittorrent.org/beps/bep_0011.html) 发现的 Peer | 运行期按授权和退避规则管理。重启后重新发现，不将其他任务的连接或临时授权作为可用来源 |
 | `dn`、`so`、保存路径与已确认的选片 | 名称与首选提示随任务输入保存。用户确认的当前文件清单优先于最初提示 |
@@ -147,7 +147,7 @@ flowchart TD
 
 ## 3. 添加和重启
 
-1. 普通链接向 `POST /v1/tasks/add` 提交 `link` 与绝对目录 `directory`。种子提交预览后的结构化 `source`。Rust [统一处理](../native/src/api/tasks/input.rs)两种输入，查重命中时返回原回执。HTTP 和 ED2K 返回实际 `output`，导入种子返回 `outputs` 和 `layout_revision`。磁链先返回 `task_id`，元数据就绪后再通过详情查看布局。
+1. 普通链接向 `POST /api/{clientId}/tasks/add` 提交 `link` 与绝对目录 `directory`。种子提交预览后的结构化 `source`。Rust [统一处理](../native/src/api/tasks/input.rs)两种输入，查重命中时返回原回执。HTTP 和 ED2K 返回实际 `output`，导入种子返回 `outputs` 和 `layout_revision`。磁链先返回 `task_id`，元数据就绪后再通过详情查看布局。
 2. 打开库时从数据库加载快照。使用 `start_offline` 时等待允许上线。调度时按任务号恢复驱动，之前进程中的命令不会自动重放。已完成的 HTTP 任务及无需继续分享的已完成 P2P 任务无需重建驱动。
 3. 已有文件清单时直接复用当前确认的路径和选择。待解析的磁链先查本机元数据，未命中时再经获准的来源获取并校验。Rust 自动安排首次绑定。等待来源和布局属于内部驱动阶段，Flutter 无需提交恢复数据或反复请求布局。
 4. 已登记输出在[实际调度](../src/controller/worker/prepare.rs)时按路径检查。普通文件存在就沿用数据库进度，不比较长度、修改时间或整文件摘要。文件缺失时撤销无法从交界片恢复的断点，再按原路径补建。父目录离线、路径不安全等情况会阻止本任务读写，保留原断点和意图。任务运行期间不因外部改动自动重建进度。
@@ -195,8 +195,8 @@ flowchart TD
 
 - `BtResume.trackers` 每个站点一项。完整 URL 包含协议和可能敏感的查询参数。来源 `source` 为 `magnet`、`torrent` 或 `manual`，种子分层 `tier` 从 1 开始。磁链绑定元数据后仍保留磁链来源。
 - `Tracker.announces` 按寻址版本保存 `TrackerAnnounce`。公开混合任务的两个 InfoHash 各自通告、独立退避。私有混合任务沿用单个 V1 授权会话。新站点的 `next_at_ms` 为空，获得调度许可即可首次通告。
-- `interval`、`min_interval`、`retry_interval` 统一保存秒数，`last_announce_at` 和 `next_at_ms` 使用 Unix 毫秒。重启保留成功回复的下次时间，失败期限仍受本地退避上限约束。`never` 仅影响当前会话。
-- 站点编号按当前列表重建，通告历史按完整 URL 和版本匹配。私有任务仅使用经原始输入重新授权的站点。只读查询不返回 URL，不恢复在途状态。
+- 通告时按站点返回的间隔计算 `next_at_ms`，保存 Unix 毫秒值。每个寻址版本只记录 `swarm`、`state`、`attempted`、`consecutive_failures` 和 `next_at_ms`。旧版 `requests` 正数转换为已尝试。站点按完整 URL 和版本匹配，私有任务仅使用经原始输入重新授权的站点。
+- 公开任务按 Peer 地址和版本保留最近拨号时间、下次重试时间、连续传输和校验失败次数。旧版来源标签和交付标记读入时忽略。发现授权和在途请求不跨进程恢复。
 - 升级时保留 v7 的 `tracker_resume.snapshot` 或 v8 的 `task_resume.snapshot`。首次挂接来源时，用旧版 URL 摘要匹配历史并转换结构。只读查询旧快照不触发转换或拨号。
 
 ## 6. 删除与中断
@@ -211,13 +211,13 @@ flowchart TD
 
 ## 7. 界面同步
 
-API 5 探测值为 `65541`。Flutter 通过 [SSE](../loopback/src/events.rs) 订阅 `GET /v1/tasks/events`，空闲时不轮询。管理操作的变更立即通知，驱动和流量变化首次合并 100 毫秒，持续变化时约每 500 毫秒通知一次。保活注释不触发界面刷新。
+客户端从 `/api/{clientId}/session` 读取 `kernel.api_version`。Flutter 通过[网关](gateway.md)订阅 `/api/{clientId}/ws`。管理操作立即通知，驱动和任务进度变化首次合并 100 毫秒，持续变化时约每 500 毫秒通知一次。空闲时无需轮询。
 
-1. 收到 `data: ready` 后开始同步。若没有有效游标，先向 `POST /v1/tasks/changes` 发送 `{}` 取得游标，再用 `POST /v1/tasks/list` 建立列表。断线重连或 `reset=true` 时重建列表。
-2. 收到 `data: changed` 后携带上次成功的游标调用 `changes`。只对返回的 `task_ids` 请求 `POST /v1/tasks/inspect`。成功返回对象则更新，成功返回空值才移除。添加、删除和状态变化共用同一信号。
-3. 整批读取和解析成功后推进游标。读取过程中收到多次通知，只需再同步一次。失败时保留原视图并重新订阅。详见[通知与游标](../native/src/api/changes.rs)。
+1. 收到 READY 后调用 `tasks/changes` 取得游标，使用 `tasks/list` 建立列表。断线重连或 `reset=true` 时重建列表。
+2. 收到 CHANGED 后携带上次成功的游标调用 `tasks/changes`。根据 `summaries` 和 `removed` 更新列表。新增或布局变化的任务批量补取展示字段。首次打开详情时调用 `tasks/inspect`，后续仅在当前任务发生变化时刷新。详情中的 `connection_count` 按可见物理连接去重。
+3. 共享套接字流量变化不触发通知。任务正文或连接变化仍按任务标识通知。整批解析成功后更新游标，详见[通知与游标](../native/src/api/changes.rs)。
 
-[命令](../native/src/api/commands.rs)向 `POST /v1/commands` 只提交一次，服务等待操作结束后返回最终回执。暂停和删除按相应的资源排空边界完成，继续以允许调度为准，后续下载由事件通知进度。失败时 `code` 非零。`POST /v1/operations` 仅供诊断。
+[命令](../native/src/api/commands.rs)向 `POST /api/{clientId}/commands` 只提交一次，服务等待操作结束后返回最终回执。暂停和删除按相应的资源排空边界完成，继续以允许调度为准，后续下载由事件通知进度。失败时 `code` 非零。`/api/{clientId}/operations` 仅供诊断。
 
 ## 8. 验收重点
 

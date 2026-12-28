@@ -67,10 +67,9 @@ impl Book {
         });
     }
 
-    /// 返回完成授权、去重和容量裁剪后真正新增的候选数。
-    pub fn apply(&mut self, id: ConnectionId, delta: Delta, limit: usize) -> usize {
+    pub fn apply(&mut self, id: ConnectionId, delta: Delta, limit: usize) {
         let Some(sender) = self.live.get(&id).copied() else {
-            return 0;
+            return;
         };
         let swarm = sender.swarm;
         for addr in delta.dropped {
@@ -85,9 +84,8 @@ impl Book {
             }
         }
         if delta.added.is_empty() {
-            return 0;
+            return;
         }
-        let before = self.leads.len();
         let mut used = self
             .leads
             .values()
@@ -123,7 +121,6 @@ impl Book {
                 used += 1;
             }
         }
-        self.leads.len() - before
     }
 
     pub fn candidates(&self) -> Vec<(Swarm, SocketAddr, CancellationToken)> {

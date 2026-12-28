@@ -707,7 +707,15 @@ async fn disabled_completed_announces_keep_upload_alive_and_can_restart() {
     assert!(line.contains("event=started") && line.contains("left=0&"));
     // 服务端写完响应时，引擎可能还没有确认新会话。
     timeout(TIME, async {
-        while app.bt_trackers(t.id()).await.unwrap()[0].successes < 4 {
+        while app
+            .management()
+            .session()
+            .await
+            .unwrap()
+            .network
+            .discoveries
+            > 0
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -718,8 +726,7 @@ async fn disabled_completed_announces_keep_upload_alive_and_can_restart() {
 }
 
 #[tokio::test]
-async fn first_tracker_is_visible_before_resume_for_each_authorized_swarm() {
-    use download_kernel::bt::tracker::Reachability;
+async fn first_tracker_is_persisted_before_resume_for_each_authorized_swarm() {
     for versions in [vec![Swarm::V1], vec![Swarm::V2], vec![Swarm::V1, Swarm::V2]] {
         let dir = tempfile::tempdir().unwrap();
         let site = server().await;
@@ -744,28 +751,26 @@ async fn first_tracker_is_visible_before_resume_for_each_authorized_swarm() {
         let mut t = app.add_bt(source(), cfg.clone(), true).await.unwrap();
         let id = t.id();
         wait(&mut t, BtState::Paused).await;
-        assert!(app.bt_trackers(id).await.unwrap().is_empty());
         let url = endpoint(&site);
         let update = app
             .update_bt_trackers(id, vec![url.clone(), url], None)
             .await
             .unwrap();
         assert_eq!((update.added, update.duplicated, update.total), (1, 1, 1));
-        let paused = app.bt_trackers(id).await.unwrap();
-        assert_eq!(paused.iter().map(|s| s.swarm).collect::<Vec<_>>(), versions);
-        for status in &paused {
-            assert_eq!((status.index, status.state), (1, Reachability::Unchecked));
-            assert_eq!(
-                (status.requests, status.in_flight, status.next_at_ms),
-                (0, false, None)
-            );
-            assert_eq!(status.traffic, Default::default());
-        }
         app.shutdown().await.unwrap();
+        let paused = tracker_resume::snapshot(&dir, id);
+        let states = paused["trackers"][0]["announces"].as_array().unwrap();
+        assert_eq!(states.len(), versions.len());
+        for (status, swarm) in states.iter().zip(&versions) {
+            assert_eq!(status["swarm"], serde_json::to_value(swarm).unwrap());
+            assert_eq!(status["state"], "unchecked");
+            assert_eq!(status["attempted"], false);
+            assert!(status["next_at_ms"].is_null());
+        }
         let app = open(&dir).await;
         let mut restored = app.restore_bt(id, source(), cfg).await.unwrap();
         wait(&mut restored, BtState::Paused).await;
-        assert_eq!(app.bt_trackers(id).await.unwrap(), paused);
+        assert_eq!(app.task_connection_count(id), 0);
         quiet(&site).await;
         command(&app, Command::Resume(Target::Task(id))).await;
         for _ in versions {
@@ -803,26 +808,34 @@ async fn tracker_increment_is_idempotent_wakes_waiter_and_restores_policy_and_ba
         .unwrap();
     assert_eq!((r.added, r.duplicated, r.invalid, r.total), (1, 2, 1, 2));
     reply(&extra, b"d14:failure reason6:secrete").await;
-    let s = timeout(TIME, async {
-        loop {
-            let rows = app.bt_trackers(id).await.unwrap();
-            if rows[1].failures == 1 {
-                break rows[1];
-            }
+    timeout(TIME, async {
+        while app
+            .management()
+            .session()
+            .await
+            .unwrap()
+            .network
+            .discoveries
+            > 0
+        {
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
-    assert!(s.traffic.received > 0 && s.traffic.sent > 0);
     let r = app
         .update_bt_trackers(id, vec![endpoint(&extra)], None)
         .await
         .unwrap();
     assert_eq!((r.added, r.duplicated), (0, 1));
-    assert_eq!(app.bt_trackers(id).await.unwrap()[1], s);
+    quiet(&extra).await;
     let (res, ()) = tokio::join!(app.shutdown(), stopped(&site));
     res.unwrap();
+    let saved = tracker_resume::snapshot(&dir, id);
+    let row = &saved["trackers"][1]["announces"][0];
+    assert_eq!(row["consecutive_failures"], 1);
+    assert_eq!(row["attempted"], true);
+    assert!(row["next_at_ms"].is_u64());
     let app = open(&dir).await;
     app.restore_bt(id, source(&dir, &site, false), cfg)
         .await
@@ -830,7 +843,6 @@ async fn tracker_increment_is_idempotent_wakes_waiter_and_restores_policy_and_ba
     let r = app.update_bt_trackers(id, vec![], None).await.unwrap();
     assert!(!r.announce_after_complete);
     assert_eq!(r.total, 2);
-    assert_eq!(app.bt_trackers(id).await.unwrap()[1], s);
     reply(&site, &response(&[])).await;
     quiet(&extra).await;
     let (res, ()) = tokio::join!(app.shutdown(), stopped(&site));

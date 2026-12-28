@@ -1,4 +1,4 @@
-//! 来源发现请求与 Peer 共享物理连接、地址和拨号窗口。发现端点没有 Peer 身份，不进入协助或复用流程。
+//! 宿主按任务为 Tracker 调度独立槽位。发现端点没有 Peer 身份，不进入协助或复用流程。
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,7 +139,7 @@ impl State {
         {
             return Err(NetworkError::Capacity);
         }
-        self.debit(address, None)
+        self.debit_task(task, address, None)
     }
 }
 
@@ -165,7 +165,10 @@ impl Discovery {
         {
             return Err(NetworkError::Capacity);
         }
-        state.debit_discovery(self.task.0, address)?;
+        // Tracker 的一次性 HTTP/UDP 交换仅占通告槽，不消耗 Peer 拨号次数。
+        if self.task.1 == 0 || state.quotas.is_none() {
+            state.debit_discovery(self.task.0, address)?;
+        }
         state
             .discoveries
             .get_mut(&self.task)
@@ -256,7 +259,7 @@ impl Network {
         if kind == DiscoveryKind::Ed2kQueue && s.ed2k_paused {
             return Err(NetworkError::Policy);
         }
-        // Tracker 每个在途站点独立占用一个物理名额，两个 Swarm 共享任务上限。
+        // 两个 Swarm 共用同一任务的 Tracker 通告槽。
         // DHT 和 ED2K 的逻辑轮次使用槽 0，仍按原有上限准入。
         let slot = if let DiscoveryKind::Tracker(limit) = kind {
             // 缩容时原有许可继续有效。必须统计所有槽，不能只检查低编号槽是否空闲。
@@ -268,14 +271,16 @@ impl Network {
             {
                 return Err(NetworkError::Capacity);
             }
-            (1..=BT_TASK_CONNECTIONS)
+            (1..=BT_TRACKERS)
                 .find(|slot| !s.discoveries.contains_key(&(task, *slot)))
                 .ok_or(NetworkError::Capacity)?
         } else {
             0
         };
         if s.discoveries.contains_key(&(task, slot))
-            || slot == 0 && s.discoveries.keys().filter(|(_, n)| *n == 0).count() >= 4
+            || slot == 0
+                && s.quotas.is_none()
+                && s.discoveries.keys().filter(|(_, n)| *n == 0).count() >= 4
             || slot != 0 && s.discoveries.keys().filter(|(_, n)| *n != 0).count() >= limits.dialing
             || limits.routes == 0
             || limits.dialing == 0
@@ -283,10 +288,10 @@ impl Network {
         {
             return Err(NetworkError::Capacity);
         }
-        if kind.dedicated() {
+        if kind.dedicated() && s.quotas.is_none() {
             s.check_task(task, None, None, false)?;
         }
-        if kind.dedicated() && !s.ordinary_room(limits) {
+        if kind.dedicated() && s.quotas.is_none() && !s.ordinary_room(limits) {
             return Err(NetworkError::Capacity);
         }
         let cancel = CancellationToken::new();

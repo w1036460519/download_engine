@@ -454,7 +454,7 @@ impl EngineHandle {
         self.pool.max_request_bytes()
     }
 
-    /// 查询一块磁盘的作业数、缓冲占用和高低水位状态。
+    /// 查询按磁盘预留的作业和缓冲。启用任务级窗口时不预留磁盘作业，返回默认值。
     pub fn disk_usage(&self, id: DiskId) -> DiskUsage {
         self.pool.disk(id)
     }

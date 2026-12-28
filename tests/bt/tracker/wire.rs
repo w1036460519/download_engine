@@ -21,7 +21,6 @@ async fn https_requires_trusted_chain_and_accepts_chunked_dictionary_and_ipv6() 
         assert!(tls.accept(s).await.is_err());
     });
     assert!(result.is_err());
-    let failed = statuses(&f.h, task.id())[0].traffic;
     drop(session);
     let client = Client::with_trusted_roots(settings(), vec![crate::tls::CERT.to_vec()]).unwrap();
     let mut session = client.session(&task, Swarm::V1).unwrap();
@@ -63,20 +62,7 @@ async fn https_requires_trusted_chain_and_accepts_chunked_dictionary_and_ipv6() 
     });
     let report = result.unwrap();
     assert_eq!(report.peers.len(), 2);
-    let traffic = f.h.bandwidth().bt_traffic();
-    let status = statuses(&f.h, task.id())[0];
-    assert_eq!(
-        (status.interval, status.min_interval),
-        (Some(30), Some(200))
-    );
-    assert_eq!((status.seeders, status.leechers), (Some(27), Some(0)));
-    assert!(status.last_announce_at.is_some());
-    let success = status.traffic;
-    assert_eq!(traffic.total.received, failed.received + success.received);
-    assert_eq!(traffic.total.sent, failed.sent + success.sent);
-    assert_eq!(traffic.total, traffic.tracker_http);
-    assert!(traffic.total.received > 0 && traffic.total.sent > 0);
-    assert_eq!(traffic.body, Default::default());
+    assert_next_delay(&report, started, 200);
     assert_eq!(report.peers[0].address(), "127.0.0.1:6999".parse().unwrap());
     assert_eq!(report.peers[1].address(), "[::1]:7881".parse().unwrap());
     assert_next_delay(&report, started, 200);
@@ -179,7 +165,6 @@ async fn udp_checks_transactions_forwards_url_data_and_uses_only_v2_prefix() {
             .unwrap()
             .unwrap();
         assert_eq!(n, 16);
-        assert!(statuses(&f.h, pending.id())[0].last_announce_at.is_some());
         assert_eq!(&buf[..8], &0x41727101980u64.to_be_bytes());
         assert_eq!(&buf[8..12], &[0; 4]);
         let mut connect = buf[8..16].to_vec();
@@ -222,20 +207,6 @@ async fn udp_checks_transactions_forwards_url_data_and_uses_only_v2_prefix() {
         2
     );
     assert_eq!(f.h.bandwidth().control_usage(Down).messages.transferred, 4);
-    // 套接字收到了两个事务号不匹配的包，协议层丢弃后也要计入。
-    let traffic = f.h.bandwidth().bt_traffic();
-    let status = statuses(&f.h, pending.id())[0];
-    assert_eq!(status.swarm, Swarm::V2);
-    assert_eq!((status.interval, status.min_interval), (Some(120), None));
-    assert_eq!((status.seeders, status.leechers), (Some(42), Some(13)));
-    assert_eq!(status.traffic, traffic.tracker_udp);
-    assert_eq!(traffic.total, traffic.tracker_udp);
-    assert_eq!(traffic.total.received, 2 * (16 + 26));
-    assert_eq!(
-        traffic.total.sent,
-        16 + 100 + b"/announce?ticket=abc".len() as u128
-    );
-    assert_eq!(traffic.body, Default::default());
     f.h.network().network_changed().unwrap();
     assert_eq!(
         report.peers[0]
@@ -303,7 +274,9 @@ async fn udp_retries_on_loss_and_renews_expired_connection_id() {
 async fn retry_in_minutes_delays_only_the_rejected_site() {
     let f = Fixture::new().await;
     let (a, b) = (server().await, server().await);
-    let (task, mut session) = setup(&f, &[endpoint(&a), endpoint(&b)], false).await;
+    let (_task, mut session) = setup(&f, &[endpoint(&a), endpoint(&b)], false).await;
+    let events = download_kernel::diagnostics::TransferLog::default();
+    events.attach_worker();
     let denied = dict(&[(b"failure reason", bytes(b"busy")), (b"retry in", int(5))]);
     let ok = response(&[]);
     let (report, _, _) = tokio::join!(
@@ -312,7 +285,10 @@ async fn retry_in_minutes_delays_only_the_rejected_site() {
         async {
             // 先让拒绝结果结算，避免第二站先返回导致第一站仍在途。
             timeout(TIME, async {
-                while statuses(&f.h, task.id())[0].failures == 0 {
+                while !serde_json::to_string(&events.drain())
+                    .unwrap()
+                    .contains("state=Rejected")
+                {
                     tokio::task::yield_now().await;
                 }
             })
@@ -322,9 +298,6 @@ async fn retry_in_minutes_delays_only_the_rejected_site() {
         }
     );
     assert!(report.is_ok());
-    let rejected = statuses(&f.h, task.id())[0];
-    assert_eq!(rejected.interval, None);
-    assert_eq!(rejected.retry_interval, Some(300));
     jump(65).await;
     // 第二站成功后等待 600 秒，此后只有第一站到期。
     let long = dict(&[(b"interval", int(600)), (b"peers", bytes(&[]))]);
@@ -334,7 +307,6 @@ async fn retry_in_minutes_delays_only_the_rejected_site() {
         .unwrap()
         .saturating_duration_since(Instant::now());
     assert!((230..=235).contains(&remaining.as_secs()));
-    assert_eq!(statuses(&f.h, task.id())[0].requests, 1);
     assert!(
         timeout(Duration::from_millis(20), a.accept())
             .await
@@ -343,8 +315,6 @@ async fn retry_in_minutes_delays_only_the_rejected_site() {
     jump(240).await;
     let (report, _) = announce(&a, &mut session, &ok).await;
     assert!(report.peers.is_empty());
-    assert_eq!(statuses(&f.h, task.id())[0].consecutive_failures, 0);
-    assert_eq!(statuses(&f.h, task.id())[0].retry_interval, None);
     f.close().await;
 }
 
@@ -352,7 +322,7 @@ async fn retry_in_minutes_delays_only_the_rejected_site() {
 async fn rejection_preserves_last_success_and_bad_optional_fields_do_not_drop_peers() {
     let f = Fixture::new().await;
     let l = server().await;
-    let (task, mut session) = setup(&f, &[endpoint(&l)], false).await;
+    let (_task, mut session) = setup(&f, &[endpoint(&l)], false).await;
     let ok = dict(&[
         (b"interval", int(1)),
         (b"min interval", int(30)),
@@ -370,14 +340,6 @@ async fn rejection_preserves_last_success_and_bad_optional_fields_do_not_drop_pe
     ]);
     let (result, _) = tokio::join!(session.next(Instant::now() + TIME), reply(&l, &denied));
     assert!(matches!(result, Err(Failure::Rejected)));
-    let rejected = statuses(&f.h, task.id())[0];
-    assert_eq!(
-        (rejected.interval, rejected.min_interval),
-        (Some(1), Some(30))
-    );
-    assert_eq!((rejected.seeders, rejected.leechers), (Some(17), Some(4)));
-    assert_eq!(rejected.retry_interval, Some(300));
-
     jump(301).await;
     let invalid = dict(&[
         (b"interval", int(180)),
@@ -390,13 +352,6 @@ async fn rejection_preserves_last_success_and_bad_optional_fields_do_not_drop_pe
     let (report, _) = announce(&l, &mut session, &invalid).await;
     assert_next_delay(&report, started, 180);
     assert_eq!(report.peers.len(), 1);
-    let recovered = statuses(&f.h, task.id())[0];
-    assert_eq!(
-        (recovered.interval, recovered.min_interval),
-        (Some(180), None)
-    );
-    assert_eq!((recovered.seeders, recovered.leechers), (None, None));
-    assert_eq!(recovered.retry_interval, None);
     f.close().await;
 }
 
@@ -411,8 +366,6 @@ async fn retry_never_disables_only_this_session() {
     ]);
     let (result, _) = tokio::join!(session.next(Instant::now() + TIME), reply(&l, &denied));
     assert!(matches!(result, Err(Failure::Rejected)));
-    assert_eq!(statuses(&f.h, task.id())[0].next_at_ms, None);
-    assert_eq!(statuses(&f.h, task.id())[0].retry_interval, None);
     jump(604801).await;
     let _ = session
         .next(Instant::now() + Duration::from_millis(20))

@@ -2,11 +2,10 @@
 mod peers;
 use super::{
     Swarm,
-    tracker::{self, MAX_TRACKERS, Reachability, TrackerStatus},
+    tracker::{self, MAX_TRACKERS, Reachability},
 };
-use crate::{EngineHandle, Error, TaskId};
 use peers::PeerEndpoint;
-pub(crate) use peers::{PeerKey, PeerPool, PeerStatus, Retry};
+pub(crate) use peers::{PeerKey, PeerPool, Retry};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -26,44 +25,31 @@ pub(crate) fn wall_ms() -> u64 {
 /// 一个站点在一个资源版本下的通告历史。不持久化站点编号、在途请求或连接凭据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackerAnnounce {
-    /// Hybrid 任务的 v1 和 v2 分开通告、分开计量。
+    /// Hybrid 任务的 v1 和 v2 各自通告并维护退避。
     pub swarm: Swarm,
-    /// 最近一次可达性判断，当前是否正在请求另看 in_flight。
+    /// 首轮通告调度需要区分未检查和已结算的站点。
     pub state: Reachability,
-    /// 最近一次常规或生命周期通告接纳的候选数，成功停止时保留原值。
-    pub peers: usize,
-    /// 最近成功回复中的建议重询间隔（秒），保留站点原值。
-    pub interval: Option<u64>,
-    /// HTTP 站点建议的最小间隔（秒）。
-    pub min_interval: Option<u64>,
-    /// 最近失败回复明确指定的重试间隔（秒），仅作历史记录。
-    pub retry_interval: Option<u64>,
-    /// 最近一次实际开始尝试站点地址的 Unix 毫秒时间。
-    pub last_announce_at: Option<u64>,
-    /// 最近一次成功通告返回的做种人数，未报告时为空。
-    pub seeders: Option<u32>,
-    /// 最近一次成功通告返回的未完成节点数。
-    pub leechers: Option<u32>,
-    /// 最近一次已结算请求的耗时，单位为毫秒，包含地址解析和网络交互。
-    pub elapsed_ms: Option<u64>,
-    /// 保存和展示用的 Unix 毫秒时间。实际排队用单调时钟，生命周期事件可提前触发。
+    /// 恢复用的 Unix 毫秒时间。实际排队用单调时钟，生命周期事件可提前触发。
     pub next_at_ms: Option<u64>,
     /// 本站连续失败次数，用于计算退避，成功回复后清零。
     pub consecutive_failures: u8,
-    /// 已结算的通告次数，包括完成和停止事件，不含本地取消和额度不足。
-    pub requests: u64,
-    /// 收到有效回复的次数，空列表也算成功。
-    pub successes: u64,
-    /// 已结算失败次数，包括超时。
-    pub failures: u64,
-    /// 失败中由超时引起的次数。
-    pub timeouts: u64,
-    /// 各次回复经协议解析和单次去重后的地址数之和，可能重复计入跨轮次地址。
-    pub peers_received: u64,
-    /// 通过本机筛选并接纳为候选的累计次数，不代表已连接的 Peer 数量。
-    pub peers_accepted: u64,
-    /// 累计套接字收发字节。取消或失败前实际传输的部分也计入。
-    pub traffic: crate::bandwidth::SocketBytes,
+    /// 有过一次已结算的通告后，后续请求按常规超时策略处理。
+    #[serde(default, alias = "requests", deserialize_with = "history_flag")]
+    pub attempted: bool,
+}
+
+// 兼容旧快照中以请求次数表示的尝试状态。
+fn history_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Current(bool),
+        Legacy(u64),
+    }
+    Ok(match Flag::deserialize(d)? {
+        Flag::Current(value) => value,
+        Flag::Legacy(count) => count > 0,
+    })
 }
 
 impl TrackerAnnounce {
@@ -71,24 +57,10 @@ impl TrackerAnnounce {
     pub(super) fn unchecked(swarm: Swarm) -> Self {
         Self {
             swarm,
-            interval: None,
-            min_interval: None,
-            retry_interval: None,
-            last_announce_at: None,
-            seeders: None,
-            leechers: None,
             state: Reachability::Unchecked,
-            peers: 0,
-            elapsed_ms: None,
             next_at_ms: None,
             consecutive_failures: 0,
-            requests: 0,
-            successes: 0,
-            failures: 0,
-            timeouts: 0,
-            peers_received: 0,
-            peers_accepted: 0,
-            traffic: Default::default(),
+            attempted: false,
         }
     }
 }
@@ -200,50 +172,12 @@ pub(super) enum SavedResume {
     V7(LegacyResume),
 }
 
-pub(crate) async fn saved_peers(
-    handle: &EngineHandle,
-    id: TaskId,
-) -> Result<Vec<PeerStatus>, Error> {
-    #[derive(Deserialize)]
-    struct SavedPeers {
-        peers: Vec<PeerEndpoint>,
-    }
-    let bytes = handle.task_resume(id, None).await?;
-    Ok(bytes
-        .as_deref()
-        .and_then(|data| serde_json::from_slice::<SavedPeers>(data).ok())
-        .map(|data| PeerStatus::saved(data.peers))
-        .unwrap_or_default())
-}
-
 impl SavedResume {
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         serde_json::from_slice(bytes)
             .map(Self::Current)
             .or_else(|_| serde_json::from_slice(bytes).map(Self::V7))
             .ok()
-    }
-
-    /// 站点查询不需要解码对端历史，恢复驱动仍使用完整 decode。
-    pub async fn read_trackers(handle: &EngineHandle, id: TaskId) -> Result<Option<Self>, Error> {
-        #[derive(Deserialize)]
-        struct Sites {
-            trackers: Vec<Tracker>,
-            announce_after_complete: bool,
-        }
-        let bytes = handle.task_resume(id, None).await?;
-        Ok(bytes.as_deref().and_then(|data| {
-            serde_json::from_slice::<Sites>(data)
-                .map(|sites| {
-                    Self::Current(BtResume {
-                        trackers: sites.trackers,
-                        announce_after_complete: sites.announce_after_complete,
-                        peers: Vec::new(),
-                    })
-                })
-                .or_else(|_| serde_json::from_slice(data).map(Self::V7))
-                .ok()
-        }))
     }
 
     /// 旧版按完整 URL 的摘要关联历史，不能用顺序猜测换过地址的站点。
@@ -283,40 +217,8 @@ impl SavedResume {
             .collect();
         BtResume {
             announce_after_complete: old.announce,
-            trackers,
             peers: Vec::new(),
+            trackers,
         }
-    }
-
-    /// 与在线查询保持相同顺序。编号根据当前列表生成，重启后没有在途请求。
-    pub fn statuses(self) -> Vec<TrackerStatus> {
-        let mut rows = Vec::new();
-        let mut append = |(i, announces): (usize, Vec<TrackerAnnounce>)| {
-            for announce in announces.into_iter().take(2) {
-                rows.push(TrackerStatus {
-                    index: i + 1,
-                    in_flight: false,
-                    announce,
-                });
-            }
-        };
-        match self {
-            Self::Current(data) => data
-                .trackers
-                .into_iter()
-                .take(MAX_TRACKERS)
-                .map(|site| site.announces)
-                .enumerate()
-                .for_each(&mut append),
-            Self::V7(data) => data
-                .sites
-                .into_iter()
-                .take(MAX_TRACKERS)
-                .map(LegacyTracker::announces)
-                .enumerate()
-                .for_each(&mut append),
-        }
-        rows.sort_by_key(|row| (row.swarm, row.index));
-        rows
     }
 }

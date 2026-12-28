@@ -138,6 +138,7 @@ fn failed_piece_is_identifiable_and_hybrid_conflict_is_distinct() {
         Bt::Metainfo,
         Bt::Magnet,
         Bt::Identity,
+        Bt::MetadataSize,
         Bt::MetadataRejected,
         Bt::Private,
         Bt::Unsupported,

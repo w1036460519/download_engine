@@ -463,14 +463,9 @@ async fn pasted_magnet_downloads_from_next_tracker_after_empty_announce() {
     tokio::join!(finished(&site), finished(&empty));
     wait(&mut task, BtState::Seeding).await;
     assert_eq!(std::fs::read(dir.path().join("out")).unwrap(), b"data");
-    let quality = app.management().session().await.unwrap().bt_quality;
-    assert_eq!(quality.metadata.verified, 1);
-    assert_eq!(quality.metadata.pending, 0);
-    assert_eq!(quality.direct.delivered, 1);
-    assert_eq!(quality.rates, Default::default());
     let events = serde_json::to_value(log.drain()).unwrap();
     let rows = events.as_array().unwrap();
-    for op in ["metadata", "layout", "first_verified"] {
+    for op in ["metadata", "layout", "peer_connected", "peer_verified"] {
         assert!(rows.iter().any(|e| e["op"] == op), "{op}: {events}");
     }
     for state in ["Empty", "Available"] {

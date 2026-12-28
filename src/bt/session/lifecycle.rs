@@ -54,7 +54,7 @@ impl Cancelled {
     }
 }
 
-/// 只有正文收发或暂停状态切换能刷新空闲时间。两个方向均可能等待本地资源。
+/// 业务请求发出、正文进展和暂停状态切换刷新空闲时间。两个方向均可能等待本地资源。
 pub(in crate::bt) struct Progress {
     last: Mutex<Instant>,
     local: AtomicUsize,

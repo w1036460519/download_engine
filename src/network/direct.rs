@@ -115,7 +115,7 @@ impl<P: Protocol> Connector<P> {
             let retry = main
                 .slot
                 .net
-                .dial_retry()
+                .task_dial_retry(main.slot.source.task)
                 .unwrap_or_else(|| Instant::now() + delay);
             if retry >= until {
                 break attempt;

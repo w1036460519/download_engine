@@ -166,9 +166,6 @@ impl Service {
                 display["lengths"] = value(layout.lengths)?;
             }
         }
-        if detail && let Some(result) = self.tracker_updates.lock().await.get(&id) {
-            display["tracker_update"] = result.clone();
-        }
         if self.unavailable.lock().await.contains(&id) {
             row["state"] = json!("Failed");
             row["failure_kind"] = json!("source");
@@ -241,7 +238,7 @@ impl Service {
     pub(in crate::api) async fn inspect(&self, id: TaskId, display: bool) -> Result<Value, Error> {
         let result = async {
             let task = self.kernel.task_status(id).await?;
-            let mut row = self.detail(task).await?;
+            let mut row = self.detail(task, display).await?;
             if display {
                 let record = self
                     .kernel

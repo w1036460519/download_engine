@@ -2,9 +2,6 @@
 mod activity;
 pub(crate) use activity::Activity;
 mod bucket;
-mod socket;
-pub use socket::{BtTraffic, SocketBytes};
-pub(crate) use socket::{Counted, Meter};
 mod control;
 pub use control::{ControlBudget, ControlUsage};
 mod queue;
@@ -84,19 +81,21 @@ impl Flow {
     }
 }
 
+type ControlQueues = [Mutex<control::Control>; 2];
+
 /// 只有 Engine 创建分配器，各方向和协议共享其句柄。
 #[derive(Clone)]
 pub struct Bandwidth {
-    pub(crate) sockets: Arc<socket::Meters>,
+    pub(crate) activity: Arc<Activity>,
     availability: tokio::sync::watch::Sender<()>,
     body: Arc<Mutex<State>>,
-    control: Arc<[Mutex<control::Control>; 2]>,
+    control: Arc<ControlQueues>,
 }
 
 impl Bandwidth {
     pub(crate) fn new() -> Self {
         Self {
-            sockets: Arc::default(),
+            activity: Arc::default(),
             availability: tokio::sync::watch::channel(()).0,
             body: Arc::default(),
             control: Arc::default(),
@@ -138,6 +137,7 @@ impl Bandwidth {
     pub(crate) fn forget(&self, id: TaskId) {
         let mut state = self.body.lock().unwrap();
         state.priority(id, 0);
+        state.controls.remove(&id);
         for direction in [Direction::Download, Direction::Upload] {
             state.buckets.remove(&Scope::Task(id, direction));
         }
@@ -346,7 +346,7 @@ impl Drop for Ticket<'_> {
         drop(s);
         // 正文结算早于落盘，重复块或校验失败的流量也应更新会话明细。
         if self.used != 0 {
-            self.owner.sockets.activity.task(self.flow.0);
+            self.owner.activity.task(self.flow.0);
         }
     }
 }

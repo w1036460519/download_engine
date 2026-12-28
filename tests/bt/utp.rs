@@ -26,8 +26,7 @@ async fn utp_recovers_missing_and_duplicate_encrypted_payload_without_double_cou
     let (a, b) = (Fixture::new().await, Fixture::new().await);
     let data = mse::content();
     let seed = mse::seed(&a, &data).await;
-    // 准备种子时已通过 TCP 下载，µTP 传输仅核对其后的增量。
-    let initial = a.h.bandwidth().bt_traffic();
+    let handshakes = crate::observe_handshakes();
     let dest = b.task(&data, 16384).await;
     stop_on_completion(&dest, &b.h).await;
     let (server, client) = (bind(&a).await, bind(&b).await);
@@ -91,20 +90,7 @@ async fn utp_recovers_missing_and_duplicate_encrypted_payload_without_double_cou
     );
     assert_eq!((send, recv), (Ok(()), Ok(())));
     let wire_sent = timeout(TIME, proxy).await.unwrap().unwrap();
-    let upload = a.h.bandwidth().bt_traffic();
-    let download = b.h.bandwidth().bt_traffic();
-    assert_eq!(upload.peer_tcp, initial.peer_tcp);
-    assert_eq!(upload.total.sent - initial.total.sent, upload.peer_utp.sent);
-    assert_eq!(
-        upload.total.received - initial.total.received,
-        upload.peer_utp.received
-    );
-    assert_eq!(download.total, download.peer_utp);
-    assert_eq!(upload.body.sent, data.len() as u128);
-    assert_eq!(download.body.received, upload.body.sent);
-    assert_eq!(upload.peer_utp.sent, wire_sent);
-    assert!(wire_sent > upload.body.sent);
-    assert!(download.peer_utp.received > download.body.received);
+    assert!(wire_sent > data.len() as u128);
     assert!(server.retransmissions() > 0 && client.retransmissions() >= 2);
     assert_eq!(fs::read(b.dir.path().join("out")).unwrap(), data);
     let n = data.len() as u128;
@@ -114,7 +100,7 @@ async fn utp_recovers_missing_and_duplicate_encrypted_payload_without_double_cou
     );
     assert_eq!(b.h.bandwidth().usage(Scope::Direction(Down)).transferred, n);
     assert_eq!(a.h.snapshot(seed.id()).await.unwrap().task.uploaded, n);
-    assert!(dest.received_only_via_mse());
+    assert_eq!(handshakes("Rc4"), (1, 1));
     server.shutdown().await;
     client.shutdown().await;
     a.close().await;

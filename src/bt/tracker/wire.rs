@@ -178,8 +178,6 @@ impl Reply {
         Self {
             interval,
             min_interval: None,
-            seeders: None,
-            leechers: None,
             id: None,
             peers: Default::default(),
         }
@@ -250,10 +248,7 @@ impl Reply {
         }
         let interval = d.field(b"interval").and_then(Value::number).map_err(bad)?;
         let mut reply = Self::new(interval);
-        let optional_number = |name: &[u8]| d.get(name)?.number().ok();
-        reply.min_interval = optional_number(b"min interval");
-        reply.seeders = optional_number(b"complete").and_then(|n| n.try_into().ok());
-        reply.leechers = optional_number(b"incomplete").and_then(|n| n.try_into().ok());
+        reply.min_interval = d.get(b"min interval").and_then(|v| v.number().ok());
         if let Some(id) = d.get(b"tracker id") {
             let raw = id.bytes().map_err(bad)?;
             if raw.len() > 256 {

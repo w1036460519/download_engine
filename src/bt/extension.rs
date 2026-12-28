@@ -136,9 +136,12 @@ impl Extensions {
             self.encrypted = e.number().map_err(|_| Wire)? == 1;
         }
         if hello.get(b"metadata_size").is_some() {
-            let size = number(&hello, b"metadata_size").map_err(|_| Wire)?;
-            if !(1..=bencode::MAX_BYTES).contains(&size) || self.size.is_some_and(|n| n != size) {
+            let size = number(&hello, b"metadata_size").map_err(|_| BtError::MetadataSize)?;
+            if self.size.is_some_and(|n| n != size) {
                 return Err(Wire);
+            }
+            if !(1..=bencode::MAX_BYTES).contains(&size) {
+                return Err(BtError::MetadataSize);
             }
             self.size = Some(size);
         }

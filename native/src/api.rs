@@ -30,7 +30,6 @@ pub struct Logs {
 pub struct Service {
     pub events: tokio::sync::watch::Receiver<()>,
     changes: Arc<Mutex<changes::Changes>>,
-    tracker_updates: Mutex<HashMap<TaskId, Value>>,
     unavailable: Arc<Mutex<HashSet<TaskId>>>,
     /// 同一服务上查询丢失的添加回执前，等待在途添加退出。
     adding: Arc<Mutex<()>>,
@@ -73,7 +72,7 @@ fn receipt(r: Receipt) -> Result<Value, Error> {
 impl Service {
     pub async fn open(settings: Settings, logs: Logs) -> Result<Self, i32> {
         let sources = Sources::new(&settings)?;
-        let mut kernel = Runtime::open_trial(settings.runtime()?, &settings.document_path)
+        let mut kernel = Runtime::open_task_scoped(settings.runtime()?, &settings.document_path)
             .await
             .map_err(|_| -5)?;
         if settings.start_offline {
@@ -84,7 +83,6 @@ impl Service {
         let service = Self {
             events: changes.subscribe(kernel.io_events()),
             changes: Arc::new(Mutex::new(changes)),
-            tracker_updates: Mutex::default(),
             unavailable: Arc::default(),
             adding: Arc::default(),
             inbound,
@@ -107,9 +105,6 @@ impl Service {
         torrent: Vec<u8>,
         remote: bool,
     ) -> Value {
-        if remote && path == "/bt/peers" {
-            return json!({"code":4,"msg":"local only","data":null});
-        }
         let mut response = match self.dispatch(method, path, body, torrent).await {
             Ok(data) => json!({"code":0,"msg":"","data":data}),
             Err(error) => json!({"code":match error{Error::InvalidInput=>3,Error::Closed=>1,_=>5},
@@ -118,21 +113,6 @@ impl Service {
         // 异步写盘故障也随下一次已鉴权的请求送到宿主。诊断不影响业务结果。
         if remote {
             return response;
-        }
-        // 仅为本机统计补充站点地址，远程接口仍只返回编号。Hybrid 两行共用编号。
-        if path == "/bt/trackers"
-            && let Some(rows) = response["data"].as_array_mut()
-            && !rows.is_empty()
-            && let Ok(task) = decode::<Task>(body)
-            && let Ok(endpoints) = self.kernel.bt_tracker_endpoints(task.task_id).await
-        {
-            for row in rows {
-                if let Some(index) = row["index"].as_u64().and_then(|n| n.checked_sub(1))
-                    && let Some(endpoint) = endpoints.get(index as usize)
-                {
-                    row["endpoint"] = json!(endpoint);
-                }
-            }
         }
         let events = self.logs.storage.drain();
         if !events.is_empty() {
@@ -310,14 +290,6 @@ impl Service {
                 self.update_trackers(req.task_id, req.urls, req.announce_after_complete)
                     .await
             }
-            ("POST", "/bt/peers") => {
-                value(self.kernel.bt_peers(decode::<Task>(body)?.task_id).await?)
-            }
-            ("POST", "/bt/trackers") => value(
-                self.kernel
-                    .bt_trackers(decode::<Task>(body)?.task_id)
-                    .await?,
-            ),
             ("POST", "/bt/outputs") => value(m.bt_outputs(decode::<Task>(body)?.task_id).await?),
             ("POST", "/config/get") => self.config_get(body).await,
             ("POST", "/config/set") => self.config_set(body).await,

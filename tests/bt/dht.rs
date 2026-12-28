@@ -97,6 +97,7 @@ pub(super) async fn transfer_via(
     assert_eq!(candidate.address(), source);
     assert_eq!(b.h.active().await.unwrap().downloads, 0);
     assert_eq!(b.h.bandwidth().usage(Scope::Direction(Down)).transferred, 0);
+    let handshakes = crate::observe_handshakes();
     let serve = || async {
         let (s, _) = timeout(TIME, listener.accept()).await.unwrap().unwrap();
         seed.accept(s, mse::required(), Instant::now() + TIME)
@@ -121,16 +122,15 @@ pub(super) async fn transfer_via(
     let ((), done) = tokio::join!(serve(), peers[0].connect(cfg, Instant::now() + TIME));
     done.unwrap();
     assert_eq!(fs::read(b.dir.path().join("out")).unwrap(), data);
-    assert_eq!(b.h.bt_handshakes().outgoing.mse_rc4, 2);
-    let traffic = b.h.bandwidth().bt_traffic();
-    assert!(traffic.dht.received > 0 && traffic.dht.sent > 0);
-    assert!(traffic.peer_tcp.received > data.len() as u128 && traffic.peer_tcp.sent > 0);
-    assert_eq!(traffic.body.received, data.len() as u128);
+    assert_eq!(handshakes("Rc4"), (2, 2));
     assert_eq!(
-        traffic.total.received,
-        traffic.dht.received + traffic.peer_tcp.received
+        b.h.bandwidth()
+            .usage(download_kernel::Scope::Direction(
+                download_kernel::Direction::Download
+            ))
+            .transferred,
+        data.len() as u128
     );
-    assert_eq!(traffic.total.sent, traffic.dht.sent + traffic.peer_tcp.sent);
     assert_eq!(
         session.next(Instant::now() + TIME).await.err(),
         Some(Failure::Closed)

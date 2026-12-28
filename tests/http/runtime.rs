@@ -192,17 +192,17 @@ async fn io_events_report_connection_body_and_release_without_polling() {
     // 仅发送响应头。建立物理连接即可收到详情变更，尚无正文或写盘进度。
     exchange(&mut peer, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n").await;
     timeout(TIME, io.changed()).await.unwrap().unwrap();
-    assert_eq!(app.take_io_changes().0, Some(HashSet::from([id])));
+    assert_eq!(app.take_io_changes(), Some(HashSet::from([id])));
     assert_eq!(app.management().connections(id).await.unwrap().len(), 1);
     assert_eq!(app.task_transferred(id, Down), 0);
     peer.write_all(b"abcd").await.unwrap();
     timeout(TIME, io.changed()).await.unwrap().unwrap();
-    assert_eq!(app.take_io_changes().0, Some(HashSet::from([id])));
+    assert_eq!(app.take_io_changes(), Some(HashSet::from([id])));
     assert_eq!(app.task_transferred(id, Down), 4);
     // 保持余下正文未发送，暂停后连接释放且已结算流量不变。
     apply(&app, Command::Pause(Target::Task(id))).await;
     timeout(TIME, io.changed()).await.unwrap().unwrap();
-    assert_eq!(app.take_io_changes().0, Some(HashSet::from([id])));
+    assert_eq!(app.take_io_changes(), Some(HashSet::from([id])));
     assert_eq!(app.task_transferred(id, Down), 4);
     assert!(app.management().connections(id).await.unwrap().is_empty());
     assert!(!io.has_changed().unwrap());

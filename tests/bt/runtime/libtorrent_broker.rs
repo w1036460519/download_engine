@@ -55,12 +55,7 @@ async fn libtorrent_broker_connects_two_rust_peers_before_any_payload() {
         .unwrap();
     reply(&ta, &response(&compact(endpoint_b))).await;
     tokio::join!(connected(&a, 2), connected(&c, 2));
-    let a_stat = a.management().session().await.unwrap();
-    let c_stat = c.management().session().await.unwrap();
-    assert_eq!(a_stat.bt_traffic.body.received, 0);
-    assert_eq!(a_stat.bt_quality.requests.accepted, 1);
-    assert_eq!(a_stat.bt_quality.initiator.connected, 1);
-    assert_eq!(c_stat.bt_quality.target.connected, 1);
+    assert_eq!(a.task_transferred(downloader.id(), Down), 0);
     drop(broker);
     let hash = tracker::torrent(&[endpoint(&tc)], false).info_hash();
     let mut seeder = TcpStream::connect(seeder_port).await.unwrap();
@@ -77,9 +72,7 @@ async fn libtorrent_broker_connects_two_rust_peers_before_any_payload() {
     wait(&mut uploader, BtState::Seeding).await;
     wait(&mut downloader, BtState::Seeding).await;
     assert_eq!(fs::read(da.path().join("out")).unwrap(), b"data");
-    let stats = a.management().session().await.unwrap();
-    assert_eq!(stats.bt_quality.initiator.delivered, 1);
-    assert_eq!(stats.bt_traffic.body.received, 4);
+    assert_eq!(a.task_transferred(downloader.id(), Down), 4);
     for app in [a, c] {
         app.set_online(false).await.unwrap();
         assert_eq!(

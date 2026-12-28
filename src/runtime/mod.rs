@@ -150,8 +150,34 @@ pub struct Runtime {
 
 impl Runtime {
     pub async fn open_trial(config: Config, app_data: impl Into<PathBuf>) -> Result<Self, Error> {
+        Self::open(config, app_data, false).await
+    }
+
+    /// 宿主应用按任务分配连接、拨号和双向传输窗口。共享服务仍保留自身的保护。
+    pub async fn open_task_scoped(
+        config: Config,
+        app_data: impl Into<PathBuf>,
+    ) -> Result<Self, Error> {
+        Self::open(config, app_data, true).await
+    }
+
+    async fn open(
+        mut config: Config,
+        app_data: impl Into<PathBuf>,
+        task_scoped: bool,
+    ) -> Result<Self, Error> {
         config.retry.validate()?;
+        if task_scoped {
+            config.network.connections = usize::MAX;
+            config.network.per_ip = usize::MAX;
+            config.network.per_origin = usize::MAX;
+            config.network.dialing = usize::MAX;
+        }
         let (handle, worker) = EngineHandle::open_trial(config.controller, app_data).await?;
+        if task_scoped {
+            let slots = handle.management().session().await?.slots.downloads;
+            handle.network().scope_by_task(slots);
+        }
         if let Err(error) = config.configure(&handle) {
             let _ = handle.shutdown().await;
             let _ = worker.await;
@@ -182,17 +208,19 @@ impl Runtime {
     }
 
     /// 宿主维护一个实例级事件流。监听后先调用 take_io_changes 建立初始统计。
-    /// 通知涵盖连接、正文结算和共享 BT 套接字，不触发任务调度。
+    /// 通知涵盖任务连接和正文结算，不触发任务调度。
     pub fn io_events(&self) -> watch::Receiver<()> {
-        self.handle.bandwidth().sockets.activity.subscribe()
+        self.handle.bandwidth().activity.subscribe()
     }
 
     /// 原生管理层串行消费一次后按各客户端游标转发。None 表示未读任务过多，须重建快照。
-    /// 纯共享套接字变化只返回会话统计及空集合，不要求刷新任意任务。
-    pub fn take_io_changes(&self) -> (Option<std::collections::HashSet<TaskId>>, crate::BtTraffic) {
-        let bw = self.handle.bandwidth();
-        let ids = bw.sockets.activity.take();
-        (ids, bw.bt_traffic())
+    pub fn take_io_changes(&self) -> Option<std::collections::HashSet<TaskId>> {
+        self.handle.bandwidth().activity.take()
+    }
+
+    /// 已完成或没有活动流的任务返回零，不构建连接明细。
+    pub fn task_connection_count(&self, id: TaskId) -> usize {
+        self.handle.network().connection_count(id)
     }
 
     /// 只读本次运行中指定任务按方向结算的正文流量。复用限速器统计，不包含控制报文。
@@ -380,9 +408,7 @@ impl Runtime {
         self.stop_listeners.cancel();
         while self.listeners.join_next().await.is_some() {}
         drop(self.requests);
-        let result = self.owner.await.map_err(|_| Error::Closed)?;
-        crate::bt::bt_log!("traffic.final {:?}", self.handle.bandwidth().bt_traffic());
-        result
+        self.owner.await.map_err(|_| Error::Closed)?
     }
 }
 

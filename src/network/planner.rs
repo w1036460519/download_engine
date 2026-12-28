@@ -321,7 +321,7 @@ impl State {
                 // 复用现有 Server 会话，Peer 的实际 IP 在 inbound 时才可知。
                 self.debit_dial()?;
             } else {
-                self.debit(addr, None)?;
+                self.debit_task(src.task, addr, None)?;
             }
             Some(addr)
         } else {
@@ -454,7 +454,8 @@ impl Attempt {
             if s.probes() >= s.limits()?.probes {
                 return Err(NetworkError::Capacity);
             }
-            s.debit(route.address, Some(self.id))?;
+            let task = s.pending[&self.id].source.task;
+            s.debit_task(task, route.address, Some(self.id))?;
             s.pending
                 .get_mut(&self.id)
                 .ok_or(NetworkError::Stale)?

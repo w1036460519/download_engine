@@ -76,7 +76,14 @@ pub(super) struct Grant {
 impl Drop for Grant {
     fn drop(&mut self) {
         let mut state = self.net.inner.lock().unwrap();
-        if state.streams.remove(&self.id).is_some_and(|u| u.visible()) {
+        let departed = state.streams.remove(&self.id);
+        let incoming = state.quotas.is_some()
+            && departed
+                .as_ref()
+                .and_then(|u| u.connection)
+                .and_then(|id| state.live.get(&id))
+                .is_some_and(|c| c.incoming);
+        if departed.is_some_and(|u| u.visible()) {
             state.activity.task(self.source.task);
         }
         // 换网、撤权或关闭时来源表可能已先行清空。
@@ -89,6 +96,9 @@ impl Drop for Grant {
         state.reap();
         drop(state);
         self.net.changed.notify_one();
+        if incoming {
+            self.net.wake_discovery();
+        }
     }
 }
 impl ChannelLease {
@@ -310,6 +320,15 @@ impl Incoming {
         if let Some(id) = u.connection {
             return Ok(id);
         }
+        if channel.direction == Direction::Download
+            && let Some(q) = &s.quotas
+            && !q
+                .running
+                .iter()
+                .any(|(id, _, stop)| *id == source.task && !stop.is_cancelled())
+        {
+            return Err(NetworkError::Capacity);
+        }
         let pending = u.attempt;
         s.check_task(source.task, pending, None, source.protocol == Protocol::Bt)?;
         let a = s.incoming.remove(&self.id).ok_or(NetworkError::Stale)?;
@@ -445,12 +464,18 @@ impl Network {
         } else {
             s.remaining_reserve(l, true)
         };
-        if callback.is_none() && l.per_ip > 0 {
+        if s.quotas.is_none() && callback.is_none() && l.per_ip > 0 {
             let capacity = s.ordinary_capacity(l);
             let ip = (s.address_count(address.ip(), None) >= l.per_ip).then_some(address.ip());
             s.release_paused(capacity, ip, Some(l.inbound - reserved));
         }
-        if s.inbound_count() >= l.inbound - reserved
+        // 未识别任务前限制并发握手。已识别的入站连接只占所属任务的 Peer 配额。
+        let incoming = if s.quotas.is_some() {
+            s.incoming.len()
+        } else {
+            s.inbound_count()
+        };
+        if incoming >= l.inbound - reserved
             || (callback.is_none() && s.total() >= s.ordinary_capacity(l))
             || s.address_count(address.ip(), callback) >= l.per_ip
         {

@@ -67,6 +67,34 @@ fn parts_path(f: &Fixture, index: u32) -> std::path::PathBuf {
     task.join(index.to_string())
 }
 
+// 集成测试在当前线程内从事件核对实际握手方式。生产引擎不保留握手计数。
+fn observe_handshakes() -> impl Fn(&str) -> (u32, u32) {
+    let log = download_kernel::diagnostics::TransferLog::default();
+    log.attach_worker();
+    move |mode| {
+        let mut counts = (0, 0);
+        for event in log.drain() {
+            let row = serde_json::to_value(event).unwrap();
+            if row["op"] != "peer_connected" {
+                continue;
+            }
+            let fields = row["detail"].as_str().unwrap();
+            if fields
+                .split_whitespace()
+                .any(|field| field.strip_prefix("mode=") == Some(mode))
+            {
+                let n = row["count"].as_u64().unwrap() as u32;
+                if fields.contains("incoming=true") {
+                    counts.0 += n;
+                } else {
+                    counts.1 += n;
+                }
+            }
+        }
+        counts
+    }
+}
+
 struct Fixture {
     dir: TempDir,
     h: EngineHandle,

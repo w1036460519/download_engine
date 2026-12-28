@@ -165,10 +165,7 @@ impl Channel {
             delta.added.len(),
             delta.dropped.len()
         );
-        let added = self.core.book.lock().unwrap().apply(self.id, delta, limit);
-        if added > 0 {
-            self.core.quality.record(|s| s.pex_added += added as u64);
-        }
+        self.core.book.lock().unwrap().apply(self.id, delta, limit);
         self.core.changed.send_replace(());
         Ok(())
     }

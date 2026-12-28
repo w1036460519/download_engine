@@ -169,6 +169,7 @@ async fn hybrid_keeps_plain_v1_and_upgraded_v2_contacts_and_grants_separate() {
 
 #[tokio::test]
 async fn a_single_reporter_cannot_fill_the_table_or_repeat_a_public_ip_on_other_ports() {
+    let handshakes = crate::observe_handshakes();
     let f = Fixture::new().await;
     let task = f.task(b"data", 4).await;
     let session = Session::new(
@@ -200,7 +201,7 @@ async fn a_single_reporter_cannot_fill_the_table_or_repeat_a_public_ip_on_other_
             .len(),
         4
     );
-    assert_eq!(f.h.bt_handshakes().outgoing.plain, 1);
+    assert_eq!(handshakes("Plain").1, 1);
     drop(s);
     job.await.unwrap().unwrap();
     f.close().await;

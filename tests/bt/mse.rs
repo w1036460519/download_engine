@@ -1,6 +1,6 @@
 //! 同一任务可并存普通与 MSE 对端，不能串用握手状态或改变带宽及分享计量。
 use super::*;
-use download_kernel::bt::{Encryption, ModeCounts, Payload, Policy};
+use download_kernel::bt::{Encryption, Payload, Policy};
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[path = "../interop/reference.rs"]
@@ -48,13 +48,8 @@ pub(super) async fn fill_seed(task: Task, data: &[u8]) -> Task {
     task
 }
 
-fn counts(mode: u8) -> ModeCounts {
-    ModeCounts {
-        plain: u64::from(mode == 0),
-        mse_plaintext: u64::from(mode == 1),
-        mse_rc4: u64::from(mode == 2),
-        incomplete: 0,
-    }
+fn mode_name(mode: u8) -> &'static str {
+    ["Plain", "Header", "Rc4"][mode as usize]
 }
 
 #[tokio::test]
@@ -70,12 +65,10 @@ async fn both_directions_classify_once_and_only_count_real_bytes() {
         let b = Fixture::new().await;
         let source = seed(&a, &data).await;
         let dest = b.task(&data, BLOCK).await;
+        let handshakes = crate::observe_handshakes();
         let cfg = settings(policy, payload, true);
         transfer_with(&source, &dest, &b.h, cfg, cfg, None).await;
-        assert_eq!(a.h.bt_handshakes().incoming, counts(mode));
-        assert_eq!(b.h.bt_handshakes().outgoing, counts(mode));
-        assert_eq!(dest.received_only_via_mse(), mode != 0);
-        assert!(!source.received_only_via_mse());
+        assert_eq!(handshakes(mode_name(mode)), (1, 1));
         assert_eq!(fs::read(b.dir.path().join("out")).unwrap(), data);
         let n = data.len() as u128;
         assert_eq!(
@@ -137,13 +130,7 @@ async fn mse_timeout_or_disconnect_retries_plaintext_once_on_a_fresh_connection(
         assert_eq!(read(&mut peer).await, [3]);
         drop(peer);
         job.await.unwrap().unwrap();
-        assert_eq!(
-            f.h.bt_handshakes().outgoing,
-            ModeCounts {
-                incomplete: 1,
-                ..counts(0)
-            }
-        );
+        assert_eq!(f.h.network().usage().dialing, 0);
         assert_eq!(fs::read(f.dir.path().join("out")).unwrap(), b"abcd");
         f.close().await;
     }
@@ -166,13 +153,7 @@ async fn plain_first_can_retry_mse_but_never_creates_a_third_socket() {
         _ = l.accept() => panic!("同一来源发起了第三次握手"),
         result = job => assert!(result.unwrap().is_err()),
     }
-    assert_eq!(
-        f.h.bt_handshakes().outgoing,
-        ModeCounts {
-            incomplete: 2,
-            ..Default::default()
-        }
-    );
+    assert_eq!(f.h.network().usage().dialing, 0);
     f.close().await;
 }
 
@@ -197,12 +178,7 @@ async fn forced_and_disabled_modes_refuse_incompatible_inbound_and_never_retry_o
             result = job => assert!(result.unwrap().is_err()),
         }
     }
-    let counts = ModeCounts {
-        incomplete: 2,
-        ..Default::default()
-    };
-    assert_eq!(f.h.bt_handshakes().outgoing, counts);
-    assert_eq!(f.h.bt_handshakes().incoming, counts);
+    assert_eq!(f.h.network().usage().connected, 0);
     f.close().await;
 }
 
@@ -228,7 +204,7 @@ async fn invalid_public_key_or_peer_id_cannot_trigger_fallback() {
             result = job => assert!(result.unwrap().is_err()),
         }
     }
-    assert_eq!(f.h.bt_handshakes().outgoing.incomplete, 2);
+    assert_eq!(f.h.network().usage().connected, 0);
     f.close().await;
 }
 
@@ -270,13 +246,13 @@ async fn fallback_respects_dial_rate_and_pause_cancels_handshake() {
             assert_eq!(result, Err(BtError::Network(NetworkError::Capacity)));
         }
         timeout(TIME, async {
-            while f.h.bt_handshakes().outgoing.incomplete == 0 {
+            while f.h.network().usage().occupied != 0 {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(f.h.bt_handshakes().outgoing.incomplete, 1);
+        assert_eq!(f.h.network().usage().dialing, 0);
         f.close().await;
     }
 }
@@ -298,6 +274,7 @@ async fn encrypted_body_waits_for_shared_tokens_and_resumes_on_hot_change() {
             burst: 1.try_into().unwrap(),
         },
     );
+    let handshakes = crate::observe_handshakes();
     let release = async {
         timeout(TIME, async {
             while bw.waiting(scope) == 0 {
@@ -306,7 +283,7 @@ async fn encrypted_body_waits_for_shared_tokens_and_resumes_on_hot_change() {
         })
         .await
         .unwrap();
-        assert_eq!(a.h.bt_handshakes().incoming.mse_rc4, 1);
+        assert_eq!(handshakes("Rc4"), (1, 1));
         assert!(bw.usage(scope).transferred < BLOCK as u128);
         bw.set_limit(scope, Limit::Unlimited);
     };
@@ -356,6 +333,6 @@ async fn local_control_budget_timeout_never_opens_a_fallback_socket() {
     }
     assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     assert_eq!(bw.control_usage(Upload).waiting, 0);
-    assert_eq!(f.h.bt_handshakes().outgoing.incomplete, 1);
+    assert_eq!(f.h.network().usage().dialing, 0);
     f.close().await;
 }

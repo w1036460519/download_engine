@@ -5,7 +5,7 @@ use download_kernel::{
     Error, Protocol,
     bt::{
         Swarm,
-        tracker::{Client, Event, Failure, Reachability, Report, Session, statuses},
+        tracker::{Client, Event, Failure, Report, Session},
     },
 };
 use std::sync::Arc;
@@ -96,7 +96,7 @@ async fn empty_public_magnet_sites_respect_each_interval_and_do_not_spin() {
         .unwrap()
         .public_magnet(&task, Swarm::V1)
         .unwrap();
-    check_independent_sites(&f, task.id(), session, a, b).await;
+    check_independent_sites(&f, session, a, b).await;
     f.close().await;
 }
 
@@ -104,34 +104,34 @@ async fn empty_public_magnet_sites_respect_each_interval_and_do_not_spin() {
 async fn public_torrent_announce_list_refreshes_each_site_like_a_magnet() {
     let f = Fixture::new().await;
     let (a, b) = (server().await, server().await);
-    let (task, session) = setup(&f, &[endpoint(&a), endpoint(&b)], false).await;
-    check_independent_sites(&f, task.id(), session, a, b).await;
+    let (_task, session) = setup(&f, &[endpoint(&a), endpoint(&b)], false).await;
+    check_independent_sites(&f, session, a, b).await;
     f.close().await;
 }
 
 async fn check_independent_sites(
     f: &Fixture,
-    id: download_kernel::TaskId,
     mut session: Session,
     a: TcpListener,
     b: TcpListener,
 ) {
     let long = dict(&[(b"interval", int(600)), (b"peers", bytes(&[]))]);
-    let states = || {
-        statuses(&f.h, id)
-            .into_iter()
-            .map(|s| s.state)
-            .collect::<Vec<_>>()
+    let events = download_kernel::diagnostics::TransferLog::default();
+    events.attach_worker();
+    let check = |state: &str| {
+        assert!(events.drain().into_iter().any(|event| {
+            let row = serde_json::to_value(event).unwrap();
+            row["op"] == "tracker" && row["detail"].as_str().unwrap().contains(state)
+        }));
     };
-    assert_eq!(states(), [Reachability::Unchecked; 2]);
     let (first, _) = announce(&a, &mut session, &long).await;
-    assert_eq!(states(), [Reachability::Empty, Reachability::Unchecked]);
+    check("state=Empty");
     assert!(first.peers.is_empty());
     assert!(first.next.unwrap() <= Instant::now());
     // 未通过地址策略的对端也不算可用候选。
     let (second, _) = announce(&b, &mut session, &response(&[192, 0, 2, 1, 0, 80])).await;
     assert!(second.peers.is_empty());
-    assert_eq!(states(), [Reachability::Empty, Reachability::Filtered]);
+    check("state=Filtered");
     assert!(second.next.unwrap() > Instant::now() + Duration::from_secs(55));
     assert!(matches!(
         session
@@ -149,16 +149,11 @@ async fn check_independent_sites(
     assert_eq!(next.event, Event::Regular);
     assert!(!head.contains("event=started"));
     assert_eq!(next.peers.len(), 1);
-    assert_eq!(states(), [Reachability::Empty, Reachability::Available]);
-    let last = statuses(&f.h, id)[1];
-    assert_eq!((last.index, last.swarm, last.peers), (2, Swarm::V1, 1));
-    assert!(last.elapsed_ms.is_some());
+    check("state=Available");
     f.h.network().network_changed().unwrap();
-    assert!(states().is_empty());
     announce(&a, &mut session, &long).await;
-    assert_eq!(states(), [Reachability::Empty, Reachability::Unchecked]);
+    check("state=Empty");
     drop(session);
-    assert!(states().is_empty());
 }
 
 #[tokio::test]
@@ -188,7 +183,6 @@ async fn parallel_magnet_merges_sources_without_reannouncing_or_extending_grants
     );
     r.unwrap();
     // 第二站已并发请求，不需要等待第一个站点的补源定时器。
-    assert!(statuses(&f.h, task.id())[1].in_flight);
     let second = response(&compact(b.local_addr().unwrap()));
     let (r, head) = tokio::join!(
         discovery.next(source, Instant::now() + TIME),
@@ -210,18 +204,17 @@ async fn parallel_magnet_merges_sources_without_reannouncing_or_extending_grants
 async fn failed_tracker_records_backoff_then_recovers_without_logging_secrets() {
     let f = Fixture::new().await;
     let l = server().await;
-    let (task, mut session) = setup(&f, &[endpoint(&l)], false).await;
+    let (_task, mut session) = setup(&f, &[endpoint(&l)], false).await;
+    let events = download_kernel::diagnostics::TransferLog::default();
+    events.attach_worker();
     let attempt = session.next(Instant::now() + TIME);
     let (result, _) = tokio::join!(attempt, reply(&l, b"d14:failure reason6:secrete"));
     assert!(matches!(result, Err(Failure::Rejected)));
-    let report = statuses(&f.h, task.id());
-    assert_eq!(report[0].state, Reachability::Rejected);
-    let data = serde_json::to_string(&report).unwrap();
-    // 检查实际的站点路径，避免与公开的 last_announce_at 时间字段混淆。
+    let data = serde_json::to_string(&events.drain()).unwrap();
+    assert!(data.contains("state=Rejected"));
     for secret in ["pass", "secret", "127.0.0.1", "/announce"] {
         assert!(!data.contains(secret));
     }
-    assert_eq!(report[0].consecutive_failures, 1);
     // 旧版首次失败只等 15 秒。新策略到 30 秒之前没有新的请求。
     jump(16).await;
     assert!(matches!(
@@ -230,12 +223,14 @@ async fn failed_tracker_records_backoff_then_recovers_without_logging_secrets() 
             .await,
         Err(Failure::Timeout)
     ));
-    assert_eq!(statuses(&f.h, task.id()), report);
+    assert!(events.drain().is_empty());
     jump(15).await;
     announce(&l, &mut session, &response(&[])).await;
-    let recovered = statuses(&f.h, task.id())[0];
-    assert_eq!(recovered.state, Reachability::Empty);
-    assert_eq!(recovered.consecutive_failures, 0);
+    assert!(
+        serde_json::to_string(&events.drain())
+            .unwrap()
+            .contains("state=Empty")
+    );
     f.close().await;
 }
 
@@ -457,7 +452,6 @@ async fn proxy_and_denied_ip_prevent_tracker_requests_before_socket_creation() {
         session.next(Instant::now() + TIME).await.err(),
         Some(Failure::Untrusted)
     );
-    assert_eq!(statuses(&f.h, t.id())[0].last_announce_at, None);
     assert_eq!(f.h.network().usage().recent_dials, 0);
     assert_eq!(
         f.h.bandwidth().control_usage(Upload).messages.transferred,
@@ -501,6 +495,7 @@ async fn hybrid_announces_each_hash_independently_but_private_has_one_active_tra
             assert!(matches!(modern, Err(Failure::Busy)));
         } else {
             let mut modern = modern.unwrap();
+            let mut deadlines = vec![];
             for (session, hash, interval) in [
                 (&mut legacy, Sha1::digest(&info).to_vec(), 120),
                 (&mut modern, digest(&info)[..20].to_vec(), 600),
@@ -508,6 +503,7 @@ async fn hybrid_announces_each_hash_independently_but_private_has_one_active_tra
                 let body = dict(&[(b"interval", int(interval)), (b"peers", bytes(&[]))]);
                 let (report, request) = announce(&l, session, &body).await;
                 assert_eq!(report.event, Event::Started);
+                deadlines.push(report.next.unwrap());
                 let raw = request
                     .split("info_hash=")
                     .nth(1)
@@ -521,11 +517,7 @@ async fn hybrid_announces_each_hash_independently_but_private_has_one_active_tra
                 );
             }
             // 两次响应来自同一个 URL，第二个 InfoHash 的期限不能覆盖第一个。
-            let rows = statuses(&f.h, task.id());
-            assert_eq!(rows.len(), 2);
-            assert_eq!((rows[0].swarm, rows[0].interval), (Swarm::V1, Some(120)));
-            assert_eq!((rows[1].swarm, rows[1].interval), (Swarm::V2, Some(600)));
-            assert!(rows[0].next_at_ms.unwrap() < rows[1].next_at_ms.unwrap());
+            assert!(deadlines[0] < deadlines[1]);
         }
         f.close().await;
     }
@@ -718,17 +710,15 @@ async fn public_tracker_window_keeps_sliding_after_finding_peers() {
         .public_magnet(&task, Swarm::V1)
         .unwrap();
     let mut requests = vec![];
-    let mut sent = 0usize;
-    let mut received = 0usize;
+    let mut paths = std::collections::HashSet::new();
     for batch in 0..36 {
         let body = response(&[127, 0, 0, 1, 32, batch as u8]);
-        let size =
-            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).len() + body.len();
         let (result, ()) = tokio::join!(session.next(Instant::now() + TIME), async {
             let target = (36 - batch).min(20);
             while requests.len() < target {
                 let (mut socket, _) = timeout(TIME, listener.accept()).await.unwrap().unwrap();
-                sent += head(&mut socket).await.len();
+                let request = head(&mut socket).await;
+                assert!(paths.insert(request.split('?').next().unwrap().to_owned()));
                 requests.push(socket);
             }
             if batch < 3 {
@@ -740,25 +730,12 @@ async fn public_tracker_window_keeps_sliding_after_finding_peers() {
                 );
             }
             write_reply(&mut requests.pop().unwrap(), &body).await;
-            received += size;
         });
-        assert_eq!(result.unwrap().event, Event::Started);
+        let report = result.unwrap();
+        assert_eq!(report.event, Event::Started);
+        assert_eq!(report.peers.len(), 1);
     }
-    let sites = statuses(&f.h, task.id());
-    assert_eq!(sites.len(), 36);
-    assert!(
-        sites
-            .iter()
-            .all(|s| s.successes == 1 && s.peers_accepted == 1 && !s.in_flight)
-    );
-    assert_eq!(
-        sites.iter().map(|s| s.traffic.sent).sum::<u128>(),
-        sent as u128
-    );
-    assert_eq!(
-        sites.iter().map(|s| s.traffic.received).sum::<u128>(),
-        received as u128
-    );
+    assert_eq!(paths.len(), 36);
     assert_eq!(f.h.network().usage().discoveries, 0);
     f.close().await;
 }

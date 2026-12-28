@@ -1,8 +1,7 @@
 //! 同一个地址在 v1、v2 下有不同的连接历史。历史只参与排序和退避，不能提供拨号授权。
 use super::{Swarm, wall_ms};
 use crate::{
-    backoff::{BT_TRANSPORT, BT_VALIDATION},
-    bt::discovery::{Activity, Source},
+    backoff::{BT_TRANSPORT, metadata_size_delay},
     network::address_ok,
 };
 use serde::{Deserialize, Serialize};
@@ -10,7 +9,6 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
-    sync::{Weak, atomic::Ordering},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -19,34 +17,20 @@ use tokio::time::Instant;
 const MAX_HISTORY: usize = 512;
 pub(crate) type PeerKey = (Swarm, SocketAddr);
 
-/// 各来源可同时命中同一个地址。来源标签没有时限、连接标识和引荐信息。
 #[derive(Default, Clone, Copy, Serialize, Deserialize)]
-struct Sources {
-    explicit: bool,
-    tracker: bool,
-    dht: bool,
-    pex: bool,
-}
-
-#[derive(Default, Clone, Copy, Serialize, Deserialize)]
-pub(crate) struct PeerStats {
-    sources: Sources,
+pub(crate) struct PeerTiming {
     /// 最近一次调度拨号的时间。排队中和从未调度的候选为空。
     pub last_attempt_at_ms: Option<u64>,
-    /// 已经交付有效元数据或校验片的连接数，每条连接只计一次。
-    pub successes: u64,
-    /// 仅累计远端错误，不包含本地暂停、限流和名额不足。
-    pub failures: u64,
     /// 远端错误的冷却截止时间。运行时的本地容量限制不跨进程保留。
     pub next_at_ms: Option<u64>,
 }
 
-/// 协议快照只写入统计值，运行时的 Instant 和一次性邀请机会没有序列化入口。
+/// 协议快照只写入调度所需的时间和失败次数，运行时的 Instant 和一次性邀请机会没有序列化入口。
 #[derive(Serialize, Deserialize)]
 struct History {
     swarm: Swarm,
     #[serde(flatten)]
-    stats: PeerStats,
+    timing: PeerTiming,
     transport_failures: u8,
     validation_failures: u8,
 }
@@ -61,153 +45,41 @@ pub(in crate::bt) struct PeerEndpoint {
 pub(crate) struct Retry {
     /// 依次为连续传输失败和校验失败，与 peer.retry 日志顺序一致。
     pub failures: [u8; 2],
-    pub stats: PeerStats,
+    pub timing: PeerTiming,
     pub until: Option<Instant>,
     /// 普通拨号失败时可以响应一次新的 CONNECT。重启不能重放。
     pub direct_backoff: bool,
-}
-
-impl Retry {
-    pub fn observe(&mut self, origins: impl Iterator<Item = Source>) {
-        for origin in origins {
-            let tag = match origin {
-                Source::Explicit(_) => &mut self.stats.sources.explicit,
-                Source::Tracker(_) => &mut self.stats.sources.tracker,
-                Source::Dht(_) => &mut self.stats.sources.dht,
-                Source::Pex => &mut self.stats.sources.pex,
-            };
-            *tag = true;
-        }
-    }
 }
 
 /// 调度器和任务恢复快照共用这一份记录。候选、授权和在途连接始终留在当前发现会话。
 #[derive(Default)]
 pub(crate) struct PeerPool {
     pub retry: HashMap<PeerKey, Retry>,
-    // 仅供本机查询，不持有连接、不写入恢复记录。
-    pub active: HashMap<PeerKey, Weak<Activity>>,
     /// 本轮已提供有效元数据的地址在首次正文拨号时优先。
     pub preferred: Option<PeerKey>,
     /// 仅在到期通告因本地容量被推迟时，给其下一次重试留一个短窗口。不持有网络许可。
     pub tracker_retry_until: Option<Instant>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct PeerStatus {
-    endpoint: SocketAddr,
-    swarm: Swarm,
-    state: &'static str,
-    #[serde(flatten)]
-    stats: PeerStats,
-    transport_failures: u8,
-    validation_failures: u8,
-}
-
 impl History {
-    fn bounded_stats(&self, wall: u64) -> PeerStats {
-        let mut stats = self.stats;
-        if let Some(at) = stats.next_at_ms.as_mut() {
+    fn bounded_timing(&self, wall: u64) -> PeerTiming {
+        let mut timing = self.timing;
+        if let Some(at) = timing.next_at_ms.as_mut() {
+            // 校验计数同时覆盖线性协议错误和指数退避的大小错误。保留已保存的实际截止时间。
             let ceiling = BT_TRANSPORT
                 .delay(self.transport_failures)
-                .max(BT_VALIDATION.delay(self.validation_failures));
+                .max(metadata_size_delay(self.validation_failures));
             *at = (*at).min(wall.saturating_add(ceiling.as_millis() as u64));
         }
-        stats
-    }
-}
-
-impl PeerStatus {
-    fn sort(rows: &mut [Self]) {
-        rows.sort_unstable_by_key(|r| {
-            (
-                match r.state {
-                    "connected" => 0,
-                    "connecting" => 1,
-                    "discovered" => 2,
-                    "idle" => 3,
-                    _ => 4,
-                },
-                r.endpoint,
-                r.swarm,
-            )
-        });
-    }
-
-    /// 只读历史直接生成展示行，不创建拨号池、活动连接或重试计时器。
-    pub(super) fn saved(endpoints: Vec<PeerEndpoint>) -> Vec<Self> {
-        let now = wall_ms();
-        let mut rows = Vec::new();
-        for peer in endpoints.into_iter().take(MAX_HISTORY) {
-            if !address_ok(peer.endpoint) {
-                continue;
-            }
-            for row in peer.history.into_iter().take(2) {
-                let mut stats = row.bounded_stats(now);
-                stats.next_at_ms = stats.next_at_ms.filter(|&at| at > now);
-                let state = if stats.next_at_ms.is_some() {
-                    "backoff"
-                } else if stats.last_attempt_at_ms.is_some() {
-                    "idle"
-                } else {
-                    "discovered"
-                };
-                rows.push(Self {
-                    endpoint: peer.endpoint,
-                    swarm: row.swarm,
-                    stats,
-                    state,
-                    transport_failures: row.transport_failures,
-                    validation_failures: row.validation_failures,
-                });
-                if rows.len() == MAX_HISTORY {
-                    break;
-                }
-            }
-            if rows.len() == MAX_HISTORY {
-                break;
-            }
-        }
-        Self::sort(&mut rows);
-        rows
+        timing
     }
 }
 
 impl PeerPool {
-    pub fn statuses(&self) -> Vec<PeerStatus> {
-        let now = wall_ms();
-        let mut rows: Vec<_> = self
-            .retry
-            .iter()
-            .map(|(&(swarm, endpoint), retry)| {
-                let activity = self.active.get(&(swarm, endpoint)).and_then(Weak::upgrade);
-                let mut stats = retry.stats;
-                stats.next_at_ms = stats.next_at_ms.filter(|&t| t > now && activity.is_none());
-                let state = match activity {
-                    Some(a) if a.connected.load(Ordering::Relaxed) => "connected",
-                    Some(_) => "connecting",
-                    None if stats.next_at_ms.is_some() => "backoff",
-                    None if stats.last_attempt_at_ms.is_some() => "idle",
-                    None => "discovered",
-                };
-                PeerStatus {
-                    endpoint,
-                    swarm,
-                    state,
-                    stats,
-                    transport_failures: retry.failures[0],
-                    validation_failures: retry.failures[1],
-                }
-            })
-            .collect();
-        PeerStatus::sort(&mut rows);
-        rows
-    }
-
     /// 保留最近调度的记录。以地址和版本打破并列，避免 HashMap 随机遍历引起重复写库。
     fn recent(&self) -> Vec<PeerKey> {
         let mut keys: Vec<_> = self.retry.keys().copied().collect();
-        keys.sort_unstable_by_key(|key| (Reverse(self.retry[key].stats.last_attempt_at_ms), *key));
+        keys.sort_unstable_by_key(|key| (Reverse(self.retry[key].timing.last_attempt_at_ms), *key));
         keys
     }
 
@@ -225,7 +97,7 @@ impl PeerPool {
             let record = self.retry[&key];
             sites.entry(address).or_insert_with(Vec::new).push(History {
                 swarm,
-                stats: record.stats,
+                timing: record.timing,
                 transport_failures: record.failures[0],
                 validation_failures: record.failures[1],
             });
@@ -252,15 +124,15 @@ impl PeerPool {
                 if !swarms[usize::from(row.swarm == Swarm::V2)] {
                     continue;
                 }
-                let stats = row.bounded_stats(wall);
-                let until = stats
+                let timing = row.bounded_timing(wall);
+                let until = timing
                     .next_at_ms
                     .map(|at| now + Duration::from_millis(at.saturating_sub(wall)));
                 pool.retry.insert(
                     (row.swarm, peer.endpoint),
                     Retry {
                         failures: [row.transport_failures, row.validation_failures],
-                        stats,
+                        timing,
                         until,
                         direct_backoff: false,
                     },
@@ -279,6 +151,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restore_keeps_the_remaining_size_backoff_without_restarting_it() {
+        let mut row = History {
+            swarm: Swarm::V1,
+            timing: PeerTiming {
+                next_at_ms: Some(240_000),
+                ..Default::default()
+            },
+            transport_failures: 0,
+            validation_failures: 3,
+        };
+        assert_eq!(row.bounded_timing(10_000).next_at_ms, Some(240_000));
+        row.timing.next_at_ms = Some(u64::MAX);
+        assert_eq!(row.bounded_timing(10_000).next_at_ms, Some(250_000));
+    }
+
+    #[test]
+    fn old_display_fields_are_ignored_when_restoring() {
+        for n in [0, 9] {
+            let row: PeerTiming = serde_json::from_value(serde_json::json!({
+                "sources": {"explicit":false,"tracker":true,"dht":false,"pex":false},
+                "successes":n,"failures":5
+            }))
+            .unwrap();
+            assert!(row.next_at_ms.is_none());
+            let data = serde_json::to_value(row).unwrap();
+            assert!(data.get("successes").is_none() && data.get("failures").is_none());
+            assert!(data.get("delivered").is_none() && data.get("sources").is_none());
+        }
+    }
+
+    #[test]
     fn hybrid_history_is_grouped_without_replaying_runtime_authority() {
         let address: SocketAddr = "[::1]:6881".parse().unwrap();
         let v1 = (Swarm::V1, address);
@@ -288,14 +191,10 @@ mod tests {
             ..Default::default()
         };
         let first = pool.retry.entry(v1).or_default();
-        first.observe([Source::Explicit(Swarm::V1), Source::Pex].into_iter());
-        first.stats.next_at_ms = Some(u64::MAX);
+        first.timing.next_at_ms = Some(u64::MAX);
         first.failures = [2, 0];
         first.direct_backoff = true;
-        let second = pool.retry.entry(v2).or_default();
-        second.observe([Source::Dht(Swarm::V2), Source::Tracker(Swarm::V2)].into_iter());
-        second.stats.successes = 7;
-
+        pool.retry.entry(v2).or_default();
         let snapshot = pool.snapshot();
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].history.len(), 2);
@@ -303,21 +202,11 @@ mod tests {
         let restored = |swarms| PeerPool::restore(serde_json::from_slice(&bytes).unwrap(), swarms);
         let before = wall_ms();
         let both = restored([true, true]);
-        let rows = PeerStatus::saved(snapshot);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].state, "discovered");
-        assert_eq!(rows[0].stats.successes, 7);
-        assert_eq!(rows[1].state, "backoff");
-        assert_eq!(rows[1].transport_failures, 2);
         let first = both.retry[&v1];
         assert_eq!(first.failures, [2, 0]);
-        assert!(first.stats.sources.explicit && first.stats.sources.pex);
-        assert!(!first.stats.sources.tracker);
-        assert!((before + 20_000..=wall_ms() + 20_000).contains(&first.stats.next_at_ms.unwrap()));
+        assert!((before + 20_000..=wall_ms() + 20_000).contains(&first.timing.next_at_ms.unwrap()));
         assert!(!first.direct_backoff && both.preferred.is_none());
         let second = both.retry[&v2];
-        assert!(second.stats.sources.tracker && second.stats.sources.dht);
-        assert_eq!(second.stats.successes, 7);
         assert!(second.until.is_none());
         assert_eq!(
             restored([true, false]).retry.keys().collect::<Vec<_>>(),
@@ -330,7 +219,7 @@ mod tests {
         let mut pool = PeerPool::default();
         for n in 1..=MAX_HISTORY + 2 {
             let key = (Swarm::V1, SocketAddr::from(([127, 0, 0, 1], n as u16)));
-            pool.retry.entry(key).or_default().stats.last_attempt_at_ms = Some(n as u64);
+            pool.retry.entry(key).or_default().timing.last_attempt_at_ms = Some(n as u64);
         }
         let saved = pool.snapshot();
         assert_eq!(saved.len(), MAX_HISTORY);

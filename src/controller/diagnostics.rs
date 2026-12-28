@@ -60,8 +60,7 @@ pub struct SessionView {
     pub active: Slots,
     pub windows: WindowUsage,
     pub network: network::Usage,
-    pub bt_traffic: crate::BtTraffic,
-    pub bt_quality: Box<crate::bt::quality::Snapshot>,
+    /// 按任务分配时只反映共享服务，任务的控制报文分别计费。
     pub control_download: ControlUsage,
     pub control_upload: ControlUsage,
 }

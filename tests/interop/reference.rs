@@ -115,16 +115,17 @@ async fn libtorrent_both_directions_and_all_three_handshake_modes() {
                 true,
             );
             cfg.expected_peer = None;
+            let handshakes = crate::observe_handshakes();
             let deadline = Instant::now() + TIME;
             if incoming {
                 let (socket, _) = timeout(TIME, listener.accept()).await.unwrap().unwrap();
                 task.accept(socket, cfg, deadline).await.unwrap();
-                assert_eq!(f.h.bt_handshakes().incoming, counts(mode));
+                assert_eq!(handshakes(mode_name(mode)), (1, 0));
             } else {
                 task.connect(([127, 0, 0, 1], port).into(), cfg, deadline)
                     .await
                     .unwrap();
-                assert_eq!(f.h.bt_handshakes().outgoing, counts(mode));
+                assert_eq!(handshakes(mode_name(mode)), (0, 1));
             }
             assert!(client.0.wait().unwrap().success());
             assert_eq!(fs::read(dir.path().join("x")).unwrap(), data);
@@ -182,6 +183,7 @@ async fn magnet_fetch_then_transfer_against_libtorrent() {
             expected_peer: None,
             ..required()
         };
+        let handshakes = crate::observe_handshakes();
         let fetched = pending
             .fetch(address, initial, cfg, Instant::now() + TIME)
             .await
@@ -200,7 +202,7 @@ async fn magnet_fetch_then_transfer_against_libtorrent() {
             .await
             .unwrap();
         assert_eq!(fs::read(f.dir.path().join("out")).unwrap(), data);
-        assert_eq!(f.h.bt_handshakes().outgoing.mse_rc4, 2);
+        assert_eq!(handshakes("Rc4").1, 2);
         assert_eq!(
             f.h.snapshot(task.id()).await.unwrap().task.download,
             Download::Completed
@@ -294,6 +296,7 @@ async fn libtorrent_downloads_from_rust_pex_referral_over_mse() {
     };
     let end = Instant::now() + Duration::from_secs(24);
     let t = relay.clone();
+    let handshakes = crate::observe_handshakes();
     let to_seed = tokio::spawn(async move { t.connect(address, relay_cfg, end).await });
     let (s, _) = timeout(TIME, seed_port.accept()).await.unwrap().unwrap();
     let t = seed.clone();
@@ -317,7 +320,7 @@ async fn libtorrent_downloads_from_rust_pex_referral_over_mse() {
             .transferred,
         0
     );
-    assert_eq!(server.h.bt_handshakes().incoming.mse_rc4, 2);
+    assert_eq!(handshakes("Rc4").0, 3);
     middle
         .h
         .submit(Command::Pause(Target::Task(relay.id())))
@@ -358,10 +361,11 @@ async fn rust_accepts_libtorrent_pex_and_retires_it_after_disconnect() {
         expected_peer: None,
         ..required()
     };
+    let handshakes = crate::observe_handshakes();
     let first =
         tokio::spawn(async move { source.accept(socket, origin, Instant::now() + TIME).await });
     timeout(TIME, async {
-        while a.h.bt_handshakes().incoming.mse_rc4 == 0 {
+        while handshakes("Rc4").0 == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -395,7 +399,7 @@ async fn rust_accepts_libtorrent_pex_and_retires_it_after_disconnect() {
         }
     };
     assert_eq!(candidate.address(), target);
-    assert_eq!(b.h.bt_handshakes().outgoing, counts(2));
+    assert_eq!(handshakes("Rc4").1, 1);
     let usage = b.h.network().usage();
     assert_eq!((usage.connected, usage.dialing), (1, 0));
     drop(hub.0.stdin.take());

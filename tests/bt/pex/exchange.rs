@@ -65,6 +65,7 @@ async fn transfer(version: Swarm) {
     )
     .await
     .unwrap();
+    let handshakes = crate::observe_handshakes();
     let seed_upload = accept(seeds.clone(), source.clone(), OUR, HUB);
     let first = relay.clone();
     let hub_to_seed = tokio::spawn(async move {
@@ -81,13 +82,13 @@ async fn transfer(version: Swarm) {
     let peer = candidates(&mut exchange, 1).await.pop().unwrap();
     assert_eq!(peer.address(), endpoint);
     assert_eq!(peer.swarm(), version);
-    assert_eq!(client.h.bt_handshakes().outgoing.mse_rc4, 1);
+    assert_eq!(handshakes("Rc4"), (2, 2));
     let second = accept(seeds, source, OUR, THEIR);
     peer.connect(encrypted(THEIR, OUR), Instant::now() + TIME)
         .await
         .unwrap();
     assert_eq!(fs::read(client.dir.path().join("out")).unwrap(), data);
-    assert_eq!(client.h.bt_handshakes().outgoing.mse_rc4, 2);
+    assert_eq!(handshakes("Rc4"), (1, 1));
     assert_eq!(
         middle
             .h

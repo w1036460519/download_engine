@@ -27,11 +27,9 @@ use tokio::{
 
 #[derive(Clone, Default)]
 pub(crate) struct Registry {
-    pub(crate) quality: super::quality::Counters, // 当前引擎所有托管 BT 任务的累计快照
     pub(crate) trackers: super::tracker::Registry, // 同一实例只保留一套通告时序和来源授权
-    pub(super) metadata: super::magnet::Budget,   // 每引擎并行解析数量，独立于正文名额
-    tasks: TaskRegistry<Shared>,                  // 当前引擎内同一任务共用选片表
-    pub(super) handshakes: super::mse::Counters,  // 按引擎统计握手结果，释放任务不会重复计算
+    pub(super) metadata: super::magnet::Budget,    // 解析内存预算，宿主按磁力任务分配
+    tasks: TaskRegistry<Shared>,                   // 当前引擎内同一任务共用选片表
 }
 
 #[cfg(test)]
@@ -48,8 +46,7 @@ struct FileAccess {
 }
 
 struct Shared {
-    pex: super::pex::Slot,                 // 同一任务只允许一个公开交换范围
-    received: std::sync::atomic::AtomicU8, // 当前任务会话中贡献过已验证片的握手类型
+    pex: super::pex::Slot, // 同一任务只允许一个公开交换范围
     meta: Torrent,
     proof_cache: tokio::sync::Mutex<Option<super::merkle::Layers>>, // 所有对端共用最近一片的已认证哈希
     // 改选和完成提交都按 map → pieces 的顺序加锁。片锁只尝试获取，不阻塞其他连接。
@@ -205,7 +202,6 @@ impl Torrent {
 
         let shared = h.bt.tasks.get_or_insert_with(id, || Shared {
             pex: Default::default(),
-            received: Default::default(),
             meta: self,
             proof_cache: Default::default(),
             map: Mutex::new(map),
@@ -213,7 +209,7 @@ impl Torrent {
             changes: watch::channel(()).0,
         });
         let task = Task {
-            h: h.clone(),
+            h: h.for_task(id),
             id,
             shared,
         };
@@ -226,7 +222,7 @@ impl Task {
     pub(super) fn current(h: &EngineHandle, id: TaskId) -> Option<Self> {
         let shared = h.bt.tasks.get(id)?;
         (!shared.meta.is_private()).then(|| Self {
-            h: h.clone(),
+            h: h.for_task(id),
             id,
             shared,
         })
@@ -234,25 +230,6 @@ impl Task {
 
     pub(super) fn pex(&self) -> &super::pex::Slot {
         &self.shared.pex
-    }
-
-    pub(super) fn record_verified(&self, mse: bool) {
-        let previous = self.shared.received.fetch_or(
-            if mse { 2 } else { 1 },
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        if previous == 0 {
-            crate::diagnostics::bt(self.id, "first_verified", false, format_args!("mse={mse}"));
-            super::bt_log!("piece.first_verified task={} mse={mse}", self.id.1);
-        }
-    }
-
-    /// 当前任务句柄存活期间是否仅有 MSE 连接贡献过新验证片。无新片和仅恢复断点均返回 false。
-    pub fn received_only_via_mse(&self) -> bool {
-        self.shared
-            .received
-            .load(std::sync::atomic::Ordering::Relaxed)
-            == 2
     }
 
     /// 供控制器暂停、继续、删除和设置分享策略使用。删除后该编号永久失效。
@@ -393,19 +370,6 @@ impl Task {
             piece.reset();
         }
         piece.begin();
-        if !piece.previous.is_empty() {
-            let bytes: u64 = piece
-                .previous
-                .iter()
-                .map(|r| u64::from(r.end - r.start))
-                .sum();
-            crate::diagnostics::bt(
-                self.id,
-                "resume",
-                false,
-                format_args!("piece={} inherited_bytes={bytes}", piece.index),
-            );
-        }
         Some(Arc::new(Reservation {
             piece: Some(piece),
             shared: self.shared.clone(),
@@ -598,8 +562,6 @@ pub(super) struct Piece {
     missing: Vec<Range<u32>>,
     // 仅校验失败时需要重下的旧数据。没有接力时为空。
     previous: Vec<Range<u32>>,
-    previous_plain: bool,
-    current_plain: bool,
     // 协议区间、发出时间及传输许可。开始读正文时取走许可，保留区间供取消。
     pending: Vec<(Block, Instant, Option<RequestLease>)>,
     pub started_at: Instant,
@@ -618,8 +580,6 @@ impl Piece {
             segments: Vec::new(),
             missing: Vec::new(),
             previous: Vec::new(),
-            previous_plain: false,
-            current_plain: false,
             pending: Vec::new(),
             started_at: now,
             last_progress: now,
@@ -639,15 +599,11 @@ impl Piece {
                 .iter()
                 .map(|s| s.piece_offset..s.piece_offset + s.length),
         );
-        self.previous_plain = false;
-        self.current_plain = false;
     }
 
     fn begin(&mut self) {
         self.started_at = Instant::now();
         self.last_progress = self.started_at;
-        self.previous_plain |= self.current_plain;
-        self.current_plain = false;
         // 按文件遍历缺口的补集。只有跨 Peer 接力才会产生旧区间。
         let mut gaps = self.missing.iter().peekable();
         for segment in &self.segments {
@@ -722,7 +678,7 @@ impl Piece {
     }
 
     /// 完整回包写盘后才扣除区间。乱序返回可能把一个缺口拆成左右两段。
-    pub fn written(&mut self, range: Range<u32>, plain: bool) -> Result<()> {
+    pub fn written(&mut self, range: Range<u32>) -> Result<()> {
         let i = self.missing.partition_point(|r| r.end <= range.start);
         let gap = self.missing.get(i).ok_or(BtError::Wire)?.clone();
         if range.start < gap.start || range.end > gap.end || range.is_empty() {
@@ -739,13 +695,8 @@ impl Piece {
                 self.missing.remove(i);
             }
         }
-        self.current_plain |= plain;
         self.last_progress = Instant::now();
         Ok(())
-    }
-
-    pub fn has_plain(&self) -> bool {
-        self.previous_plain || self.current_plain
     }
 
     pub fn retry_inherited(&mut self) -> bool {
@@ -753,7 +704,6 @@ impl Piece {
             return false;
         }
         self.missing = std::mem::take(&mut self.previous);
-        self.previous_plain = false;
         true
     }
 }

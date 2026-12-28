@@ -7,24 +7,36 @@ use crate::{
 };
 use std::io;
 
+enum DiskJob {
+    WriteChunk,
+    DownloadMaintenance,
+    UploadRead,
+}
+
 impl EngineHandle {
     async fn disk_job<T: Send + 'static>(
         &self,
         lease: &Lease,
-        download: bool,
+        kind: DiskJob,
         job: impl FnOnce(&Managed) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         if !lease.belongs_to(&self.pool) || lease.is_cancelled() {
             return Err(Error::Stale);
         }
+        let download = !matches!(kind, DiskJob::UploadRead);
         if lease.run.downloading() != download {
             return Err(Error::InvalidInput);
         }
         let disk = lease.run.managed.clone().ok_or(Error::Unsupported)?;
-        let slots = self.sync.as_ref().ok_or(Error::Unsupported)?.0.clone();
-        let permit = tokio::select! {
-            permit = slots.acquire_owned() => permit.map_err(|_| Error::Closed)?,
-            _ = lease.cancelled() => return Err(Error::Stale),
+        // 普通写入已有任务的独占写许可。校验、同步及上传读取沿用执行池。
+        let permit = if matches!(kind, DiskJob::WriteChunk) && self.pool.task_scoped() {
+            None
+        } else {
+            let slots = self.sync.as_ref().ok_or(Error::Unsupported)?.0.clone();
+            Some(tokio::select! {
+                permit = slots.acquire_owned() => permit.map_err(|_| Error::Closed)?,
+                _ = lease.cancelled() => return Err(Error::Stale),
+            })
         };
         let guard = lease.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -60,7 +72,7 @@ impl EngineHandle {
         let mut writers = lease.writers().await?;
         self.call(|tx| Message::HttpBody(lease.clone(), restart, length, tx))
             .await?;
-        self.disk_job(lease, true, move |disk| {
+        self.disk_job(lease, DiskJob::DownloadMaintenance, move |disk| {
             disk.prepare_stream(layout, restart, &mut writers)
         })
         .await
@@ -75,7 +87,7 @@ impl EngineHandle {
     ) -> Result<(), Error> {
         let mut writers = lease.writers().await?;
         let changed = self
-            .disk_job(lease, true, move |disk| {
+            .disk_job(lease, DiskJob::DownloadMaintenance, move |disk| {
                 disk.sync_http_piece(index, finished, &mut writers)
             })
             .await?;
@@ -137,9 +149,10 @@ impl EngineHandle {
         if start < window.interval().start || bytes == 0 || bytes > data.len() {
             return Err(Error::InvalidInput);
         }
-        // 锁跟着实际写盘作业走。即使 Peer 中途退出，其他 Peer 也要等该次写盘结束。
+        // 收到有效正文后才取唯一写许可。将它移到阻塞作业，成功或失败都在实际写完时归还。
+        // 即使 Peer 中途取消等待，也不能让下一次写入提前开始。
         let mut writers = owner.writers().await?;
-        self.disk_job(&owner, true, move |disk| {
+        self.disk_job(&owner, DiskJob::WriteChunk, move |disk| {
             let _hold = hold;
             disk.write(start..end, &data[..bytes], &mut writers)?;
             Ok((window, data))
@@ -152,8 +165,10 @@ impl EngineHandle {
         lease: &Lease,
         start: u64,
     ) -> Result<Option<Unit>, Error> {
-        self.disk_job(lease, true, move |disk| disk.sealed_unit(start))
-            .await
+        self.disk_job(lease, DiskJob::DownloadMaintenance, move |disk| {
+            disk.sealed_unit(start)
+        })
+        .await
     }
 
     /// 从磁盘复核完整单元。成功后提交断点，按文件选择和整片授权更新进度及分享范围。
@@ -171,7 +186,7 @@ impl EngineHandle {
         let protocol = lease.run.protocol();
         let proof = unit.clone();
         let mut writers = lease.writers().await?;
-        self.disk_job(lease, true, move |disk| {
+        self.disk_job(lease, DiskJob::DownloadMaintenance, move |disk| {
             let _hold = hold;
             disk.verify(protocol, &proof, Some(&mut writers))
         })
@@ -195,7 +210,9 @@ impl EngineHandle {
     pub(super) async fn finish_layout(&self, lease: &Lease) -> Result<(), Error> {
         let mut writers = lease.writers().await?;
         let end = self
-            .disk_job(lease, true, move |disk| disk.finish(&mut writers))
+            .disk_job(lease, DiskJob::DownloadMaintenance, move |disk| {
+                disk.finish(&mut writers)
+            })
             .await?;
         self.call(|tx| Message::End(lease.clone(), end, tx)).await
     }
@@ -205,7 +222,7 @@ impl EngineHandle {
         window.check_start()?;
         let lease = window.owner().clone();
         let (window, data) = self
-            .disk_job(&lease, false, move |disk| {
+            .disk_job(&lease, DiskJob::UploadRead, move |disk| {
                 window.check_start()?;
                 let data = disk.read(window.remaining())?;
                 Ok((window, data))

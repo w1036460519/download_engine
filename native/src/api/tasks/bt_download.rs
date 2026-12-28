@@ -57,7 +57,8 @@ async fn download_magnet() -> Result<()> {
     let settings = Settings::local(&serde_json::to_vec(&config)?).map_err(|_| "测试配置无效")?;
     let sources = Sources::new(&settings).map_err(|_| "创建 BT 配置失败")?;
     let cfg = sources.public.clone().ok_or("BT 未启用")?;
-    let mut app = Runtime::open_trial(settings.runtime().map_err(|_| "初始化失败")?, &dir).await?;
+    let mut app =
+        Runtime::open_task_scoped(settings.runtime().map_err(|_| "初始化失败")?, &dir).await?;
     println!("监听状态 {}", sources.listen(&settings, &mut app).await);
     let result = async {
         let task = attach(&app, &dir, &magnet, cfg).await?;
@@ -125,7 +126,6 @@ async fn observe(app: &Runtime, dir: &Path, magnet: &Magnet, task: BtTask) -> Re
     let manager = app.management();
     let mut previous = manager.snapshot(id).await?.task;
     let mut time = Instant::now();
-    let mut trackers = Vec::new();
     let mut bound = previous.selected_size.is_some();
     loop {
         let state = task.state();
@@ -144,21 +144,11 @@ async fn observe(app: &Runtime, dir: &Path, magnet: &Magnet, task: BtTask) -> Re
             "{state:?} {progress} ↓{:.1} KiB/s ↑{:.1} KiB/s 连接={} 最近错误={:?}",
             speed(current.written.saturating_sub(previous.written).into()),
             speed(current.uploaded.saturating_sub(previous.uploaded)),
-            manager.connections(id).await?.len(),
+            app.task_connection_count(id),
             task.last_error()
         );
         previous = current;
         time = Instant::now();
-        if let Ok(stats) = app.bt_trackers(id).await {
-            let summary: Vec<_> = stats
-                .iter()
-                .map(|s| (s.index, s.swarm, s.state, s.successes, s.failures, s.peers))
-                .collect();
-            if summary != trackers {
-                println!("Tracker (编号, 版本, 状态, 成功, 失败, 节点) {summary:?}");
-                trackers = summary;
-            }
-        }
         match state {
             BtState::AwaitingLayout if !bound => {
                 let bytes = task.metainfo().ok_or("未获取到元数据")?;
@@ -190,7 +180,7 @@ async fn reopen_pending_magnet() -> Result<()> {
     let magnet = Magnet::parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")?;
     let mut first = None;
     for _ in 0..2 {
-        let app = Runtime::open_trial(settings.runtime().unwrap(), &dir).await?;
+        let app = Runtime::open_task_scoped(settings.runtime().unwrap(), &dir).await?;
         app.set_online(false).await?;
         let cfg = Sources::new(&settings).unwrap().public.unwrap();
         let task = attach(&app, &dir, &magnet, cfg).await?;

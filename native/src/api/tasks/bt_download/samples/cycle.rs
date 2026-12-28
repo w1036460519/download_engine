@@ -139,7 +139,7 @@ impl Controls {
                 rate(app, 64).await?;
                 self.changed = Some((
                     Instant::now(),
-                    manager.session().await?.bt_traffic.body.received,
+                    app.task_transferred(task.id(), Direction::Download),
                 ));
             }
             return Ok(());
@@ -148,7 +148,7 @@ impl Controls {
             return Ok(());
         }
         let id = task.id();
-        let delta = manager.session().await?.bt_traffic.body.received - bytes;
+        let delta = app.task_transferred(task.id(), Direction::Download) - bytes;
         let rate_ms = at.elapsed().as_millis();
         rate(app, 128).await?;
         let start = Instant::now();
@@ -160,16 +160,15 @@ impl Controls {
         let pause_ms = start.elapsed().as_millis();
         // 给在途控制帧和已提交磁盘请求留出收尾时间，再独立观察静默窗口。
         sleep(Duration::from_millis(1200)).await;
-        let before = manager.session().await?;
+        let before = app.task_transferred(id, Direction::Download);
         sleep(Duration::from_secs(2)).await;
         let after = manager.session().await?;
         let paused = manager.snapshot(id).await?.task;
-        let extra = after.bt_traffic.body.received - before.bt_traffic.body.received;
+        let extra = app.task_transferred(id, Direction::Download) - before;
         println!(
             "BT_PAUSE {}",
             json!({
                 "ms":pause_ms,"rate_ms":rate_ms,"rate_bytes":delta,"extra_body":extra,
-                "tracker_sent":after.bt_traffic.tracker_http.sent+after.bt_traffic.tracker_udp.sent-before.bt_traffic.tracker_http.sent-before.bt_traffic.tracker_udp.sent,
                 "connected":after.network.connected,"dialing":after.network.dialing,"windows":after.windows,
                 "verified":paused.verified,"written":paused.written,"recoverable":paused.recoverable
             })
@@ -189,32 +188,21 @@ impl Controls {
 
 pub(super) async fn finish(app: &Runtime, id: TaskId, phase: Phase) -> Result<()> {
     let manager = app.management();
-    // 断网后运行时会撤销通告，先保留本站点计时信息。
-    let trackers = app.bt_trackers(id).await?;
     let start = Instant::now();
     app.set_online(false).await?;
     let offline_ms = start.elapsed().as_millis();
-    let before = manager.session().await?;
+    let before = app.task_transferred(id, Direction::Download);
     sleep(Duration::from_secs(1)).await;
     let after = manager.session().await?;
     let snap = manager.snapshot(id).await?.task;
-    let failed = trackers
-        .iter()
-        .filter(|s| s.consecutive_failures > 0 && s.next_at_ms.is_some())
-        .count();
-    let due = trackers
-        .iter()
-        .filter(|s| s.successes > 0 && s.next_at_ms.is_some())
-        .count();
     println!(
         "BT_OFFLINE {}",
         json!({
             "ms":offline_ms,"occupied":after.network.occupied,"dialing":after.network.dialing,"streams":after.network.streams,
-            "traffic_unchanged":before.bt_traffic==after.bt_traffic,"verified":snap.verified,"written":snap.written,"recoverable":snap.recoverable,
-            "tracker_backoff":failed,"tracker_next":due
+            "traffic_unchanged":before==app.task_transferred(id,Direction::Download),"verified":snap.verified,"written":snap.written,"recoverable":snap.recoverable,
         })
     );
-    assert_eq!(before.bt_traffic, after.bt_traffic);
+    assert_eq!(before, app.task_transferred(id, Direction::Download));
     assert_eq!(after.windows, Default::default());
     if phase == Phase::Reopen {
         manager.submit(Command::Purge(id)).await?.wait().await?;

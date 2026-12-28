@@ -332,7 +332,6 @@ impl Router {
                 }
                 Err(_) => return,
             };
-            self.budget.sockets.peer_utp.received(n);
             let at = Instant::now();
             if !self.allowed(remote) {
                 continue;

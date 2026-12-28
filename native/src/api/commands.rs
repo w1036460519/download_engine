@@ -78,7 +78,6 @@ impl Service {
             layout.abort();
             let _ = layout.await;
         }
-        self.tracker_updates.lock().await.remove(&id);
         self.unavailable.lock().await.remove(&id);
         self.changes.lock().await.removed(id);
     }

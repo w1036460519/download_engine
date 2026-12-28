@@ -20,8 +20,8 @@ use url::Url;
 struct Site {
     /// 可能包含访问参数，诊断日志只输出站点编号。
     url: Arc<Url>,
-    /// 与管理层共享该站点的状态和套接字计数，换网后仍保留累计量。
-    sample: Arc<Mutex<health::Sample>>,
+    /// 与恢复快照共享站点和版本的调度状态。
+    schedule: Arc<Mutex<TrackerAnnounce>>,
     /// 常规通告最早时间，成功取服务端间隔，失败取本站退避期限。单次网络超时另行控制。
     next: Instant,
     /// 服务端签发的 tracker id，只回送给原站点，换网后清除。
@@ -49,7 +49,7 @@ struct Mode {
 
 /// 一次异步通告返回的快照，由会话串行处理，避免多个网络请求同时修改调度表。
 struct Outcome {
-    /// sites 的零基下标，对外展示时加一。
+    /// sites 的零基下标，记录日志时加一。
     index: usize,
     /// 发出时选定的事件，结算时不能用最新任务状态重新推断。
     event: Event,
@@ -77,7 +77,7 @@ pub struct Session {
     client: Client,
     /// 当前任务绑定，磁链获取元数据后可切换为文件任务。
     owner: Owner,
-    /// 本会话的寻址版本，同时用于区分统计和候选来源。
+    /// 本会话的寻址版本，同时用于区分调度和候选来源。
     swarm: Swarm,
     /// 当前寻址版本的 20 字节通告值，v2 使用完整哈希的前 20 字节。
     hash: [u8; 20],
@@ -89,7 +89,7 @@ pub struct Session {
     grant: CancellationToken,
     /// 会话已结束时拒绝继续推进，避免再次发出通告。
     closed: bool,
-    /// 同一任务各寻址版本共享的地址、策略及统计。
+    /// 同一任务各寻址版本共享的地址、策略及调度状态。
     plan: Arc<Plan>,
     /// 接收管理层已保存的配置变化，包括追加地址和完成后通告开关。
     options: tokio::sync::watch::Receiver<health::Options>,
@@ -164,7 +164,7 @@ impl Session {
         }
         let key = random()?;
         let (epoch, grant) = owner.handle().network().bt_grant();
-        registry.register(registration, epoch, plan.clone())?;
+        registry.register(registration)?;
         let mut session = Self {
             registration,
             candidates: vec![],
@@ -196,23 +196,19 @@ impl Session {
         let timestamp = health::wall_ms();
         for url in urls.into_iter().skip(self.sites.len()) {
             let i = self.sites.len();
-            let sample = self.plan.sample(self.swarm, i + 1);
+            let schedule = self.plan.schedule(self.swarm, i + 1);
             let disabled = !wire::valid(&url) || !(self.client.settings.tracker)(&url, None);
             let next = {
-                let mut s = sample.lock().unwrap();
+                let mut s = schedule.lock().unwrap();
                 if disabled {
-                    s.status.state = Reachability::Blocked;
+                    s.state = Reachability::Blocked;
                 }
-                let ms = s
-                    .status
-                    .next_at_ms
-                    .unwrap_or_default()
-                    .saturating_sub(timestamp);
+                let ms = s.next_at_ms.unwrap_or_default().saturating_sub(timestamp);
                 now + Duration::from_millis(ms.min(604800000))
             };
             self.sites.push(Site {
                 url,
-                sample,
+                schedule,
                 next,
                 id: None,
                 started: false,
@@ -270,12 +266,9 @@ impl Session {
         }
         self.flights.get_mut().unwrap().clear();
         for site in &mut self.sites {
-            if let Some(event) = site.pending.take() {
-                if event == Event::Stopped {
-                    site.started = false;
-                    site.id = None;
-                }
-                site.sample.lock().unwrap().status.in_flight = false;
+            if site.pending.take() == Some(Event::Stopped) {
+                site.started = false;
+                site.id = None;
             }
         }
         self.plan.changed();
@@ -287,11 +280,6 @@ impl Session {
         self.cancel_pending();
         self.revoke();
         (self.epoch, self.grant) = self.owner.handle().network().bt_grant();
-        self.owner
-            .handle()
-            .bt
-            .trackers
-            .reset(self.registration, self.epoch);
         self.key = random()?;
         self.candidates.clear();
         self.active = None;
@@ -300,14 +288,11 @@ impl Session {
             site.completed = false;
             site.id = None;
             site.next = Instant::now();
-            let mut stats = site.sample.lock().unwrap();
-            let s = &mut stats.status;
+            let mut s = site.schedule.lock().unwrap();
             s.next_at_ms = None;
             s.consecutive_failures = 0;
             if !site.disabled {
                 s.state = Reachability::Unchecked;
-                s.peers = 0;
-                s.elapsed_ms = None;
             }
         }
         self.rebuild();
@@ -376,6 +361,9 @@ impl Session {
     }
 
     fn wait_for_capacity(&self, now: Instant) -> Instant {
+        if self.owner.handle().network().task_scoped() {
+            return now + Duration::from_millis(200);
+        }
         let retry = self
             .owner
             .handle()
@@ -395,7 +383,11 @@ impl Session {
     /// 按到期顺序向网络层申请许可，成功后才将站点从队列移到在途集合。
     /// 返回下一次唤醒时间。额度不足时保留队首，等待重试，不能给站点记一次失败。
     async fn start_due(&mut self) -> Result<Option<Instant>> {
-        let limit = self.plan.tracker_limit();
+        let limit = if self.owner.handle().network().task_scoped() {
+            crate::network::BT_TRACKERS
+        } else {
+            self.plan.tracker_limit()
+        };
         while let Some(&(at, i)) = self.queue.first() {
             if at > Instant::now() {
                 return Ok(Some(at));
@@ -419,14 +411,11 @@ impl Session {
             let event = self.event(i);
             let message = self.message(event);
             let site = &mut self.sites[i];
-            let first = {
-                let mut sample = site.sample.lock().unwrap();
-                sample.status.in_flight = true;
-                sample.status.requests == 0
-            };
+            let first = !site.schedule.lock().unwrap().attempted;
             // 公开任务还有站点排队时，首次通告给整个站点一个超时窗口。
             // 防止一个多 IP 的慢站连续占用名额；后续重试仍可逐地址尝试。
-            let bounded = first
+            let bounded = !(h.network().task_scoped() && site.url.scheme() == "udp")
+                && first
                 && !self.owner.private()
                 && self
                     .queue
@@ -437,7 +426,6 @@ impl Session {
                 index: i + 1,
                 url: site.url.clone(),
                 id: site.id.clone(),
-                sample: Arc::clone(&site.sample),
                 client: self.client.clone(),
                 handle: h.clone(),
             };
@@ -561,16 +549,14 @@ impl Session {
         }
     }
 
-    /// 结算单站请求，更新统计、重询时间和候选授权。
+    /// 结算单站请求，更新退避、重询时间和候选授权。
     /// 返回 Some 时上层可立即消费本次候选，None 表示继续等待其他请求或重试。
     fn finish(&mut self, r: Outcome) -> Result<Option<Report>> {
         let now = Instant::now();
         let i = r.index;
         let site = &mut self.sites[i];
         site.pending = None;
-        let mut sample = site.sample.lock().unwrap();
-        let stats = &mut sample.status;
-        stats.in_flight = false;
+        let mut schedule = site.schedule.lock().unwrap();
         self.plan.changed();
         let mut state = Reachability::Available;
         let mut peers = vec![];
@@ -587,7 +573,7 @@ impl Session {
                 | Failure::Cancelled
                 | Failure::Kernel(crate::Error::Paused),
             ) => {
-                drop(sample);
+                drop(schedule);
                 // 本地额度不足或操作被取消，不代表远端不可用。短暂让出调度机会。
                 let retry = if matches!(reply, Err(Failure::Network(NetworkError::Capacity))) {
                     self.wait_for_capacity(now)
@@ -598,33 +584,28 @@ impl Session {
                 return Ok(None);
             }
             Err(e @ (Failure::Network(_) | Failure::Kernel(_) | Failure::Random)) => {
-                drop(sample);
+                drop(schedule);
                 self.rebuild();
                 return Err(e);
             }
             Err(e) => {
                 state = Reachability::failure(e).unwrap_or(Reachability::Unreachable);
-                stats.failures += 1;
-                stats.timeouts += u64::from(e == Failure::Timeout);
-                // 失败只更新重试要求，保留最近一次成功通告的间隔和站点人数。
-                stats.retry_interval = retry.and_then(Retry::seconds);
-                let fallback = TRACKER.failed(&mut stats.consecutive_failures);
-                site.next = now + retry.and_then(Retry::delay).unwrap_or(fallback);
+                let fallback = TRACKER.failed(&mut schedule.consecutive_failures);
+                let delay = retry.and_then(Retry::delay).unwrap_or(fallback);
+                site.next = now
+                    + if self.owner.handle().network().task_scoped() {
+                        delay.max(Duration::from_secs(60))
+                    } else {
+                        delay
+                    };
                 if state == Reachability::Blocked || retry == Some(Retry::Never) {
                     site.disabled = true;
                 }
                 failure = Some(e);
             }
             Ok(reply) => {
-                stats.successes += 1;
-                stats.consecutive_failures = 0;
-                stats.retry_interval = None;
-                stats.peers_received += reply.peers.len() as u64;
+                schedule.consecutive_failures = 0;
                 if r.event != Event::Stopped {
-                    stats.interval = Some(reply.interval);
-                    stats.min_interval = reply.min_interval;
-                    stats.seeders = reply.seeders;
-                    stats.leechers = reply.leechers;
                     site.next = now + reply.delay();
                     site.started = true;
                     site.completed |=
@@ -658,7 +639,6 @@ impl Session {
                             },
                         ));
                     }
-                    stats.peers_accepted += peers.len() as u64;
                     if peers.is_empty() {
                         state = if empty {
                             Reachability::Empty
@@ -683,18 +663,15 @@ impl Session {
                 site.next = now;
             }
         }
-        let report_result =
-            stats.requests == 0 || stats.state != state || stats.peers != peers.len();
-        stats.requests += 1;
-        stats.next_at_ms = (retry != Some(Retry::Never)).then(|| {
+        schedule.attempted = true;
+        schedule.next_at_ms = (retry != Some(Retry::Never)).then(|| {
             health::wall_ms()
                 .saturating_add(site.next.saturating_duration_since(now).as_millis() as u64)
         });
-        stats.elapsed_ms = Some(r.elapsed.as_millis() as u64);
         if r.event != Event::Stopped || failure.is_some() {
-            stats.state = state;
-            stats.peers = peers.len();
+            schedule.state = state;
         }
+        drop(schedule);
         bt_log!(
             "tracker.result task={} index={} state={state:?} elapsed_ms={} peers={}",
             self.owner.id().1,
@@ -702,16 +679,17 @@ impl Session {
             r.elapsed.as_millis(),
             peers.len()
         );
-        drop(sample);
         // 只保留站点编号，避免 Tracker 地址里的访问令牌进入宿主日志。
-        if r.event != Event::Stopped && report_result {
+        if r.event != Event::Stopped || failure.is_some() {
             crate::diagnostics::bt(
                 self.owner.id(),
                 "tracker",
                 failure.is_some(),
                 format_args!(
-                    "tracker={} state={state:?} peers={} elapsed_ms={}",
+                    "tracker={} swarm={:?} event={:?} state={state:?} peers={} elapsed_ms={}",
                     i + 1,
+                    self.swarm,
+                    r.event,
                     peers.len(),
                     r.elapsed.as_millis()
                 ),

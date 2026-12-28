@@ -46,6 +46,55 @@ async fn begin(f: &Fixture, raw: &[u8]) -> (TcpStream, Fetch, MagnetTask) {
 }
 
 #[tokio::test]
+async fn first_handshake_requires_valid_metadata_size_before_any_block_request() {
+    let f = Fixture::new().await;
+    let meta = single(b"abcd", 4);
+    let raw = &meta[7..meta.len() - 1];
+    let task = add(&f, &uri(raw), false).await;
+    for hello in [
+        b"\x14\x00d1:mdee".to_vec(),
+        b"\x14\x00d1:md11:ut_metadatai7eee".to_vec(),
+        greeting(7, 0),
+        greeting(7, (16 << 20) + 1),
+        b"\x14\x00d1:md11:ut_metadatai7ee13:metadata_sizei-1ee".to_vec(),
+        b"\x14\x00d1:md11:ut_metadatai7ee13:metadata_size1:1e".to_vec(),
+    ] {
+        let (mut s, job) = open(&task, Swarm::V1, Sha1::digest(raw).into()).await;
+        send(&mut s, &hello).await;
+        assert_eq!(job.await.unwrap().err(), Some(BtError::MetadataSize));
+        // 对端应直接读到 EOF，不能收到用来探测大小的第 0 块请求。
+        assert_eq!(timeout(TIME, s.read(&mut [0])).await.unwrap().unwrap(), 0);
+    }
+    let (mut s, job) = open(&task, Swarm::V1, Sha1::digest(raw).into()).await;
+    send(&mut s, &greeting(7, raw.len())).await;
+    assert_eq!(read(&mut s).await, b"\x14\x07d8:msg_typei0e5:piecei0ee");
+    send(&mut s, &body(0, raw.len(), raw)).await;
+    assert_eq!(job.await.unwrap().unwrap().metainfo(), meta);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn pending_extension_handshakes_leave_metadata_slots_for_a_valid_peer() {
+    let f = Fixture::new().await;
+    let meta = single(b"abcd", 4);
+    let raw = &meta[7..meta.len() - 1];
+    let task = add(&f, &uri(raw), false).await;
+    let hash = Sha1::digest(raw).into();
+    let a = open(&task, Swarm::V1, hash).await;
+    let b = open(&task, Swarm::V1, hash).await;
+    let (mut s, job) = open(&task, Swarm::V1, hash).await;
+    send(&mut s, &greeting(7, raw.len())).await;
+    assert_eq!(read(&mut s).await, b"\x14\x07d8:msg_typei0e5:piecei0ee");
+    send(&mut s, &body(0, raw.len(), raw)).await;
+    assert_eq!(job.await.unwrap().unwrap().metainfo(), meta);
+    for (mut s, job) in [a, b] {
+        send(&mut s, b"\x14\x00d1:md11:ut_metadatai7eee").await;
+        assert_eq!(job.await.unwrap().err(), Some(BtError::MetadataSize));
+    }
+    f.close().await;
+}
+
+#[tokio::test]
 async fn extension_ids_are_directional_and_remapped_while_fetching_multiple_blocks() {
     let f = Fixture::new().await;
     let meta = single(&vec![b'a'; 900], 1);

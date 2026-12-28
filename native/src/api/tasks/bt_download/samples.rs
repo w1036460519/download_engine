@@ -205,7 +205,7 @@ async fn observe(
             first.get_or_insert(elapsed.as_millis());
         }
         let done = elapsed >= duration
-            || session.bt_traffic.body.received >= budget * 1024 * 1024
+            || app.task_transferred(id, Direction::Download) >= budget * 1024 * 1024
             || matches!(
                 state,
                 BtState::Completed
@@ -221,23 +221,14 @@ async fn observe(
                 .await?;
         }
         if done || elapsed >= next {
-            let trackers = app.bt_trackers(id).await?;
-            let mut q = serde_json::to_value(&session.bt_quality)?;
-            q.as_object_mut().unwrap().remove("run");
             println!(
                 "BT_SAMPLE {}",
                 json!({
                     "sample": label, "phase":format!("{phase:?}"), "final": done, "ms": elapsed.as_millis(),
                     "state": format!("{state:?}"),
-                    "tracker": {
-                        "known": trackers.len(),
-                        "ok": trackers.iter().filter(|s| s.successes > 0).count(),
-                        "failed": trackers.iter().filter(|s| s.failures > 0).count(),
-                        "peers": trackers.iter().map(|s| s.peers_accepted).sum::<u64>()
-                    },
                     "peak_connections": peak, "first_verified_ms": first,
                     "verified": snapshot.verified, "written": snapshot.written, "recoverable":snapshot.recoverable, "peak":controls.peaks,
-                    "quality": q, "traffic": session.bt_traffic
+                    "received": app.task_transferred(id,Direction::Download)
                 })
             );
             next += Duration::from_secs(20);
@@ -257,12 +248,11 @@ async fn observe(
         "BT_STOP {}",
         json!({
             "sample": label, "occupied": stopped.network.occupied,
-            "streams": stopped.network.streams, "traffic": stopped.bt_traffic,
-            "requests": stopped.bt_quality.requests, "rates": stopped.bt_quality.rates
+            "streams": stopped.network.streams, "sent": app.task_transferred(id,Direction::Upload),
         })
     );
     assert_eq!((stopped.network.occupied, stopped.network.streams), (0, 0));
-    assert_eq!(stopped.bt_traffic.body.sent, 0);
+    assert_eq!(app.task_transferred(id, Direction::Upload), 0);
     Ok(())
 }
 
@@ -299,7 +289,8 @@ async fn probe(case: Case, nodes: &[SocketAddr], utp: bool, duration: Duration) 
             duration
         };
         println!("BT_PHASE {} {:?}", case.label, phase);
-        let app = Runtime::open_trial(settings.runtime().map_err(|_| "初始化失败")?, &dir).await?;
+        let app =
+            Runtime::open_task_scoped(settings.runtime().map_err(|_| "初始化失败")?, &dir).await?;
         let result = transfer(&app, &case, cfg, &dir, window, phase).await;
         app.shutdown().await?;
         result?;

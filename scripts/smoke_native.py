@@ -12,6 +12,7 @@ from pathlib import Path
 import secrets
 import socket
 import socketserver
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -147,7 +148,7 @@ class NativeTest(LoopbackApi):
             time.sleep(0.01)
         for _ in range(2):
             self.handshake_batch(addr)
-        self.assertEqual(self.call("session")["bt_traffic"]["total"], dict(received=0, sent=0))
+        self.assertNotIn("bt_traffic", self.call("session"))
 
     def handshake_batch(self, addr):
         def wait_for_count(count):
@@ -239,7 +240,7 @@ class NativeTest(LoopbackApi):
         self.assertEqual(conn.getresponse().status, 403)
         conn.close()
         kernel = self.call("session")["kernel"]
-        self.assertEqual(kernel["api_version"], 5)
+        self.assertEqual(kernel["api_version"], 7)
         self.assertTrue(kernel["task_states"])
         self.assertRegex(kernel["version"], r"^\d+\.\d+\.\d+$")
         self.assertIn("build", kernel)
@@ -380,13 +381,15 @@ class NativeTest(LoopbackApi):
                 summary = changes["summaries"][0]
                 self.assertEqual(summary["task_id"], key["task_id"])
                 self.assertIs(summary["view"]["task"]["paused"], paused)
-                self.assertFalse({"metrics", "connections", "pieces", "session_body"} & summary.keys())
+                self.assertFalse({"metrics", "connections", "connection_count", "pieces", "session_body"} & summary.keys())
                 self.assertNotIn("display", summary)
             row = self.call("tasks/inspect", key)
             if paused is None:
                 self.assertIsNone(row)
             else:
                 self.assertIs(row["view"]["task"]["paused"], paused)
+                self.assertNotIn("connections", row)
+                self.assertEqual(row["connection_count"], len(self.call("tasks/detail", key)["connections"]))
         self.call("commands", {"command": {"Remove": key["task_id"]}}, code=5)
         self.assertEqual(self.call("tasks/list", {}), [])
         # Reads cannot produce another notification and start a request loop.
@@ -455,14 +458,14 @@ class NativeTest(LoopbackApi):
             self.assertEqual(result, first)
             delta = self.call("tasks/changes", {"cursor": before["cursor"]})
             self.assertEqual(delta["task_ids"], [first["task_id"]])
-            self.assertEqual(len(self.call("bt/trackers", first)), len(urls))
+            self.assertNotIn("bt_traffic", delta)
             detail = self.call("tasks/inspect", first)
             self.assertEqual(detail["view"]["task"]["policy"], {"Ratio": 3})
             self.assertTrue(detail["view"]["task"]["paused"])
             self.assertFalse(detail["announce_after_complete"])
         self.stop()
         self.port = self.launch()
-        self.assertEqual(len(self.call("bt/trackers", first)), 2)
+        self.assertNotIn("tracker_update", self.call("tasks/inspect", first)["display"])
         self.assertFalse(self.call("tasks/inspect", first)["announce_after_complete"])
         before = self.call("tasks/changes", {})["cursor"]
         updated = self.call("bt/trackers/update", dict(first, urls=[t2], announce_after_complete=True))
@@ -625,7 +628,7 @@ class NativeTest(LoopbackApi):
         traffic = self.call("traffic", dict(key, direction="Download"))
         self.assertEqual(traffic["layers"][-1]["usage"]["transferred"], info["session_body"]["download"])
         self.assertEqual(path.read_bytes(), PAYLOAD)
-        self.assertEqual(self.call("session")["bt_traffic"]["total"], dict(received=0, sent=0))
+        self.assertNotIn("bt_traffic", self.call("session"))
         if os.name == "posix" and os.geteuid() != 0:
             # A completed stream is never opened while loading the task list or restoring its URL.
             healthy = self.call("tasks/add", dict(source=dict(source, url=url + "2"), paused=True))
@@ -653,8 +656,8 @@ class NativeTest(LoopbackApi):
         self.assertFalse(path.exists())
         self.assertEqual(self.call("tasks"), [])
 
-    def test_bt_socket_traffic_matches_tracker_and_peer(self):
-        # Independent counts from the other ends of both TCP channels, including
+    def test_bt_download_upload_and_tracker_lifecycle(self):
+        # Verify protocol messages and the committed task across
         # metadata, a keep-alive, a complete download, a 1:1 upload and the final announce.
         payload = bytes(range(256)) * 4096
         info = (b"d6:lengthi1048576e4:name1:x12:piece lengthi1048576e6:pieces20:"
@@ -666,7 +669,6 @@ class NativeTest(LoopbackApi):
         listener.listen()
         listener.settimeout(8)
         address = b"\x7f\0\0\1" + listener.getsockname()[1].to_bytes(2, "big")
-        tracker = dict(received=0, sent=0)
         peer = dict(received=0, sent=0)
         events = []
 
@@ -679,14 +681,12 @@ class NativeTest(LoopbackApi):
                     return
                 events.append(line)
                 while line:
-                    tracker["sent"] += len(line)
                     if line == b"\r\n":
                         break
                     line = self.rfile.readline(4096)
                 body = b"d8:intervali600e5:peers6:" + address + b"e"
                 reply = (b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
                          + str(len(body)).encode() + b"\r\n\r\n" + body)
-                tracker["received"] += len(reply)
                 self.wfile.write(reply)
 
         server = socketserver.TCPServer(("127.0.0.1", 0), Tracker)
@@ -755,11 +755,7 @@ class NativeTest(LoopbackApi):
         with listener.accept()[0] as conn:
             receive, send = handshake(conn, False)
             self.assertEqual(receive(), b"\x05\0")
-            rows = self.call("bt/peers", key)
-            row = next(r for r in rows if r["endpoint"] == f"127.0.0.1:{listener.getsockname()[1]}")
-            self.assertEqual(row["state"], "connected")
-            self.assertTrue(row["sources"]["tracker"])
-            self.assertEqual(row["swarm"], "V1")
+            self.assertGreaterEqual(self.call("tasks/inspect", key)["connection_count"], 1)
             send(b"\x05\x80")
             self.assertEqual(receive(), b"\x02")
             send(b"")
@@ -785,28 +781,16 @@ class NativeTest(LoopbackApi):
                 peer["sent"] += len(chunk)
         self.assertEqual(path.read_bytes(), payload)
         self.assertEqual(task["verified"], len(payload))
-        quality = self.call("session")["bt_quality"]
-        self.assertEqual(quality["version"], 1)
-        self.assertEqual(quality["metadata"]["verified"], 1)
-        self.assertEqual(quality["direct"]["delivered"], 1)
-        self.assertEqual(quality["rates"]["punch"], {"successes": 0, "settled": 0})
-        again = self.call("session")["bt_quality"]
-        self.assertEqual(quality["run"], again["run"])
-        self.assertGreater(again["sequence"], quality["sequence"])
-        self.assertEqual(again["direct"]["delivered"], 1)
+        self.assertNotIn("bt_quality", self.call("session"))
         end = time.monotonic() + 8
-        while True:
-            session = self.call("session")
-            traffic = session["bt_traffic"]
-            if any(b"event=stopped" in e for e in events) and traffic["tracker_http"] == tracker:
-                break
-            self.assertLess(time.monotonic(), end, (traffic, tracker, len(events)))
+        while not any(b"event=stopped" in e for e in events):
+            self.assertLess(time.monotonic(), end, len(events))
             time.sleep(0.01)
         self.assertTrue(any(b"event=started" in e for e in events))
         self.assertTrue(any(b"event=completed" in e for e in events))
-        self.assertEqual(traffic["peer_tcp"], peer)
-        self.assertEqual(traffic["body"], dict(received=len(payload), sent=len(payload)))
-        self.assertEqual(traffic["total"], {k: tracker[k] + peer[k] for k in tracker})
+        self.assertGreater(peer["received"], len(payload))
+        self.assertGreater(peer["sent"], len(payload))
+        self.assertNotIn("bt_traffic", self.call("session"))
         # 已提交的输出只能按原始磁链和保存目录查回，无需私有种子副本。
         self.assertEqual(self.call("bt/layout", query), layout)
         self.call("bt/layout", dict(query, uri=uri + "&dn=other"), code=5)
@@ -827,10 +811,8 @@ class NativeTest(LoopbackApi):
             self.assertEqual(display["lengths"], [len(payload)])
             self.assertEqual(display["verified_bytes"], [len(payload)])
 
-        history = self.call("bt/peers", key)
-        self.assertTrue(any(item["endpoint"] == row["endpoint"] for item in history))
-        self.assertFalse(any(item["state"] in ("connected", "connecting") for item in history))
-        self.assertTrue(self.call("bt/trackers", key))
+        self.assertEqual(detail["connection_count"], 0)
+        self.assertNotIn("tracker_update", detail["display"])
         self.command({"Priority": [key["task_id"], 2]})
         # 模拟 Flutter 启动前后同步分享设置，未达到目标也不能恢复已完成的任务。
         self.command({"Policy": [key["task_id"], "Unlimited"]})
@@ -853,7 +835,105 @@ class NativeTest(LoopbackApi):
         self.assertEqual(self.call("tasks/list", {}), [])
         self.assertTrue(path.is_file())
 
-    def test_tracker_health_exposes_only_local_endpoints(self):
+    def test_active_magnets_do_not_share_the_metadata_pool(self):
+        import soak_peers as wire
+        self.command({"SetSlots": {"downloads": 3, "uploads": 8}})
+        with ExitStack() as stack:
+            tracker = wire.listener(stack)
+            peers = wire.listener(stack)
+            address = socket.inet_aton("127.0.0.1") + peers.getsockname()[1].to_bytes(2, "big")
+            url = f"http://127.0.0.1:{tracker.getsockname()[1]}/announce"
+            for i in range(3):
+                digest = hashlib.sha1(f"metadata-{i}".encode()).digest()
+                link = f"magnet:?xt=urn:btih:{digest.hex()}&tr=" + quote(url, safe="")
+                self.call("tasks/add", dict(link=link, directory=str(self.root), paused=False))
+                wire.http_reply(wire.accept(stack, tracker), b"d8:intervali600e5:peers6:" + address + b"e")
+                peer = wire.accept(stack, peers)
+                self.assertEqual(wire.read(peer, 68)[28:48], digest)
+                peer.sendall(b"\x13BitTorrent protocol" + bytes(5) + b"\x10\0\0" + digest + b"p"*20)
+                self.assertEqual(wire.receive_bt(peer)[:2], b"\x14\0")
+                wire.send_bt(peer, b"\x14\0d1:md11:ut_metadatai7ee13:metadata_sizei256ee")
+                self.assertEqual(wire.receive_bt(peer)[:2], b"\x14\x07")
+            self.assertEqual(self.call("session")["network"]["connected"], 3)
+            self.command({"Pause": "All"})
+            self.assertEqual(self.call("session")["network"]["connected"], 0)
+
+    def test_bt_admission_precedes_dns_and_resume_restarts_announces(self):
+        import select
+        import soak_peers as wire
+        with ExitStack() as stack:
+            self.command({"SetSlots": {"downloads": 1, "uploads": 8}})
+            tracker = wire.listener(stack)
+            def add(index):
+                url = f"http://127.0.0.1:{tracker.getsockname()[1]}/{index}/announce"
+                link = f"magnet:?xt=urn:btih:{index:040x}&tr=" + quote(url, safe="")
+                return self.call("tasks/add", dict(link=link, directory=str(self.root),
+                                 paused=False))["task_id"]
+
+            def started(index):
+                conn = wire.accept(stack, tracker)
+                head = conn.recv(8192, socket.MSG_PEEK)
+                self.assertTrue(head.startswith(f"GET /{index}/announce".encode()))
+                self.assertIn(b"event=started", head)
+                return conn
+
+            a = add(1)
+            wire.http_reply(started(1), b"d8:intervali7200e5:peers0:e")
+            b = add(2)
+            self.assertFalse(select.select([tracker], [], [], .25)[0])
+            self.command({"Pause": {"Task": a}})
+            started(2)
+            self.command({"Resume": {"Task": a}})
+            self.assertFalse(select.select([tracker], [], [], .25)[0])
+            self.command({"Pause": {"Task": b}})
+            started(1)
+            self.command({"Pause": {"Task": a}})
+            self.assertEqual(self.call("session")["network"]["discoveries"], 0)
+
+    def test_legacy_bt_snapshot_keeps_peers_and_drops_tracker_deadlines(self):
+        self.stop()
+        self.config["start_offline"] = True
+        self.port = self.launch()
+        site = "http://127.0.0.1:45550/announce"
+        key = self.call("tasks/add", dict(link="magnet:?xt=urn:btih:" + "ab"*20,
+                       directory=str(self.root), trackers=[site], paused=True))
+        self.stop()
+        db = self.root / "application" / "db" / "tasks.sqlite3"
+        task_id = key["task_id"][1]
+        def snapshot(conn):
+            raw, = conn.execute("SELECT snapshot FROM task_resume WHERE task=?", (task_id,)).fetchone()
+            return json.loads(raw)
+        with ExitStack() as stack:
+            conn = sqlite3.connect(db)
+            stack.callback(conn.close)
+            data = snapshot(conn)
+            self.assertEqual(data["trackers"][0]["announces"], [])
+            row = dict(swarm="V1", consecutive_failures=2, next_at_ms=4102444800000)
+            data["trackers"][0]["announces"] = [row]
+            row.update(attempted=True, state="empty", peers=10, last_announce_at=1234,
+                       interval=600, min_interval=120, elapsed_ms=5, seeders=9, leechers=4)
+            history = dict(swarm="V1", last_attempt_at_ms=1234, next_at_ms=None,
+                           transport_failures=1, validation_failures=0)
+            data["peers"] = [dict(endpoint="127.0.0.1:51413", history=[dict(history, delivered=True,
+                             sources=dict(explicit=False, tracker=True, pex=False, dht=False))])]
+            conn.execute("UPDATE task_resume SET snapshot=? WHERE task=?",
+                         (json.dumps(data).encode(), task_id))
+            conn.commit()
+        self.port = self.launch()
+        self.assertEqual(self.call("tasks/inspect", key)["connection_count"], 0)
+        for route in ("bt/peers", "bt/trackers"):
+            self.call(route, key, code=5)
+        updated = self.call("bt/trackers/update", dict(key, urls=[site], announce_after_complete=False))
+        self.assertEqual(updated["duplicated"], 1)
+        self.stop()
+        with ExitStack() as stack:
+            conn = sqlite3.connect(db)
+            stack.callback(conn.close)
+            saved = snapshot(conn)
+        self.assertEqual(saved["trackers"][0]["announces"], [])
+        self.assertEqual(saved["peers"], [dict(endpoint="127.0.0.1:51413", history=[history])])
+
+    def test_tracker_settings_work_without_diagnostic_routes(self):
         requests = []
 
         class Tracker(Origin):
@@ -876,7 +956,7 @@ class NativeTest(LoopbackApi):
                + f"&tr={base}/a&tr={base}/a&tr={base}/b?pass=secret")
         key = self.call("tasks/add", dict(paused=True,
                         source=dict(kind="public_magnet", uri=uri, directory=str(self.root))))
-        self.assertEqual(len(self.call("bt/trackers", key)), 3)
+        self.assertNotIn("bt_traffic", self.call("tasks/changes", {}))
         self.assertTrue(self.call("tasks/detail", key)["announce_after_complete"])
         report = self.call("bt/trackers/update", dict(
             key, urls=[f"{base}/a", "bad"], announce_after_complete=False))
@@ -885,22 +965,11 @@ class NativeTest(LoopbackApi):
         self.assertFalse(requests)
         self.command({"Resume": {"Task": key["task_id"]}})
         deadline = time.monotonic() + 5
-        while True:
-            states = self.call("bt/trackers", key)
-            if states and states[-1]["state"] == "empty" and states[1]["state"] == "rejected":
-                break
-            self.assertLess(time.monotonic(), deadline, states)
+        while len(requests) < 2:
+            self.assertLess(time.monotonic(), deadline, requests)
             time.sleep(0.02)
-        self.assertEqual([(s["index"], s["state"]) for s in states],
-                         [(1, "blocked"), (2, "rejected"), (3, "empty")])
-        self.assertEqual(self.call("bt/trackers", key), states)
         self.assertCountEqual(requests, ["/a", "/b"])
-        for direction in ["received", "sent"]:
-            self.assertEqual(sum(s["traffic"][direction] for s in states),
-                             self.call("session")["bt_traffic"]["tracker_http"][direction])
-        self.assertEqual([s["endpoint"] for s in states], ["http://blocked.invalid", base, base])
-        for sensitive in ["secret", "pass=", "/announce", "/b?", "ab" * 20]:
-            self.assertNotIn(sensitive, json.dumps(states))
+        self.assertNotIn("tracker_update", self.call("tasks/inspect", key)["display"])
         self.command({"Remove": key["task_id"]})
 
     def test_interleaved_preview_and_last_selection(self):

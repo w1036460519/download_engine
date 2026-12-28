@@ -45,28 +45,22 @@ impl Context {
     }
 
     fn error(&self, error: Failure) {
-        if self
+        let changed = self
             .status
-            .send_if_modified(|s| s.last_error.replace(error) != Some(error))
-        {
-            if let Peer(BtError::Network(NetworkError::RetryAt(at))) = error {
-                bt_log!(
-                    "peer.backoff task={} retry_ms={}",
-                    self.id.1,
-                    at.saturating_duration_since(Instant::now()).as_millis()
-                );
-            } else {
-                if !temporary(error) {
-                    crate::diagnostics::bt(
-                        self.id,
-                        "bt_error",
-                        true,
-                        format_args!("reason={error:?}"),
-                    );
-                }
-                bt_log!("task.error task={} error={error:?}", self.id.1);
-            }
+            .send_if_modified(|s| s.last_error.replace(error) != Some(error));
+        if changed {
             self.h.events.publish();
+        }
+        // 相邻 Peer 可能因同一原因失败。逐次记录实际失败，状态不变时无需重复刷新界面。
+        if let Peer(BtError::Network(NetworkError::RetryAt(at))) = error {
+            bt_log!(
+                "peer.backoff task={} retry_ms={}",
+                self.id.1,
+                at.saturating_duration_since(Instant::now()).as_millis()
+            );
+        } else if !temporary(error) && (changed || matches!(error, Peer(_))) {
+            crate::diagnostics::bt(self.id, "bt_error", true, format_args!("reason={error:?}"));
+            bt_log!("task.error task={} error={error:?}", self.id.1);
         }
     }
 
@@ -322,10 +316,33 @@ impl Driver {
         let mut changed = Changes::new(&ctx.h);
         let mut epoch = ctx.h.network().epoch();
         let mut metadata = self.cached.take();
+        let mut slot: Option<crate::network::DownloadSlot> = None;
+        let mut paused = false;
         loop {
             let (state, _) = ctx.schedule().await?;
             if state == BtState::Removed {
                 return Ok(());
+            }
+            let interrupted = slot.as_ref().is_some_and(|s| s.cancelled());
+            let was_paused = paused;
+            paused = state == BtState::Paused;
+            if interrupted || (paused && !was_paused && ctx.h.network().task_scoped()) {
+                // 先销毁旧会话及其授权，再为下一次启动重建本轮通告时钟。
+                self.session = self.bound.session(&ctx.config);
+                plan.reset_schedules();
+                slot = None;
+            }
+            if matches!(state, BtState::Resolving | BtState::Downloading) {
+                if slot.is_none() {
+                    slot = ctx.h.network().start_download(ctx.id, crate::Protocol::Bt);
+                    if slot.is_none() {
+                        ctx.publish(BtState::Queued);
+                        changed.changed().await.map_err(|e| Peer(e.into()))?;
+                        continue;
+                    }
+                }
+            } else {
+                slot = None;
             }
             if epoch != ctx.h.network().epoch() || state == BtState::Completed {
                 if epoch != ctx.h.network().epoch() {
@@ -427,6 +444,7 @@ impl Driver {
                 epoch,
                 &mut changed,
                 plan,
+                &mut slot,
             )
             .await;
             match result {
@@ -484,6 +502,7 @@ impl Driver {
         epoch: u64,
         changed: &mut Changes,
         plan: &tracker::Plan,
+        slot: &mut Option<crate::network::DownloadSlot>,
     ) -> Result<Option<Metadata>> {
         ctx.activate(bound, session).await?;
         let transport = match &ctx.config.utp {
@@ -507,6 +526,16 @@ impl Driver {
             let (state, pending) = ctx.schedule().await?;
             if ctx.h.network().epoch() != epoch || live.explicit_revoked() {
                 return Ok(None);
+            }
+            if ctx.h.network().task_scoped() {
+                if slot.as_ref().is_some_and(|s| s.cancelled()) || state == BtState::Paused {
+                    return Ok(None);
+                }
+                if matches!(state, BtState::Completed | BtState::Seeding) {
+                    *slot = None;
+                } else if slot.is_none() {
+                    return Ok(None);
+                }
             }
             // 丢弃发现等待会取消在途通告和查询，但保留站点时钟及候选授权。
             // Peer future 必须继续被轮询，才能释放窗口、读取 EOF 和响应强制关闭。

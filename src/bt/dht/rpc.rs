@@ -108,7 +108,7 @@ impl Core {
                         packet,
                         SocketAddr::V4(addr),
                     )
-                    .map(|n| self.budget.sockets.dht.sent(n))
+                    .map(|_| ())
             })
             .await?;
         Ok(())
@@ -202,7 +202,6 @@ impl Core {
                 }
                 Err(_) => return,
             };
-            self.budget.sockets.dht.received(n);
             let Some(generation) = self.lease.generation() else {
                 continue;
             };

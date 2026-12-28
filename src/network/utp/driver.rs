@@ -118,16 +118,12 @@ impl Driver {
         self.state().await
     }
 
-    async fn initiate(&mut self, sent: impl FnOnce()) -> io::Result<()> {
-        let mut first_send = Some(sent);
+    async fn initiate(&mut self) -> io::Result<()> {
         let mut punch = self.punch.take();
         let seq = punch.as_ref().map_or(1, |p| p.sequence);
         let mut saw_syn = false;
         for seconds in [1, 2, 4, 8] {
             self.send(Kind::Syn, seq, Bytes::new()).await?;
-            if let Some(sent) = first_send.take() {
-                sent();
-            }
             let reply = timeout(Duration::from_secs(seconds), async {
                 while let Some(p) = self.inbound.recv().await {
                     if p.generation != self.generation {
@@ -187,10 +183,10 @@ impl Driver {
         Err(io::ErrorKind::TimedOut.into())
     }
 
-    pub async fn start(&mut self, sent: impl FnOnce()) -> io::Result<()> {
+    pub async fn start(&mut self) -> io::Result<()> {
         match self.syn.take() {
             Some(syn) => self.acknowledge_syn(syn).await?,
-            None => self.initiate(sent).await?,
+            None => self.initiate().await?,
         }
         self.update_credit();
         Ok(())

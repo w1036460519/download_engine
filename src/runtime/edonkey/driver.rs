@@ -163,6 +163,7 @@ impl Driver {
         let mut sources = self.task.changes();
         let mut epoch = self.h.network().epoch();
         let mut files = Files::default();
+        let mut run: Option<crate::network::DownloadSlot> = None;
         let mut slot = None;
         let mut waiting = None;
         let mut peers = Peers::default();
@@ -198,9 +199,27 @@ impl Driver {
                 retry = None;
                 epoch = current;
             }
+            if run.as_ref().is_some_and(|r| r.cancelled()) {
+                run = None;
+                peers = Peers::default();
+                exchange = None;
+            }
             if state != State::Downloading {
+                run = None;
                 waiting = None;
                 slot = None;
+            } else if self.h.network().task_scoped() {
+                if run.is_none() {
+                    run = self
+                        .h
+                        .network()
+                        .start_download(self.task.id(), crate::Protocol::Ed2k);
+                    if run.is_none() {
+                        self.publish(State::Queued, &files);
+                        changed.changed().await?;
+                        continue;
+                    }
+                }
             } else if slot.is_none() {
                 self.publish(State::Queued, &files);
                 // 保留排队顺序，收到网络或管理事件时先重新检查任务状态。

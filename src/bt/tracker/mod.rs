@@ -1,17 +1,17 @@
 //! 由调用方驱动的 Tracker 通告。会话绑定单个任务、单个寻址版本及本机 Peer ID。
 //! 候选只能通过所属会话使用，不能凭任意地址构造私有来源授权。
 //! 从 `Client` 创建 `Session`，再循环调用 `Session::next` 获取候选。
-//! `session` 负责选站和调度，`scheduler` 执行单站请求，`health` 管理配置、统计和恢复。
+//! `session` 负责选站和调度，`scheduler` 执行单站请求，`health` 管理配置、退避和恢复。
 //! `wire` 校验地址并处理 HTTP 报文及共享的回复解析，`udp` 负责 UDP 交换。
-pub use super::resume::TrackerAnnounce;
+use super::resume::TrackerAnnounce;
 mod health;
 mod scheduler;
 mod session;
 mod udp;
 mod wire;
+pub(super) use health::Reachability;
 pub use health::UpdateResult;
-pub(crate) use health::{Plan, Registry, saved_announce, task_endpoints, task_statuses};
-pub use health::{Reachability, TrackerStatus, statuses};
+pub(crate) use health::{Plan, Registry, saved_announce};
 pub use session::Session;
 pub(super) use wire::{parse_url, tiers, valid};
 
@@ -143,7 +143,7 @@ pub struct Report {
     pub next: Option<Instant>,
 }
 
-/// HTTP(S) 和 UDP 共用的通告参数。正文计数与 Tracker 套接字统计分别维护。
+/// HTTP(S) 和 UDP 共用的通告参数。通告的上传量和下载量取自任务正文。
 struct Announce {
     /// 网络寻址用的 20 字节哈希。v2 只在构造寻址值时截取前 20 字节。
     hash: [u8; 20],
@@ -184,8 +184,6 @@ struct Reply {
     /// HTTP(S) 可附带最小间隔，UDP 没有此字段。
     min_interval: Option<u64>,
     /// 站点报告的完整和未完成节点数。缺失与明确返回 0 含义不同。
-    seeders: Option<u32>,
-    leechers: Option<u32>,
     /// 可选的 Tracker ID，仅回送给签发它的站点。
     id: Option<Vec<u8>>,
     /// 按端点去重的候选。紧凑格式不携带 Peer ID。

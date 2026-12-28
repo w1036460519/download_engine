@@ -126,3 +126,32 @@ fn prefer_observed_mapping_then_known_port_and_skip_unavailable_reporters() {
     book.withdraw(unknown);
     assert_eq!(book.reporter(Swarm::V1, target, false), None);
 }
+
+#[test]
+fn early_reply_cannot_confirm_or_consume_a_queued_request() {
+    let mut state = State::default();
+    let key = (
+        ConnectionId::for_test(),
+        SocketAddr::from(([192, 0, 2, 5], 6881)),
+    );
+    let (reply, mut rx) = oneshot::channel();
+    let sent = Arc::new(AtomicBool::new(false));
+    state.waiting.insert(
+        key,
+        Waiting {
+            reply,
+            sent: sent.clone(),
+            queued: CancellationToken::new(),
+        },
+    );
+    assert!(state.reply(key, Ok(())));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    sent.store(true, Ordering::Release);
+    assert!(!state.reply((ConnectionId::for_test(), key.1), Ok(())));
+    assert!(state.reply(key, Err(2)));
+    assert_eq!(rx.try_recv().unwrap(), Err(2));
+    assert!(state.waiting.is_empty());
+}

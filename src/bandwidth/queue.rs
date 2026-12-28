@@ -36,6 +36,7 @@ struct Continuation {
 #[derive(Default)]
 pub(super) struct State {
     pub buckets: HashMap<Scope, Bucket>,
+    pub controls: HashMap<TaskId, Weak<super::ControlQueues>>,
     weights: HashMap<TaskId, usize>,
     queue: VecDeque<Lane>,
     continuation: [Option<Continuation>; 2],

@@ -47,7 +47,7 @@ def launch(root, library, ed):
             api.port, = exchange(host, json.dumps(api.config).encode() + b"\n")
             api.assertGreater(api.port, 0)
             api.call("engine/init", api.config)
-            api.assertEqual(api.call("session")["kernel"]["api_version"], 5)
+            api.assertEqual(api.call("session")["kernel"]["api_version"], 7)
             api.assertTrue((root / "application" / "db" / "tasks.sqlite3").is_file())
             yield api, host
         finally:
@@ -155,8 +155,11 @@ def transfer(api, folder, ed, http, url, hold, payload, sample):
                     pass
             except ConnectionResetError:
                 pass
+    for key in keys[:PEERS]:
+        task = api.call("tasks/inspect", {"task_id": key["task_id"]})["view"]["task"]
+        api.assertEqual((task["verified"], task["uploaded"]), (len(payload), len(payload)))
     remove(api, keys)
-    return until(api, "session", drained)["bt_traffic"]["body"]
+    until(api, "session", drained)
 
 
 def run(args):
@@ -193,9 +196,7 @@ def run(args):
             with tempfile.TemporaryDirectory(dir=root) as tmp_round:
                 folder = Path(tmp_round)
                 batch(api, folder, args.tasks, url, sample)
-                body = transfer(api, folder, ed, http, url, args.hold, payload, sample)
-                total = index * PEERS * len(payload)
-                api.assertEqual(body, dict(received=total, sent=total))
+                transfer(api, folder, ed, http, url, args.hold, payload, sample)
             sample("idle")
         sample("stopped")
 

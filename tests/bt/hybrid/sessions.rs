@@ -177,14 +177,13 @@ async fn mse_binds_initial_hash_before_upgrade_or_direct_v2() {
         let b = Fixture::new().await;
         let download = sample.add(&b).await;
         let cfg = mse::required();
+        let handshakes = crate::observe_handshakes();
         transfer_with(&seed, &download, &b.h, cfg, cfg, Some(initial)).await;
         assert_eq!(fs::read(b.dir.path().join("one")).unwrap(), b"abc");
         assert_eq!(fs::read(b.dir.path().join("two")).unwrap(), sample.data);
-        assert!(download.received_only_via_mse());
-        assert_eq!(b.h.bt_handshakes().outgoing.mse_rc4, 1);
+        assert_eq!(handshakes("Rc4"), (1, 1));
         b.close().await;
     }
-    assert_eq!(a.h.bt_handshakes().incoming.mse_rc4, 2);
     a.close().await;
 }
 

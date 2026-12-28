@@ -1,18 +1,9 @@
 //! 托管连接的暂停复用、空闲超时与名额归还。回环对端直接核对协议帧。
 use super::*;
 
-async fn wait_body_bytes(app: &Runtime, bytes: u128) {
+async fn wait_body_bytes(app: &Runtime, id: download_kernel::TaskId, bytes: u128) {
     timeout(TIME, async {
-        while app
-            .management()
-            .session()
-            .await
-            .unwrap()
-            .bt_traffic
-            .body
-            .received
-            != bytes
-        {
+        while app.task_transferred(id, Down) != bytes {
             tokio::task::yield_now().await;
         }
     })
@@ -340,7 +331,7 @@ async fn one_peer_recycles_windows_and_uploads_across_repeated_pauses() {
     }
     assert_eq!(read(&mut s).await, request(6, 0, 0, 16384));
     send(&mut s, &piece(0, 0, &payload[..16384])).await;
-    wait_body_bytes(&app, payload.len() as u128).await;
+    wait_body_bytes(&app, task.id(), payload.len() as u128).await;
     assert!(
         reply(&site, &response(&[]))
             .await
@@ -360,7 +351,7 @@ async fn one_peer_recycles_windows_and_uploads_across_repeated_pauses() {
         wait(&mut task, BtState::Paused).await;
         assert_eq!(read(&mut s).await, [0]);
         let view = app.management().session().await.unwrap();
-        assert_eq!(view.bt_traffic.body.sent, round as u128 * 16384);
+        assert_eq!(app.task_transferred(id, Upload), round as u128 * 16384);
         assert_eq!(view.windows, Default::default());
         assert_eq!(view.active.uploads, 0);
         assert_eq!(view.network.occupied, 1);
@@ -492,9 +483,9 @@ async fn control_only_peer_releases_its_slot_despite_periodic_keepalives() {
             .session()
             .await
             .unwrap()
-            .bt_traffic
-            .peer_tcp
-            .received;
+            .control_download
+            .bytes
+            .transferred;
         send(&mut s, &[]).await;
         timeout(TIME, async {
             while app
@@ -502,9 +493,9 @@ async fn control_only_peer_releases_its_slot_despite_periodic_keepalives() {
                 .session()
                 .await
                 .unwrap()
-                .bt_traffic
-                .peer_tcp
-                .received
+                .control_download
+                .bytes
+                .transferred
                 < prior + 4
             {
                 tokio::task::yield_now().await;
@@ -537,7 +528,7 @@ async fn paused_peer_releases_partial_frame_before_discard_times_out() {
     let body = piece(0, 0, b"data");
     s.write_u32(body.len() as u32).await.unwrap();
     s.write_all(&body[..body.len() - 2]).await.unwrap();
-    wait_body_bytes(&app, 2).await;
+    wait_body_bytes(&app, task.id(), 2).await;
     command(&app, Command::Pause(Target::Task(task.id()))).await;
     wait(&mut task, BtState::Paused).await;
     assert_eq!(read(&mut s).await, request(8, 0, 0, 4));
@@ -649,7 +640,7 @@ async fn trickling_body_cannot_hold_the_window_indefinitely() {
             advance_peer_clock(6).await;
             s.write_all(b"a").await.unwrap();
         }
-        wait_body_bytes(&app, n).await;
+        wait_body_bytes(&app, task.id(), n).await;
         timeout(TIME, async {
             loop {
                 let state = app.management().snapshot(task.id()).await.unwrap().task;

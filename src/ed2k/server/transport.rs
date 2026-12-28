@@ -119,7 +119,7 @@ impl Transport {
         };
         let Some(workers) = workers else {
             return Ok(Self {
-                input: Input::new(ReadHalf::Tcp(rx.into()), Decoder::default()),
+                input: Input::new(ReadHalf::Tcp(rx), Decoder::default()),
                 output,
             });
         };
@@ -151,7 +151,7 @@ impl Transport {
             &[],
         )?)));
         drop(secret);
-        let mut input = Input::new(ReadHalf::Tcp(rx.into()), decoder);
+        let mut input = Input::new(ReadHalf::Tcp(rx), decoder);
 
         // 公钥之后的协商、填充和普通帧共用流，严禁越过填充预读下一帧。
         let mut method = [0; 7];

@@ -57,14 +57,16 @@ impl Announce {
     }
 }
 
+pub(super) const STAGE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// 一个固定远端的一轮 UDP 通信，连接和通告共享套接字及本地端口。
 struct Datagram<'a> {
     /// 已绑定目标地址的套接字，由内核过滤其他来源的报文。
     socket: UdpSocket,
     /// 与其他协议共享的带宽预算，每次重传都要重新申请。
     budget: &'a Bandwidth,
-    /// 统计实际收发，包括重传和读取后因事务号不符而丢弃的回复。
-    meter: &'a crate::bandwidth::Meter,
+    // 应用的整站截止，直接调用协议库时沿用调用方自己的期限。
+    deadline: Option<Instant>,
     /// 网络许可的撤销信号，用于中断等待带宽的操作。
     cancel: &'a CancellationToken,
 }
@@ -74,22 +76,30 @@ impl Datagram<'_> {
     async fn exchange(&self, request: &[u8], expires: Option<Instant>) -> Result<Option<Vec<u8>>> {
         // 多收一个字节，区分恰好达到上限的合法回复与被套接字截断的超长报文。
         let mut data = vec![0; MAX_RESPONSE + 1];
+        // 连接 ID 和通告分别从首次成功发送计时。第 15 秒重发不延长截止。
+        let mut stage_end = self.deadline;
         for retry in 0..=8 {
             self.socket.writable().await?;
             let sent = self
                 .budget
                 .control_message(Upload, request.len(), self.cancel, || {
+                    if self.cancel.is_cancelled()
+                        || stage_end.is_some_and(|end| Instant::now() >= end)
+                    {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
                     if expires.is_some_and(|t| Instant::now() >= t) {
                         return Err(std::io::ErrorKind::TimedOut.into());
                     }
-                    self.socket.try_send(request).map(|n| {
-                        self.meter.sent(n);
-                        self.budget.sockets.tracker_udp.sent(n)
-                    })
+                    self.socket.try_send(request).map(|_| ())
                 })
                 .await;
             match sent {
                 Ok(()) => (),
+                Err(_) if self.cancel.is_cancelled() => return Err(Failure::Cancelled),
+                Err(_) if stage_end.is_some_and(|end| Instant::now() >= end) => {
+                    return Err(Failure::Timeout);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Ok(None),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     return Err(Failure::Busy);
@@ -98,17 +108,21 @@ impl Datagram<'_> {
             }
             // 重传等待从 15 秒起翻倍，连接 ID 有效期和外层请求超时都可能提前结束等待。
             let mut until = Instant::now() + Duration::from_secs(15 << retry);
+            if retry == 0 {
+                stage_end = stage_end.map(|end| end.min(Instant::now() + STAGE_TIMEOUT));
+            }
+            if let Some(end) = stage_end {
+                until = until.min(end);
+            }
             if let Some(end) = expires {
                 until = until.min(end);
             }
             while let Ok(result) = timeout_at(until, self.socket.recv(&mut data)).await {
                 let n = result?;
-                self.meter.received(n);
-                self.budget.sockets.tracker_udp.received(n);
                 self.budget
                     .control_message(Download, n.max(1), self.cancel, || Ok(()))
                     .await?;
-                // 先计量再检查事务号。迟到的旧回复也占用带宽，但不能延长本轮等待。
+                // 先结算控制预算再检查事务号。迟到的旧回复也占用带宽，但不能延长本轮等待。
                 if n < 8 || data[4..8] != request[12..16] {
                     continue;
                 }
@@ -123,6 +137,9 @@ impl Datagram<'_> {
                 }
                 data.truncate(n);
                 return Ok(Some(data));
+            }
+            if stage_end.is_some_and(|end| Instant::now() >= end) {
+                return Err(Failure::Timeout);
             }
             if expires.is_some_and(|t| Instant::now() >= t) {
                 return Ok(None);
@@ -139,7 +156,7 @@ pub(super) async fn send(
     msg: &Announce,
     budget: &Bandwidth,
     cancel: &CancellationToken,
-    meter: &crate::bandwidth::Meter,
+    deadline: Option<Instant>,
 ) -> Result<Reply> {
     let local = if address.is_ipv4() {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
@@ -151,7 +168,7 @@ pub(super) async fn send(
     let io = Datagram {
         socket,
         budget,
-        meter,
+        deadline,
         cancel,
     };
     loop {
@@ -168,12 +185,10 @@ pub(super) async fn send(
             continue;
         };
         // BEP 15 的前两个字段已验证。随后依次为间隔、未完成节点数、做种节点数。
-        let [_, _, interval, leechers, seeders, ..] = response.as_chunks::<4>().0 else {
+        let [_, _, interval, _, _, ..] = response.as_chunks::<4>().0 else {
             return Err(Failure::Malformed);
         };
         let mut reply = Reply::new(u64::from(u32::from_be_bytes(*interval)));
-        reply.leechers = Some(u32::from_be_bytes(*leechers));
-        reply.seeders = Some(u32::from_be_bytes(*seeders));
         reply.compact(&response[20..], address.is_ipv6())?;
         return Ok(reply);
     }

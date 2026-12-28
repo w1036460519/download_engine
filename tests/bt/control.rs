@@ -310,20 +310,17 @@ async fn keepalive_refreshes_idle_but_cannot_extend_a_block_request() {
     assert_eq!(read(&mut s).await, [2]);
     let bw = f.h.bandwidth();
     for pending in [false, true] {
-        let before = bw.bt_traffic();
+        let before = bw.control_usage(Down).bytes.transferred;
         advance().await;
         send(&mut s, &[]).await;
         timeout(Duration::from_millis(500), async {
-            while bw.bt_traffic().peer_tcp.received < before.peer_tcp.received + 4 {
+            while bw.control_usage(Down).bytes.transferred < before + 4 {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        let after = bw.bt_traffic();
-        assert_eq!(after.peer_tcp.received, before.peer_tcp.received + 4);
-        assert_eq!(after.peer_tcp.sent, before.peer_tcp.sent);
-        assert_eq!(after.body, Default::default());
+        assert_eq!(bw.usage(Scope::Direction(Down)).transferred, 0);
         advance().await;
         if !pending {
             send(&mut s, &[1]).await;

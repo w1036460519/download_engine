@@ -25,3 +25,21 @@ macro_rules! bt_log {
     };
 }
 pub(crate) use bt_log;
+
+/// 仅在通过身份校验后记录一次，正文和元数据共用同一组脱敏字段。
+pub(super) fn connected(
+    task: crate::TaskId,
+    negotiated: &super::mse::Negotiated,
+    utp: bool,
+    metadata: bool,
+) {
+    crate::diagnostics::bt(
+        task,
+        "peer_connected",
+        false,
+        format_args!(
+            "incoming={} mode={:?} utp={utp} metadata={metadata} swarm={:?}",
+            negotiated.incoming, negotiated.mode, negotiated.swarm
+        ),
+    );
+}

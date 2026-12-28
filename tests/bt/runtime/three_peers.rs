@@ -59,8 +59,8 @@ async fn invite_during_backoff(a: &Runtime, c: &Runtime, uploader: &BtTask, reve
     timeout(TIME, async {
         for app in [a, c] {
             loop {
-                let traffic = app.management().session().await.unwrap().bt_traffic;
-                if traffic.peer_utp.sent > 0 {
+                let network = app.management().session().await.unwrap().network;
+                if network.utp_bound && network.dialing > 0 {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -68,7 +68,7 @@ async fn invite_during_backoff(a: &Runtime, c: &Runtime, uploader: &BtTask, reve
         }
     })
     .await
-    .expect("both peers attempted direct µTP");
+    .expect("both peers have started dialing with µTP bound");
     // 模拟 B 暂不允许转发 A 的地址。C 先得到拒绝并进入 10 秒直连退避。
     reveal_a.store(false, Ordering::SeqCst);
     advance_peer_clock(6).await;
@@ -201,16 +201,25 @@ async fn three_peers(path: Path) {
         blocked.send_to(&packet[..n], addr).await.unwrap();
     }
     tokio::join!(connected(&a, 2), connected(&b, 2), connected(&c, 3));
+    let links = a.management().connections(downloader.id()).await.unwrap();
+    assert_eq!(a.task_connection_count(downloader.id()), links.len());
+    assert_eq!(links.len(), 2);
+    let target_path = links
+        .iter()
+        .find(|link| Some(link.id) != via && link.path == download_kernel::network::Path::Utp);
+    assert_eq!(target_path.is_some(), coordinated);
     // B、C 各占一个候选名额，C 的 TCP、µTP 和会合不能额外占用候选名额。
     assert_eq!(a.management().session().await.unwrap().network.sources, 2);
     assert_eq!(a.bt_utp_addr().await, None);
-    let before = b.management().session().await.unwrap();
-    assert_eq!(before.bt_traffic.body.sent, 0);
+    assert_eq!(b.task_transferred(middle.id(), Upload), 0);
     b.set_online(false).await.unwrap();
     // 禁网后 B 立即释放端口。UDP 对端可能收不到 FIN，不能依赖 A 立即察觉 B 离线。
     let offline = b.management().session().await.unwrap();
     assert_eq!(
-        (offline.network.occupied, offline.bt_traffic.body.sent),
+        (
+            offline.network.occupied,
+            b.task_transferred(middle.id(), Upload)
+        ),
         (0, 0)
     );
     connected(&c, 2).await;
@@ -222,12 +231,8 @@ async fn three_peers(path: Path) {
     wait(&mut uploader, BtState::Seeding).await;
     wait(&mut downloader, BtState::Seeding).await;
     assert_eq!(fs::read(da.path().join("out")).unwrap(), b"data");
-    let left = a.management().session().await.unwrap().bt_traffic;
-    let right = c.management().session().await.unwrap().bt_traffic;
-    assert_eq!((left.body.received, right.body.sent), (4, 4));
-    assert_eq!(left.peer_utp.received > 0, coordinated);
-    assert_eq!(right.peer_utp.sent > 0, coordinated);
-    check_quality(&a, &b, &c, path).await;
+    assert_eq!(a.task_transferred(downloader.id(), Down), 4);
+    assert_eq!(c.task_transferred(uploader.id(), Upload), 4);
     if let Some(id) = via {
         // A 从 C 下载期间 B 已离线。推进超过测试配置的空闲期限，旧的 A–B 连接必须释放。
         advance_peer_clock((TIME * 4).as_secs() + 1).await;
@@ -260,60 +265,4 @@ async fn three_peers(path: Path) {
         assert_eq!(view.windows, Default::default());
         app.shutdown().await.unwrap();
     }
-}
-
-// A 的路径贡献按连接首个已验分片计量。B 分别发两条控制帧，不获得 A 或 C 的成功数。
-async fn check_quality(a: &Runtime, b: &Runtime, c: &Runtime, path: Path) {
-    use download_kernel::bt::quality::Sample;
-    let a = a.management().session().await.unwrap().bt_quality;
-    let b = b.management().session().await.unwrap().bt_quality;
-    let c = c.management().session().await.unwrap().bt_quality;
-    let coordinated = u64::from(path != Path::Direct);
-    let mutual = u64::from(path == Path::MutualPex);
-    assert_eq!(a.pex_added, 1);
-    assert_eq!(a.direct.delivered, 1 - coordinated);
-    assert_eq!(
-        (a.requests.sent, a.requests.accepted),
-        (coordinated, coordinated)
-    );
-    assert_eq!(
-        (a.initiator.syn_sent, a.initiator.delivered),
-        (coordinated, coordinated)
-    );
-    let expected = Sample {
-        successes: coordinated,
-        settled: coordinated,
-    };
-    assert_eq!(a.rates.response, expected);
-    assert_eq!(a.rates.connection, expected);
-    assert_eq!(a.rates.punch, expected);
-    assert_eq!(a.rates.download, expected);
-    assert_eq!(
-        (b.relay.queued, b.relay.connect_frames_sent),
-        (coordinated, 2 * coordinated)
-    );
-    assert_eq!(b.relay.rejected, mutual);
-    assert_eq!(b.rates, Default::default());
-    assert_eq!(c.requests.rejected, mutual);
-    assert_eq!(
-        c.rates.connection,
-        Sample {
-            successes: 0,
-            settled: mutual
-        }
-    );
-    assert_eq!(
-        c.rates.download,
-        Sample {
-            successes: 0,
-            settled: mutual
-        }
-    );
-    assert_eq!(c.rates.punch, Default::default());
-    assert_eq!(
-        (c.invitations, c.target.connected),
-        (coordinated, coordinated)
-    );
-    assert_eq!(c.target.syn_sent, coordinated);
-    assert_eq!(c.target.delivered, 0);
 }

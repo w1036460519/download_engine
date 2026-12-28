@@ -119,8 +119,13 @@ impl Magnet {
             };
             id
         };
+        let mut owner = h.for_task(id);
+        if h.network().task_scoped() {
+            // 同一解析任务的所有候选共享两份元数据缓冲，其他任务独立。
+            owner.bt.metadata = Budget::default();
+        }
         Ok(MagnetTask {
-            h: h.clone(),
+            h: owner,
             id,
             key,
             magnet: Arc::new(self),

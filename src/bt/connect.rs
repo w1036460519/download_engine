@@ -19,19 +19,15 @@ const UPGRADE: u8 = 0x10;
 
 #[derive(Clone)]
 pub(super) struct Connector {
-    punch: Option<(
-        super::quality::Counters,
-        std::sync::Arc<super::discovery::Activity>,
-    )>, // 只有收到有效 Connect 的本次拨号允许匹配交叉 SYN
-    utp: Option<UtpEndpoint>, // 重拨继续使用已授权的传输端口
-    counters: mse::Counters,  // 已完成及中断的握手按连接分类
-    workers: mse::Workers,    // 重拨共用引擎计算上限
-    retry: bool,              // 仅初次允许协商回退
-    config: Config,           // 本端与预期对端身份
-    initial: Swarm,           // 出站使用的首个地址
-    v1: Option<[u8; 20]>,     // 仅当 v1 布局验证通过时存在
-    v2: Option<[u8; 20]>,     // 仅在握手边界截断
-    budget: Bandwidth,        // 共享控制预算
+    punch: Option<std::sync::Arc<super::discovery::Activity>>, // 只有收到有效 Connect 的本次拨号允许匹配交叉 SYN
+    utp: Option<UtpEndpoint>,                                  // 重拨继续使用已授权的传输端口
+    workers: mse::Workers,                                     // 重拨共用引擎计算上限
+    retry: bool,                                               // 仅初次允许协商回退
+    config: Config,                                            // 本端与预期对端身份
+    initial: Swarm,                                            // 出站使用的首个地址
+    v1: Option<[u8; 20]>,                                      // 仅当 v1 布局验证通过时存在
+    v2: Option<[u8; 20]>,                                      // 仅在握手边界截断
+    budget: Bandwidth,                                         // 共享控制预算
 }
 
 impl Connector {
@@ -62,7 +58,6 @@ impl Connector {
         Ok(Self {
             punch: None,
             utp: None,
-            counters: h.bt.handshakes.clone(),
             workers: mse::Workers(h.crypto.clone()),
             retry: !incoming && config.encryption.policy == mse::Policy::Allowed,
             initial,
@@ -142,7 +137,7 @@ impl Protocol for Connector {
     }
     async fn dial(&self, address: SocketAddr) -> Result<Stream> {
         // 驱动启动前已扣除实际拨号名额。现在可解除对本任务其他新请求的让位要求。
-        if let Some((_, activity)) = &self.punch {
+        if let Some(activity) = &self.punch {
             activity.dialing();
         }
         let map_error = |e: io::Error| {
@@ -165,18 +160,11 @@ impl Protocol for Connector {
             )
             .await
             .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
-            .map(|s| Stream::bt_tcp(s, &self.budget)),
+            .map(Stream::Tcp),
         }
         .map_err(map_error)?;
         // µTP 创建字节流时还未收到 SYN 的响应。等它就绪后才进入 BT 握手阶段。
-        if let (Some((quality, activity)), Stream::Utp(socket)) = (&self.punch, &stream) {
-            socket
-                .start_with(|| quality.syn(activity))
-                .await
-                .map_err(map_error)?;
-        } else {
-            stream.start().await.map_err(map_error)?;
-        }
+        stream.start().await.map_err(map_error)?;
         Ok(stream)
     }
     type Error = BtError;
@@ -222,11 +210,6 @@ impl Protocol for Connector {
         // 交叉 SYN 可能让本端变成应答方，只改变握手方向，不扩大原候选授权。
         let incoming =
             incoming || self.punch.is_some() && stream.utp().is_some_and(|s| s.accepted_syn());
-        let mut attempt = mse::Attempt {
-            counters: &self.counters,
-            incoming,
-            mode: None,
-        };
         // 首次握手预留重试时间。策略拒绝、身份错误、无效协商字段都不能触发回落。
         let now = Instant::now();
         let end = if self.retry {
@@ -265,7 +248,6 @@ impl Protocol for Connector {
         data.peer_id = peer_id;
         data.incoming = incoming;
         data.extended = extended;
-        attempt.mode = Some(data.mode);
         Ok(data)
     }
 }
@@ -375,7 +357,7 @@ impl Task {
         }
         self.drive(
             self.default_swarm(),
-            Route::Incoming(Stream::bt_tcp(stream, &self.h.bandwidth()), None),
+            Route::Incoming(Stream::Tcp(stream), None),
             config,
             deadline,
             None,
@@ -483,10 +465,7 @@ impl Task {
         .via(utp);
         let activity = origin.as_ref().and_then(|o| o.activity.clone());
         if punch.is_some() {
-            protocol.punch = Some((
-                self.h.bt.quality.clone(),
-                activity.clone().ok_or(BtError::Cancelled)?,
-            ));
+            protocol.punch = Some(activity.clone().ok_or(BtError::Cancelled)?);
             protocol.retry = false;
         }
         let managed = activity.is_some();
@@ -546,7 +525,9 @@ impl Task {
                 );
             }
             let clock = if let Some(activity) = activity {
-                self.h.bt.quality.connected(&activity);
+                activity
+                    .connected
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 session::Clock::Managed(Some(activity))
             } else {
                 session::Clock::Fixed(deadline)
@@ -615,11 +596,6 @@ pub(crate) async fn accept_shared(
 
     let opening = async {
         stream.start().await?;
-        let mut attempt = mse::Attempt {
-            counters: &h.bt.handshakes,
-            incoming: true,
-            mode: None,
-        };
         let budget = h.bandwidth();
         let workers = mse::Workers(h.crypto.clone());
         let mut channel = mse::Channel::new(&mut stream, &budget, &workers);
@@ -672,7 +648,6 @@ pub(crate) async fn accept_shared(
         data.peer_id = peer_id;
         data.extended = extended;
         data.incoming = true;
-        attempt.mode = Some(data.mode);
         Ok::<_, BtError>((task, link, data))
     };
     let (task, link, data) = tokio::select! {

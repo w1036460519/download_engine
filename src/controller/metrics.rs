@@ -383,7 +383,7 @@ impl Samples {
         self.dirty.insert(id);
         if old != entry.rates() || measured && !tick {
             // 断流归零时可能已无网络或写盘事件，按 ID 主动通知详情变化。
-            engine.bandwidth().sockets.activity.task(id);
+            engine.bandwidth().activity.task(id);
         }
         Ok(())
     }

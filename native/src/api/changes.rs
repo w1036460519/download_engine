@@ -170,7 +170,7 @@ impl Service {
         // 两个并发观察者不能按相反顺序提交旧、新快照。
         let mut feed = self.changes.lock().await;
         // 仅在驱动或管理状态变化时扫描任务表。单独的连接/正文变化按 ID 更新，
-        // 共享套接字流量只随本页返回。成功读完快照才推进进度，失败或请求取消仍可重试。
+        // 成功读完快照才推进进度，失败或请求取消仍可重试。
         let rows = if feed.driver.has_changed().map_err(|_| Error::Closed)? {
             let mut observed = feed.driver.clone();
             observed.borrow_and_update();
@@ -180,7 +180,7 @@ impl Service {
         } else {
             None
         };
-        let (details, traffic) = self.kernel.take_io_changes();
+        let details = self.kernel.take_io_changes();
         feed.update(rows, details);
         let mut page = feed.read(request.cursor.as_deref());
         if page["reset"] == false {
@@ -206,7 +206,6 @@ impl Service {
             page["removed"] = super::value(removed)?;
         }
         drop(feed);
-        page["bt_traffic"] = super::value(traffic)?;
         Ok(page)
     }
 }
@@ -223,7 +222,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn writes_and_traffic_share_one_window_and_deliver_the_last_change() {
+    async fn writes_and_task_io_share_one_window_and_deliver_the_last_change() {
         let (driver, rx) = watch::channel(());
         let feed = Changes::new(rx).unwrap();
         let (io, rx) = watch::channel(());

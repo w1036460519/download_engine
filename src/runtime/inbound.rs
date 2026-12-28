@@ -202,7 +202,7 @@ impl Runtime {
                             &requests,
                             &mut peers,
                             config,
-                            Stream::bt_tcp(stream, &h.bandwidth()),
+                            Stream::Tcp(stream),
                             None,
                         );
                     }

@@ -1,4 +1,4 @@
-//! P2P 业务重试按连续失败次数线性增长。计数归各自的 Peer、站点或查找会话所有。
+//! P2P 重试计数归各自的 Peer、站点或查找会话所有。
 use std::time::Duration;
 
 pub(crate) const BT_TRANSPORT: Linear = Linear::seconds(10, 1800);
@@ -6,6 +6,17 @@ pub(crate) const BT_VALIDATION: Linear = Linear::seconds(60, 7200);
 pub(crate) const TRACKER: Linear = Linear::seconds(30, 1800);
 pub(crate) const DHT_LOOKUP: Linear = Linear::seconds(15, 300);
 pub(crate) const ED2K_SERVER: Linear = Linear::seconds(15, 300);
+
+/// 缺少有效元数据大小时从一个校验间隔开始翻倍，沿用校验退避的上限。
+pub(crate) fn metadata_size_delay(failures: u8) -> Duration {
+    let Some(exponent) = failures.checked_sub(1) else {
+        return Duration::ZERO;
+    };
+    BT_VALIDATION
+        .step
+        .saturating_mul(2u32.saturating_pow(u32::from(exponent)))
+        .min(BT_VALIDATION.limit)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Linear {

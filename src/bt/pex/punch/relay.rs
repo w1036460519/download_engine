@@ -24,17 +24,7 @@ impl Channel {
     // B 的响应必须匹配本次请求的连接与数字端点。绝不把 error 当作新的拨号指令。
     fn reply(&self, addr: SocketAddr, result: Reply) -> bool {
         let mut book = self.core.book.lock().unwrap();
-        if let std::collections::hash_map::Entry::Occupied(entry) =
-            book.punch.waiting.entry((self.id, addr))
-        {
-            // 排队阶段的同地址报文不能确认尚未写出的请求，也不能转成被动邀请。
-            if entry.get().dispatch.was_sent() {
-                let tx = entry.remove();
-                let _ = tx.reply.send(result);
-            }
-            return true;
-        }
-        false
+        book.punch.reply((self.id, addr), result)
     }
 
     // C 默认拒绝被动邀请。即使显式开启也只能经普通候选调度、同 IP 限制和连接准入。
@@ -72,7 +62,6 @@ impl Channel {
         state.offers.insert(
             key,
             Invitation {
-                downloading: false,
                 valid: lane.valid.clone(),
                 via: self.id,
                 round,
@@ -81,7 +70,6 @@ impl Channel {
             },
         );
         drop(book);
-        self.core.quality.record(|s| s.invitations += 1);
         bt_log!(
             "punch.connect task={} round={round} role=target via={:?}",
             self.core.task.1,
@@ -117,7 +105,6 @@ impl Channel {
             // B 看不到 A 的 UDP 映射时，不能把 TCP 临时源端口发给 C。
             // 仅本机日志能确定这个前提缺失，第三方返回的错误码单独按原值记录。
             let Some(a_addr) = a.observed() else {
-                self.core.quality.record(|s| s.relay.missing_endpoint += 1);
                 bt_log!(
                     "punch.unavailable task={} from={:?} reason=missing_initiator_endpoint",
                     self.core.task.1,
@@ -148,13 +135,6 @@ impl Channel {
             right.send(destination.frame(Message::Connect(a_addr), initiator.relay_token()));
             left.send(initiator.frame(Message::Connect(addr), destination.relay_token()));
             Ok(())
-        });
-        self.core.quality.record(|s| {
-            if result.is_ok() {
-                s.relay.queued += 1;
-            } else {
-                s.relay.rejected += 1;
-            }
         });
         if let Err(code) = result {
             let book = self.core.book.lock().unwrap();

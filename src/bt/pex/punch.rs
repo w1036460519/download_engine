@@ -5,7 +5,6 @@ mod relay;
 mod tests;
 mod wire;
 use super::{Core, book::Book, channel::Channel, reachable};
-use crate::bt::quality::{Counters, Dispatch, Request};
 use crate::{
     bt::{Result, Swarm, Task, bt_log, session::Gate},
     network::{ConnectionId, direct::Writer},
@@ -59,14 +58,14 @@ struct Lane {
 // 引荐撤回时同时撤销排队中的请求，不能等排队结束才校验授权。
 struct Waiting {
     reply: oneshot::Sender<Reply>,
-    dispatch: Dispatch,
+    // 由发送端在整帧写完后设置，排队期间的早到回复无效。
+    sent: Arc<AtomicBool>,
     queued: CancellationToken,
 }
 
 struct Frame {
     gate: Gate,
-    request: Option<(crate::TaskId, u64, Dispatch)>,
-    connect: bool,
+    request: Option<Arc<AtomicBool>>,
     data: Vec<u8>,
     valid: CancellationToken,
     other: CancellationToken,
@@ -90,7 +89,6 @@ impl Lane {
         Frame {
             gate: self.gate.clone(),
             request: None,
-            connect,
             data: msg.frame(self.code.expect("negotiated holepunch")),
             valid: if connect {
                 self.relay_token()
@@ -105,6 +103,18 @@ impl Lane {
 }
 
 impl State {
+    fn reply(&mut self, key: Key, result: Reply) -> bool {
+        if let std::collections::hash_map::Entry::Occupied(entry) = self.waiting.entry(key) {
+            // 排队阶段的同地址报文不能确认尚未写出的请求，也不能转成被动邀请。
+            if entry.get().sent.load(Ordering::Acquire) {
+                let tx = entry.remove();
+                let _ = tx.reply.send(result);
+            }
+            return true;
+        }
+        false
+    }
+
     pub(super) fn endpoint_changed(&mut self, id: ConnectionId) {
         if let Some(token) = self.lanes.get_mut(&id).and_then(|lane| lane.relay.take()) {
             token.cancel();
@@ -170,7 +180,6 @@ pub(crate) struct Invitation {
     pub(in crate::bt) valid: CancellationToken,
     pub(in crate::bt) via: ConnectionId,
     pub(in crate::bt) round: u64,
-    pub(in crate::bt) downloading: bool, // A 排队时的需求，C 领取时独立判断
     until: Instant,
     used: Arc<AtomicBool>,
 }
@@ -185,7 +194,6 @@ impl Invitation {
 
 pub(in crate::bt) struct Inbox {
     rx: mpsc::Receiver<Frame>,
-    quality: Counters,
     stop: CancellationToken,
 }
 
@@ -213,7 +221,6 @@ impl Channel {
         );
         Some(Inbox {
             rx,
-            quality: self.core.quality.clone(),
             stop: self.core.stop.clone(),
         })
     }
@@ -257,12 +264,8 @@ pub(in crate::bt) async fn serve(inbox: Option<Inbox>, writer: Writer) -> Result
             match result {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Ok(true) => {
-                    if frame.connect {
-                        inbox.quality.record(|s| s.relay.connect_frames_sent += 1);
-                    }
-                    if let Some((task, round, dispatch)) = frame.request {
-                        dispatch.written();
-                        bt_log!("punch.sent task={} round={round}", task.1);
+                    if let Some(sent) = frame.request {
+                        sent.store(true, Ordering::Release);
                     }
                 }
                 Ok(false) => {}
@@ -347,14 +350,12 @@ pub(in crate::bt) async fn request(
     deadline: Instant,
     activity: Option<&crate::bt::discovery::Activity>,
 ) -> Option<Invitation> {
-    task.h.bt.quality.record(|s| s.requests.considered += 1);
     let core = task.pex().0.lock().unwrap().upgrade()?;
     let until = deadline.min(Instant::now() + RESPONSE);
     if until <= Instant::now() || core.capacity().ok()? == 0 || !(core.settings.peer)(address) {
         return None;
     }
-    let downloading = task.needs_data();
-    let (wait, rx, offer, via_utp, mut observation) = {
+    let (wait, rx, offer, via_utp) = {
         let mut book = core.book.lock().unwrap();
         if book.connected(swarm, address) || book.punch.waiting.len() >= MAX_PENDING {
             return None;
@@ -366,15 +367,14 @@ pub(in crate::bt) async fn request(
         }
         let lane = book.punch.lanes.get(&via)?;
         let slot = lane.tx.try_reserve().ok()?;
-        let observation = Request::queued(&core.quality, downloading);
+        let sent = Arc::new(AtomicBool::new(false));
         let valid = CancellationToken::new();
         let round = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut frame = lane.frame(Message::Rendezvous(address), &valid);
-        frame.request = Some((task.id(), round, observation.dispatch.clone()));
+        frame.request = Some(sent.clone());
         frame.deadline = until;
         slot.send(frame);
         let offer = Invitation {
-            downloading,
             valid: lane.valid.clone(),
             via,
             round,
@@ -386,7 +386,7 @@ pub(in crate::bt) async fn request(
             key,
             Waiting {
                 reply: tx,
-                dispatch: observation.dispatch.clone(),
+                sent,
                 queued: valid.clone(),
             },
         );
@@ -399,7 +399,6 @@ pub(in crate::bt) async fn request(
             rx,
             offer,
             book.live[&via].utp,
-            observation,
         )
     };
     // 获得真实引荐连接的发送位置后才参与本任务的调度。拒绝或取消时随尝试释放。
@@ -431,11 +430,9 @@ pub(in crate::bt) async fn request(
                 "punch.connect task={} round={round} role=initiator",
                 task.id().1
             );
-            observation.accepted();
             Some(offer)
         }
         Ok(Ok(Err(code))) => {
-            observation.rejected();
             bt_log!(
                 "punch.rejected task={} round={round} code={code}",
                 task.id().1
@@ -443,9 +440,6 @@ pub(in crate::bt) async fn request(
             None
         }
         _ => {
-            if result.is_err() && authorized {
-                observation.timeout();
-            }
             bt_log!(
                 "punch.ended task={} round={round} timeout={}",
                 task.id().1,

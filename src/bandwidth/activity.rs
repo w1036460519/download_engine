@@ -1,13 +1,6 @@
 //! 网络层只标记详情失效。每个引擎的宿主读一次后通过自己的游标向多端分发。
-//! 正文和连接能归属任务，BT 套接字可能跨任务复用，因此只提示会话总量变化。
 use crate::TaskId;
-use std::{
-    collections::HashSet,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::HashSet, sync::Mutex};
 use tokio::sync::watch;
 
 // 与宿主无关的空间上限。长期没有消费者时丢弃明细，下次读取要求重建快照。
@@ -15,7 +8,6 @@ const CAPACITY: usize = 4096;
 
 pub(crate) struct Activity {
     wake: watch::Sender<()>,
-    socket: AtomicBool,
     tasks: Mutex<Option<HashSet<TaskId>>>,
 }
 
@@ -23,7 +15,6 @@ impl Default for Activity {
     fn default() -> Self {
         Self {
             wake: watch::channel(()).0,
-            socket: AtomicBool::new(false),
             tasks: Mutex::new(Some(HashSet::new())),
         }
     }
@@ -50,15 +41,7 @@ impl Activity {
         self.wake.send_replace(());
     }
 
-    // 同一批次只唤醒一次。与 take 的交换排序，保证并发 IO 要么计入本次统计，要么唤醒下一次。
-    pub(crate) fn socket(&self) {
-        if !self.socket.swap(true, Ordering::Release) {
-            let _ = self.wake.send(());
-        }
-    }
-
     pub(crate) fn take(&self) -> Option<HashSet<TaskId>> {
-        self.socket.swap(false, Ordering::Acquire);
         self.tasks.lock().unwrap().replace(HashSet::new())
     }
 }

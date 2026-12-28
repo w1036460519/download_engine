@@ -361,7 +361,7 @@ impl Registry {
                     };
                     let driver = driver::Driver {
                         delivery,
-                        h: h.clone(),
+                        h: h.for_task(id),
                         task,
                         config: config.clone(),
                         limits,

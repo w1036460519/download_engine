@@ -101,8 +101,9 @@ async fn encrypted_peers_keep_stream_aligned_after_different_bitfield_segments()
             peer.h.bandwidth().set_control(dir, budget).unwrap();
         }
     }
+    let handshakes = crate::observe_handshakes();
     transfer_with(&seed, &dest, &b.h, mse::required(), mse::required(), None).await;
-    assert!(dest.received_only_via_mse());
+    assert_eq!(handshakes("Rc4"), (1, 1));
     assert_eq!(fs::read(b.dir.path().join("out")).unwrap(), b"X");
     a.close().await;
     b.close().await;

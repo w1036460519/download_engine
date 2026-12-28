@@ -47,8 +47,6 @@ async fn hybrid_magnet_resume_groups_both_swarms_per_url_and_keeps_manual_sites(
         .await
         .unwrap();
     assert_eq!((update.added, update.duplicated, update.total), (1, 2, 2));
-    let rows = app.bt_trackers(id).await.unwrap();
-    assert_eq!(rows.len(), 4);
     app.shutdown().await.unwrap();
 
     let saved = snapshot(&dir, id);
@@ -63,18 +61,19 @@ async fn hybrid_magnet_resume_groups_both_swarms_per_url_and_keeps_manual_sites(
         assert_eq!(announces.len(), 2);
         for (announce, swarm) in announces.iter().zip([Swarm::V1, Swarm::V2]) {
             assert_eq!(announce["swarm"], serde_json::to_value(swarm).unwrap());
-            assert_eq!(announce["requests"], 0);
+            assert_eq!(announce["attempted"], false);
+            assert_eq!(announce.as_object().unwrap().len(), 5);
+            assert!(announce.get("requests").is_none() && announce.get("traffic").is_none());
         }
     }
 
-    // 尚未挂接来源时只读历史。查询结果不能带出原始站点地址或访问参数。
     let app = open(&dir).await;
-    let history = app.bt_trackers(id).await.unwrap();
-    assert_eq!(history, rows);
-    let public = serde_json::to_string(&history).unwrap();
-    assert!(!public.contains("127.0.0.1") && !public.contains("secret"));
+    assert_eq!(
+        app.saved_bt_announce_after_complete(id).await.unwrap(),
+        Some(false)
+    );
+    assert!(app.bt_announce_after_complete(id).is_none());
     app.restore_bt(id, source(), cfg).await.unwrap();
-    assert_eq!(app.bt_trackers(id).await.unwrap(), rows);
     assert_eq!(app.bt_announce_after_complete(id), Some(false));
     app.shutdown().await.unwrap();
 }
@@ -124,9 +123,12 @@ async fn offline_merge_keeps_both_bound_swarms_when_magnet_only_declared_one() {
         let task = app.add_bt(source, cfg.clone(), true).await.unwrap();
         let id = task.id();
         task.bind_files(files(&dir, 4)).await.unwrap();
-        let bound = app.bt_trackers(id).await.unwrap();
-        assert_eq!(bound.len(), 2);
         app.shutdown().await.unwrap();
+        let bound = snapshot(&dir, id);
+        assert_eq!(
+            bound["trackers"][0]["announces"].as_array().unwrap().len(),
+            2
+        );
 
         // 重启后不恢复驱动，直接用原始单哈希磁链追加站点。两个站点都应保留双版本。
         let app = open(&dir).await;
@@ -139,17 +141,14 @@ async fn offline_merge_keeps_both_bound_swarms_when_magnet_only_declared_one() {
         )
         .await
         .unwrap();
-        let saved = app.bt_trackers(id).await.unwrap();
-        assert_eq!(saved.len(), 4);
-        for old in bound {
-            assert!(saved.contains(&old));
-            assert!(
-                saved
-                    .iter()
-                    .any(|row| row.index == 2 && row.swarm == old.swarm)
-            );
-        }
         app.shutdown().await.unwrap();
+        let saved = snapshot(&dir, id);
+        assert_eq!(saved["trackers"][0], bound["trackers"][0]);
+        assert_eq!(saved["trackers"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            saved["trackers"][1]["announces"],
+            bound["trackers"][0]["announces"]
+        );
     }
 }
 
@@ -182,8 +181,8 @@ async fn private_torrent_resume_preserves_tiers_and_rejects_extra_sites() {
         .update_bt_trackers(id, vec!["http://127.0.0.1/other".into()], None)
         .await;
     assert!(matches!(result, Err(Error::Blocked)));
-    assert_eq!(app.bt_trackers(id).await.unwrap().len(), 2);
     app.shutdown().await.unwrap();
+    assert_eq!(snapshot(&dir, id)["trackers"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -201,8 +200,8 @@ async fn offline_tracker_edits_preserve_peer_history_without_redialing() {
     let peer = &saved["peers"][0];
     assert_eq!(peer["endpoint"], remote.local_addr().unwrap().to_string());
     let history = &peer["history"][0];
-    assert_eq!(history["sources"]["tracker"], true);
-    assert_eq!(history["successes"], 1);
+    assert!(history.get("sources").is_none() && history.get("delivered").is_none());
+    assert!(history.get("successes").is_none() && history.get("failures").is_none());
     assert!(history["last_attempt_at_ms"].is_u64());
 
     // 无驱动时的两个编辑都应保留，不能用各自读到的旧快照覆盖另一项。

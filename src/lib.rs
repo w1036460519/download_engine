@@ -17,9 +17,7 @@ pub mod storage;
 mod task;
 pub mod transfer;
 
-pub use bandwidth::{
-    Bandwidth, BtTraffic, ControlBudget, ControlUsage, Limit, PeerId, Scope, SocketBytes, Usage,
-};
+pub use bandwidth::{Bandwidth, ControlBudget, ControlUsage, Limit, PeerId, Scope, Usage};
 pub use controller::{EngineHandle, Management};
 pub use model::{
     Direction, Download, Error, Protocol, Share, SharePolicy, Snapshot, TaskId, TaskKey,

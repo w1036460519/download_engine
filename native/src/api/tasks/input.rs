@@ -164,7 +164,7 @@ impl Service {
                 torrent,
             )
             .await?;
-        let appended = self.append_trackers(id, record.trackers, true).await;
+        let appended = self.append_trackers(id, record.trackers).await;
         self.changes.lock().await.notify(id);
         appended?;
         self.added(kind, id).await
@@ -216,9 +216,7 @@ impl Service {
             .merge_bt_trackers(id, source, client, trackers, announce)
             .await
             .map_err(bt_error)?;
-        let result = super::value(update)?;
-        self.tracker_updates.lock().await.insert(id, result.clone());
-        Ok(result)
+        super::value(update)
     }
 
     // 已暂停或尚未调度的任务不一定存在网络驱动，更新站点不需要为此启动下载。
@@ -245,20 +243,9 @@ impl Service {
         Ok(result)
     }
 
-    async fn append_trackers(
-        &self,
-        id: TaskId,
-        urls: Vec<String>,
-        report: bool,
-    ) -> Result<(), Error> {
+    async fn append_trackers(&self, id: TaskId, urls: Vec<String>) -> Result<(), Error> {
         if !urls.is_empty() {
-            let update = self.kernel.update_bt_trackers(id, urls, None).await?;
-            if report {
-                self.tracker_updates
-                    .lock()
-                    .await
-                    .insert(id, super::value(update)?);
-            }
+            self.kernel.update_bt_trackers(id, urls, None).await?;
         }
         Ok(())
     }
@@ -312,7 +299,7 @@ impl Service {
             None,
         )
         .await?;
-        self.append_trackers(id, record.trackers, false).await
+        self.append_trackers(id, record.trackers).await
     }
 
     async fn schedule_row(&self, row: TaskStatus, retry: bool) -> Result<(), Error> {

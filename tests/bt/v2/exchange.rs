@@ -270,10 +270,10 @@ async fn mse_rc4_preserves_v2_proofs_and_short_final_block() {
     let b = Fixture::new().await;
     let dest = sample.add(&b).await;
     let cfg = mse::required();
+    let handshakes = crate::observe_handshakes();
     transfer_with(&source, &dest, &b.h, cfg, cfg, None).await;
     assert_eq!(fs::read(b.dir.path().join("out")).unwrap(), sample.data);
-    assert_eq!(b.h.bt_handshakes().outgoing.mse_rc4, 1);
-    assert_eq!(a.h.bt_handshakes().incoming.mse_rc4, 1);
+    assert_eq!(handshakes("Rc4"), (1, 1));
     a.close().await;
     b.close().await;
 }
@@ -390,6 +390,7 @@ async fn tracker_btmh_reuses_announce_and_peer_across_mse_metadata_binding_and_d
         expected_peer: Some(OUR),
         ..mse::required()
     };
+    let handshakes = crate::observe_handshakes();
     let ((), metadata) = tokio::join!(serve(), first.peers[0].fetch(cfg, Instant::now() + TIME));
     let metadata = metadata.unwrap();
     assert_eq!(metadata.metainfo(), sample.metainfo());
@@ -414,7 +415,7 @@ async fn tracker_btmh_reuses_announce_and_peer_across_mse_metadata_binding_and_d
     let ((), done) = tokio::join!(serve(), peers[0].connect(cfg, Instant::now() + TIME));
     done.unwrap();
     assert_eq!(fs::read(b.dir.path().join("out")).unwrap(), sample.data);
-    assert_eq!(b.h.bt_handshakes().outgoing.mse_rc4, 2);
+    assert_eq!(handshakes("Rc4"), (2, 2));
     let (completed, request) = announce(&tracker, &mut session, &response(&[])).await;
     assert_eq!(completed.event, Event::Completed);
     assert!(request.contains(&format!("downloaded={}&left=0", sample.data.len())));

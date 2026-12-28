@@ -83,8 +83,6 @@ impl Worker {
             active: self.scheduler.usage(),
             windows: self.scheduler.pool.usage(),
             network: self.network.usage(),
-            bt_traffic: bw.bt_traffic(),
-            bt_quality: self.engine.bt.quality.snapshot(),
             control_download: bw.control_usage(Direction::Download),
             control_upload: bw.control_usage(Direction::Upload),
         }

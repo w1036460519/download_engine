@@ -186,10 +186,7 @@ async fn cancellation_waits_for_the_last_write_before_reissuing_the_claim() {
     let task = task(&h, &dir).await;
     let remote = offered(1);
     let mut piece = task.claim(&remote, &mut 0).unwrap();
-    Arc::get_mut(&mut piece)
-        .unwrap()
-        .written(0..1, true)
-        .unwrap();
+    Arc::get_mut(&mut piece).unwrap().written(0..1).unwrap();
     queue_next(&mut piece);
     let writer = piece.clone();
     drop(piece);
@@ -221,10 +218,7 @@ async fn piece_is_registered_once_until_verified() {
         &registered.upgrade().unwrap(),
         OwnedMutexGuard::mutex(second.piece.as_ref().unwrap())
     ));
-    Arc::get_mut(&mut second)
-        .unwrap()
-        .written(0..1, false)
-        .unwrap();
+    Arc::get_mut(&mut second).unwrap().written(0..1).unwrap();
     drop(second);
 
     let mut third = task.claim(&remote, &mut 0).unwrap();
@@ -280,19 +274,17 @@ fn out_of_order_intervals_and_pending_never_overlap() {
         ));
     }
     p.pending.remove(1);
-    p.written(16..32, true).unwrap();
+    p.written(16..32).unwrap();
     assert_eq!(p.missing, [0..16, 32..64]);
-    assert!(p.written(16..32, true).is_err());
+    assert!(p.written(16..32).is_err());
     assert_eq!(p.next_range(16, false), Some(48..64));
     p.pending.clear();
     p.begin();
     assert_eq!(p.next_range(16, false), Some(0..16));
-    p.written(0..16, false).unwrap();
-    p.written(32..64, false).unwrap();
-    assert!(p.has_plain());
+    p.written(0..16).unwrap();
+    p.written(32..64).unwrap();
     assert!(p.missing.is_empty());
     assert!(p.retry_inherited());
-    assert!(!p.has_plain());
     assert_eq!(p.next_range(16, false), Some(16..32));
     assert!(!p.retry_inherited());
 }
@@ -318,7 +310,7 @@ async fn only_written_data_extends_the_piece_deadline() {
         Some(first + Duration::from_secs(30))
     );
     piece.remove_request(1);
-    piece.written(16..32, false).unwrap();
+    piece.written(16..32).unwrap();
     assert_eq!(
         piece.stall_deadline(idle),
         Some(first + Duration::from_secs(50))

@@ -228,6 +228,7 @@ async fn only_live_approved_connections_are_forwarded_and_withdrawn_once_per_min
 
 #[tokio::test]
 async fn inbound_filters_dual_stack_flags_and_hot_policy_then_revokes_on_disable() {
+    let handshakes = crate::observe_handshakes();
     let f = Fixture::new().await;
     let task = f.task(b"data", 4).await;
     let allowed = Arc::new(AtomicBool::new(true));
@@ -288,7 +289,7 @@ async fn inbound_filters_dual_stack_flags_and_hot_policy_then_revokes_on_disable
         peers[0].connect(config(), end()).await,
         Err(BtError::Cancelled)
     );
-    assert_eq!(f.h.bt_handshakes().outgoing.plain, 1);
+    assert_eq!(handshakes("Plain").1, 1);
     drop(s);
     job.await.unwrap().unwrap();
     f.close().await;

@@ -19,7 +19,10 @@ use crate::{
     },
 };
 use std::{net::SocketAddr, sync::Arc};
-use tokio::time::{Instant, timeout};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::{Instant, timeout},
+};
 
 #[derive(Clone, Copy)]
 struct Destination<'a> {
@@ -66,10 +69,10 @@ impl Peer {
                     | Event::Interested(_) => {}
                     Event::Extended(0, body) => {
                         self.extensions.update(&body, false)?;
-                        self.extensions.id()?;
                         if hello {
                             return Ok(Event::Extended(0, body));
                         }
+                        self.extensions.id()?;
                     }
                     Event::Extended(extension::LOCAL, body) => match extension::parse(&body)? {
                         Message::Request(index) => {
@@ -98,9 +101,15 @@ impl Peer {
         Ok(())
     }
 
-    async fn info(&mut self) -> Result<Vec<u8>> {
+    async fn info(&mut self, budget: &Arc<Semaphore>) -> Result<(Vec<u8>, OwnedSemaphorePermit)> {
         self.start().await?;
-        let size = self.extensions.size.ok_or(MetadataRejected)?;
+        // 首次握手必须给出总大小，不能用第 0 块响应中的 total_size 探测。
+        let size = self.extensions.size.ok_or(BtError::MetadataSize)?;
+        self.extensions.id()?;
+        let permit = budget
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Busy)?;
         let mut raw = Vec::new();
         for index in 0..size.div_ceil(BLOCK) {
             self.send(&self.extensions.request(index)?).await?;
@@ -119,7 +128,7 @@ impl Peer {
                 _ => return Err(Wire),
             }
         }
-        Ok(raw)
+        Ok((raw, permit))
     }
 
     async fn hashes(&mut self, query: Query) -> Result<Vec<Hash>> {
@@ -182,6 +191,7 @@ impl MagnetTask {
         }
         let swarm = negotiated.swarm;
         let utp = socket.utp();
+        crate::bt::diagnostics::connected(self.id, &negotiated, utp.is_some(), true);
         let (input, output) = socket.into_split();
         let (input, encoder) = negotiated.split(input);
         let reader = Reader {
@@ -278,10 +288,6 @@ impl MagnetTask {
             let mut peer = self
                 .open(dest, swarm, self.magnet.v2, config, deadline)
                 .await?;
-            let permit = budget
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Error::Busy)?;
             bt_log!(
                 "metadata.handshake task={} swarm={swarm:?} utp={}",
                 self.id.1,
@@ -293,7 +299,7 @@ impl MagnetTask {
                 biased;
                 _ = channel.cancelled()=>return Err(BtError::Cancelled),
                 result = async {
-                    let raw=peer.info().await?;
+                    let (raw, permit) = peer.info(budget).await?;
                     tokio::task::spawn_blocking(move || Plan::new(&magnet,raw).map(|p| (p,permit)))
                         .await.map_err(|_| BtError::Cancelled)?
                 } => result?,
@@ -313,7 +319,10 @@ impl MagnetTask {
                 biased;
                 _ = channel.cancelled()=>Err(BtError::Cancelled),
                 result = async {
-                    if redial {peer.start().await?;}
+                    if redial {
+                        peer.start().await?;
+                        peer.extensions.id()?;
+                    }
                     peer.layers(&mut plan).await?;
                     peer.finish().await?;
                     tokio::task::spawn_blocking(move || {

@@ -215,7 +215,7 @@ impl Link {
         }
         shared.changed.send_replace(());
         Ok(Task {
-            h: h.clone(),
+            h: h.for_task(id),
             id,
             file,
             shared,

@@ -164,16 +164,8 @@ async fn rendezvous_after_both_direct_paths_fail_transfers_from_c() {
     finished(&site_a).await;
     wait(&mut downloader, BtState::Seeding).await;
     assert_eq!(fs::read(dir_a.path().join("out")).unwrap(), b"data");
-    let left = a.management().session().await.unwrap();
-    let right = c.management().session().await.unwrap();
-    assert_eq!(left.bt_traffic.body.received, 4);
-    assert_eq!(right.bt_traffic.body.sent, 4);
-    assert!(left.bt_traffic.peer_utp.received > 4 && right.bt_traffic.peer_utp.sent > 4);
-    assert_eq!(left.bt_quality.rates.download.successes, 1);
-    // C 已做种才收到邀请，不能把它列进下载转化的分母。
-    let target = right.bt_quality.target;
-    assert_eq!(target.connected, 1);
-    assert_eq!((target.observing, target.download_settled), (0, 0));
+    assert_eq!(a.task_transferred(downloader.id(), Down), 4);
+    assert_eq!(c.task_transferred(uploader.id(), Upload), 4);
     for app in [a, c] {
         app.set_online(false).await.unwrap();
         let view = app.management().session().await.unwrap();
@@ -252,10 +244,6 @@ async fn denied_utp_never_sends_a_syn_or_requests_rendezvous() {
         .is_err()
     );
     assert_eq!(denied.load(Ordering::SeqCst), 1);
-    let q = app.management().session().await.unwrap().bt_quality;
-    assert_eq!(q.direct.failures.policy, 1);
-    assert_eq!(q.requests, Default::default());
-    assert_eq!(q.rates, Default::default());
     assert_eq!(app.management().session().await.unwrap().network.dialing, 0);
     app.set_online(false).await.unwrap();
     app.shutdown().await.unwrap();
@@ -298,10 +286,6 @@ async fn wrong_infohash_and_handshake_timeout_do_not_trigger_transport_fallback(
         }
         quiet(&remote).await;
         assert_eq!(utp.load(Ordering::SeqCst), 0);
-        let q = app.management().session().await.unwrap().bt_quality;
-        assert_eq!(q.direct.failures.identity, u64::from(wrong_hash));
-        assert_eq!(q.direct.failures.timeout, u64::from(!wrong_hash));
-        assert_eq!(q.initiator.attempts, 0);
         app.set_online(false).await.unwrap();
         app.shutdown().await.unwrap();
     }
@@ -328,10 +312,7 @@ async fn pending_rendezvous_and_tracker_traffic_leave_room_for_the_coordinated_s
         .unwrap();
     quiet(&extra).await;
     let view = app.management().session().await.unwrap();
-    assert_eq!(
-        (view.network.dialing, view.bt_quality.requests.pending),
-        (1, 1)
-    );
+    assert_eq!(view.network.dialing, 1);
     send(&mut b, &notification(target.local_addr().unwrap())).await;
     let mut packet = [0; 64];
     let (n, from) = timeout(TIME, target.recv_from(&mut packet))
@@ -373,32 +354,11 @@ async fn coordinated_dial_waits_for_rate_capacity_and_obeys_offline() {
             2
         );
         send(&mut b, &notification(target.local_addr().unwrap())).await;
-        timeout(TIME, async {
-            while app
-                .management()
-                .session()
-                .await
-                .unwrap()
-                .bt_quality
-                .requests
-                .accepted
-                == 0
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
         let mut packet = [0; 64];
         assert!(
             timeout(Duration::from_millis(50), target.recv_from(&mut packet))
                 .await
                 .is_err()
-        );
-        let q = app.management().session().await.unwrap().bt_quality;
-        assert_eq!(
-            (q.initiator.syn_sent, q.initiator.failures.capacity),
-            (0, 0)
         );
         if offline {
             app.set_online(false).await.unwrap();
@@ -417,16 +377,14 @@ async fn coordinated_dial_waits_for_rate_capacity_and_obeys_offline() {
             app.set_online(false).await.unwrap();
         }
         let stopped = app.management().session().await.unwrap();
-        assert_eq!(stopped.bt_quality.initiator.syn_sent, u64::from(!offline));
         assert_eq!((stopped.network.occupied, stopped.network.streams), (0, 0));
         app.shutdown().await.unwrap();
     }
 }
 
-/// B 不回复和 B 已回复、C 拒绝真实 SYN 是两个阶段，只有后者进入打洞分母。
+/// 协调端没回复时，即使随后收到迟到的 CONNECT，也不能再向目标拨号。
 #[tokio::test]
-async fn quality_distinguishes_missing_connect_from_a_rejected_punch_syn() {
-    use download_kernel::bt::quality::Sample;
+async fn punch_sends_syn_only_for_a_timely_reply() {
     for answered in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let app = open(&dir).await;
@@ -434,9 +392,6 @@ async fn quality_distinguishes_missing_connect_from_a_rejected_punch_syn() {
         let (_task, mut b) = initiator(&app, &dir, &site).await;
         let target = refuse_direct().await;
         let origin = introduce(&mut b, &target).await;
-        let q = app.management().session().await.unwrap().bt_quality;
-        assert_eq!((q.requests.sent, q.requests.pending), (1, 1));
-        assert_eq!(q.rates, Default::default());
         if answered {
             send(&mut b, &notification(target.local_addr().unwrap())).await;
             let mut packet = [0; 64];
@@ -449,50 +404,14 @@ async fn quality_distinguishes_missing_connect_from_a_rejected_punch_syn() {
             target.send_to(&packet[..n], from).await.unwrap();
         } else {
             advance_peer_clock(6).await;
+            send(&mut b, &notification(target.local_addr().unwrap())).await;
         }
-        let q = timeout(TIME, async {
-            loop {
-                let q = app.management().session().await.unwrap().bt_quality;
-                if q.rates.connection.settled > 0 {
-                    break q;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        let received = u64::from(answered);
-        assert_eq!(
-            q.rates.response,
-            Sample {
-                successes: received,
-                settled: 1
-            }
+        assert!(
+            timeout(Duration::from_millis(150), target.recv(&mut [0; 64]))
+                .await
+                .is_err()
         );
-        assert_eq!(
-            q.rates.connection,
-            Sample {
-                successes: 0,
-                settled: 1
-            }
-        );
-        assert_eq!(
-            q.rates.download,
-            Sample {
-                successes: 0,
-                settled: 1
-            }
-        );
-        assert_eq!(
-            q.rates.punch,
-            Sample {
-                successes: 0,
-                settled: received
-            }
-        );
-        assert_eq!(q.requests.timed_out, 1 - received);
-        assert_eq!(q.initiator.failures.refused, received);
-        assert_eq!(q.initiator.syn_sent, received);
+        assert_eq!(app.management().session().await.unwrap().network.dialing, 0);
         app.set_online(false).await.unwrap();
         app.shutdown().await.unwrap();
     }
@@ -522,14 +441,7 @@ async fn default_declines_unrequested_mismatched_and_late_connect() {
                 .is_err()
         );
     }
-    // 暂停状态可早于会话收到撤销通知。保持立即恢复和迟到应答的竞争，
-    // 在确认两端均未拨号后检查本轮已经结算，不能等到五秒的协调超时。
-    let q = app.management().session().await.unwrap().bt_quality;
-    assert_eq!(
-        (q.requests.sent, q.requests.cancelled, q.requests.pending),
-        (1, 1, 0)
-    );
-    assert_eq!(q.rates, Default::default());
+    assert_eq!(app.management().session().await.unwrap().network.dialing, 0);
     app.set_online(false).await.unwrap();
     app.shutdown().await.unwrap();
 }

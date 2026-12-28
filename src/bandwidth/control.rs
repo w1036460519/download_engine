@@ -47,6 +47,28 @@ impl Control {
 }
 
 impl Bandwidth {
+    // 同一任务入站、出站和发现共用控制报文预算。正文仍使用用户配置的带宽层级。
+    pub(crate) fn for_task(&self, id: crate::TaskId) -> Self {
+        let mut state = self.body.lock().unwrap();
+        if let Some(control) = state.controls.get(&id).and_then(|queues| queues.upgrade()) {
+            return Self {
+                control,
+                ..self.clone()
+            };
+        }
+        let task = Self {
+            control: Arc::default(),
+            ..self.clone()
+        };
+        for dir in [Direction::Download, Direction::Upload] {
+            if let Some(budget) = self.control[dir as usize].lock().unwrap().budget {
+                task.set_control(dir, budget).expect("已通过控制预算校验");
+            }
+        }
+        state.controls.insert(id, Arc::downgrade(&task.control));
+        task
+    }
+
     // 预检固定格式的握手能否装入当前控制预算。实际 I/O 仍需重新竞争令牌。
     pub(crate) fn fits_control(&self, direction: Direction, length: usize) -> bool {
         self.control[direction as usize]
@@ -259,6 +281,17 @@ impl Drop for Message<'_> {
 mod tests {
     use super::*;
     use Direction::Upload;
+
+    #[test]
+    fn control_queues_follow_the_task_while_body_limits_remain_shared() {
+        let base = Bandwidth::new();
+        let a = base.for_task(crate::TaskId(1, 1));
+        let again = base.for_task(crate::TaskId(1, 1));
+        let b = base.for_task(crate::TaskId(1, 2));
+        assert!(Arc::ptr_eq(&a.control, &again.control));
+        assert!(!Arc::ptr_eq(&a.control, &b.control));
+        assert!(Arc::ptr_eq(&a.body, &b.body));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn queued_control_frame_adapts_to_smaller_cap_and_cancellation() {

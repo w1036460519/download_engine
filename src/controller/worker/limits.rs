@@ -61,6 +61,7 @@ impl Worker {
                 }
             }
             Command::SetSlots(slots) => {
+                self.network.set_download_slots(slots.downloads);
                 self.scheduler.slots = slots;
                 self.slots_set = true;
                 self.refresh_clock();

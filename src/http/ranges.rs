@@ -235,7 +235,7 @@ impl<'a> Plan<'a> {
                     queue.push_front((index, piece));
                     if !pending.is_empty() {
                         constrained = true;
-                    } else if let Some(until) = self.job.h.network().dial_retry() {
+                    } else if let Some(until) = self.job.h.network().task_dial_retry(self.job.id) {
                         tokio::time::sleep_until(until).await;
                     } else {
                         return Err(NetworkError::Capacity.into());

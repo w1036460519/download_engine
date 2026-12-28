@@ -29,6 +29,16 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
+    pub(crate) fn for_task(&self, id: crate::TaskId) -> Self {
+        if !self.pool.task_scoped() {
+            return self.clone();
+        }
+        Self {
+            bandwidth: self.bandwidth.for_task(id),
+            ..self.clone()
+        }
+    }
+
     /// 在当前 Tokio 运行时启动独立控制器。没有运行时返回 NoRuntime。
     /// 释放全部句柄或主动 close 后，等待 JoinHandle 可确认现有作业均已退出。
     pub fn start(config: Config) -> Result<(Self, JoinHandle<()>), Error> {
@@ -87,11 +97,7 @@ impl EngineHandle {
             ed2k: engine.ed2k.clone(),
             bt: engine.bt.clone(),
             crypto: Default::default(),
-            network: Network::new(
-                changed.clone(),
-                pool.clone(),
-                bandwidth.sockets.activity.clone(),
-            ),
+            network: Network::new(changed.clone(), pool.clone(), bandwidth.activity.clone()),
             pool: pool.clone(),
             sync: None,
             management: Management { sender, queries },

@@ -147,9 +147,9 @@ impl Settings {
                     uploads: 8,
                 },
                 windows: WindowConfig {
-                    requests: 256,
-                    task_requests: 64,
-                    bytes: 32 << 20,
+                    requests: usize::MAX,
+                    task_requests: usize::MAX,
+                    bytes: 384 << 10, // 每任务上下行共享，最多 24 个标准 BT 块
                     disk_jobs: 16,
                     disk_high: 8 << 20,
                     disk_low: 4 << 20,
@@ -158,15 +158,15 @@ impl Settings {
                 completed_history: 256.try_into().unwrap(),
             },
             network: Limits {
-                connections: 200,
-                per_task: 20,
-                per_ip: 32,
-                per_origin: 32,
+                connections: usize::MAX,
+                per_task: 30,
+                per_ip: usize::MAX,
+                per_origin: usize::MAX,
                 streams_per_connection: 16,
-                task_streams: 32,
+                task_streams: 60, // 同一物理连接可同时上传下载
                 sources: 512,
                 routes: 32,
-                dialing: 200,
+                dialing: usize::MAX,
                 dials_per_second: 20,
                 inbound: if self.bt_inbound || self.ed2k_inbound {
                     32

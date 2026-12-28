@@ -3,7 +3,7 @@ mod schedule;
 use super::{BtConfig, BtUtp};
 use crate::{
     EngineHandle, Error, TaskId,
-    backoff::{BT_TRANSPORT, BT_VALIDATION},
+    backoff::{BT_TRANSPORT, BT_VALIDATION, metadata_size_delay},
     bt::{
         BtError, Config, Metadata, Peer, UtpEndpoint, bt_log,
         discovery::{Activity, Live},
@@ -150,11 +150,10 @@ impl PeerPool {
 }
 
 impl Retry {
-    /// 有效交付清除两类惩罚，保留累计统计和来源。
+    /// 有效交付清除两类惩罚，允许下次正常调度。
     fn delivered(&mut self) {
         self.failures = [0; 2];
-        self.stats.successes = self.stats.successes.saturating_add(1);
-        self.stats.next_at_ms = None;
+        self.timing.next_at_ms = None;
         self.until = None;
         self.direct_backoff = false;
     }
@@ -176,7 +175,7 @@ impl Retry {
         use std::sync::atomic::Ordering::Relaxed;
         let connected = activity.connected.load(Relaxed);
         // 主动打洞可能始于普通拨号，受邀方则可能在调用 punch 之前就因过期退出。
-        let coordinated = dispatched == Priority::Invited || activity.route.get().is_some();
+        let coordinated = dispatched == Priority::Invited || activity.coordinated.load(Relaxed);
         self.direct_backoff = !connected && !coordinated && connection_failed(result);
         let prior = self.until;
         let mut until = self.settle(now, result, activity.verified.load(Relaxed));
@@ -194,15 +193,16 @@ impl Retry {
         if progress || matches!(result, Ok(Some(_))) {
             self.delivered();
         }
-        let (class, policy) = match result {
+        let delay = match result {
             Ok(Some(_)) => return now,
-            Ok(None) => return now + BT_TRANSPORT.step,
+            // 拒绝本次传输只让出调度机会，不增加校验失败次数。
+            Ok(None) | Err(BtError::MetadataRejected) => return now + BT_TRANSPORT.step,
             Err(BtError::Network(NetworkError::RetryAt(at))) => {
                 return (*at).max(now + Duration::from_millis(200));
             }
             // 本机策略可能动态变化。短暂冷却避免持续重复尝试 TCP，但不惩罚对端。
             Err(BtError::Network(NetworkError::Policy)) => return now + Duration::from_secs(30),
-            _ if connection_failed(result) => (0, BT_TRANSPORT),
+            _ if connection_failed(result) => BT_TRANSPORT.failed(&mut self.failures[0]),
             Err(
                 BtError::Timeout
                 | BtError::HandshakeInterrupted
@@ -220,7 +220,11 @@ impl Retry {
                     | ErrorKind::WriteZero
                     | ErrorKind::TimedOut,
                 ),
-            ) => (0, BT_TRANSPORT),
+            ) => BT_TRANSPORT.failed(&mut self.failures[0]),
+            Err(BtError::MetadataSize) => {
+                self.failures[1] = self.failures[1].saturating_add(1);
+                metadata_size_delay(self.failures[1])
+            }
             // 同一种身份拒绝在入站和出站的返回值不同，统一使用协议错误退避。
             Err(
                 BtError::Network(NetworkError::Failed(Failure::Content | Failure::Credentials))
@@ -229,14 +233,11 @@ impl Retry {
                 | BtError::Proof
                 | BtError::HashConflict(_)
                 | BtError::Identity
-                | BtError::Wire
-                | BtError::MetadataRejected,
-            ) => (1, BT_VALIDATION),
+                | BtError::Wire,
+            ) => BT_VALIDATION.failed(&mut self.failures[1]),
             _ => return now + Duration::from_millis(500),
         };
-        let delay = policy.failed(&mut self.failures[class]);
-        self.stats.failures = self.stats.failures.saturating_add(1);
-        self.stats.next_at_ms = Some(wall_ms().saturating_add(delay.as_millis() as u64));
+        self.timing.next_at_ms = Some(wall_ms().saturating_add(delay.as_millis() as u64));
         now + delay
     }
 }
@@ -245,7 +246,6 @@ impl Retry {
 pub(super) struct Peers<'a> {
     plan: &'a Plan,
     task: TaskId,
-    attempts: u64,
     capacity_retry: Option<Instant>,
     limits: Limits,
     epoch: u64,
@@ -269,7 +269,6 @@ impl<'a> Peers<'a> {
         Self {
             plan,
             task,
-            attempts: 0,
             capacity_retry: None,
             limits,
             epoch,
@@ -293,12 +292,10 @@ impl<'a> Peers<'a> {
         self.candidates = candidates.into_iter().map(|p| (key(&p), p)).collect();
         // 首次发现前候选可能为空，保留此前的历史。只有本次重新发现的地址可以入队。
         let mut pool = self.plan.peers.lock().unwrap();
-        for (&key, peer) in &self.candidates {
-            if let Some(retry) = pool.retry_for(key, self.limits.sources, |k| {
+        for &key in self.candidates.keys() {
+            pool.retry_for(key, self.limits.sources, |k| {
                 self.candidates.contains_key(k)
-            }) {
-                retry.observe(peer.origins());
-            }
+            });
         }
         self.plan.changed();
         self.scheduled
@@ -380,41 +377,52 @@ impl<'a> Peers<'a> {
         }
         // 这里只裁剪本轮待调度数。真正的地址、连接和速率准入仍由共享网络层原子检查。
         let network = h.network();
-        let usage = network.usage();
-        let free = self
-            .limits
-            .dialing
-            .saturating_sub(usage.dialing)
-            .min(self.limits.connections.saturating_sub(usage.occupied));
-        if free == 0 {
-            network.bt_dial_room(self.task, self.epoch, 0);
-            // 达到物理连接上限时，普通拨号尚未进入准入层。只为真正到期的候选让位。
-            if usage.occupied >= self.limits.connections && usage.dialing < self.limits.dialing {
-                network.make_room();
+        if network.task_scoped() {
+            if let Some(at) = network.task_dial_retry(self.task) {
+                return Some(at);
             }
-            return Some(now + Duration::from_millis(250));
-        }
-        if let Some(at) = network.dial_retry() {
-            return Some(at);
-        }
-        // Tracker、DHT 和其他任务也在争用全局额度。等待 B 或正在申请协调拨号
-        // 的候选还没有进入 usage.dialing，不能给本任务的普通直连重复分配这份余量。
-        // 只限制本轮新增数，实际拨号仍需重新准入。驱动启动后由网络层计数。
-        let free = free.saturating_sub(network.pending_introductions(self.task, self.epoch));
-        let free = free.saturating_sub(
-            self.plan
-                .peers
-                .lock()
-                .unwrap()
-                .yield_to_tracker(now, self.limits.dialing),
-        );
-        let free = network.bt_dial_room(self.task, self.epoch, free);
-        // 状态通知可能先于新建 Future 的第一次轮询，不能重复消费尚未反映到 usage 的空位。
-        limit = limit
-            .min(self.pending.len().saturating_add(free))
-            .min(usage.connected.saturating_add(self.limits.dialing));
-        if self.pending.len() >= limit {
-            return Some(now + Duration::from_millis(250));
+            limit = network.peer_room(self.task, limit, self.pending.len());
+            if self.pending.len() >= limit {
+                return network.task_dial_retry(self.task);
+            }
+        } else {
+            let usage = network.usage();
+            let free = self
+                .limits
+                .dialing
+                .saturating_sub(usage.dialing)
+                .min(self.limits.connections.saturating_sub(usage.occupied));
+            if free == 0 {
+                network.bt_dial_room(self.task, self.epoch, 0);
+                // 达到物理连接上限时，普通拨号尚未进入准入层。只为真正到期的候选让位。
+                if usage.occupied >= self.limits.connections && usage.dialing < self.limits.dialing
+                {
+                    network.make_room();
+                }
+                return Some(now + Duration::from_millis(250));
+            }
+            if let Some(at) = network.dial_retry() {
+                return Some(at);
+            }
+            // Tracker、DHT 和其他任务也在争用全局额度。等待 B 或正在申请协调拨号
+            // 的候选还没有进入 usage.dialing，不能给本任务的普通直连重复分配这份余量。
+            // 只限制本轮新增数，实际拨号仍需重新准入。驱动启动后由网络层计数。
+            let free = free.saturating_sub(network.pending_introductions(self.task, self.epoch));
+            let free = free.saturating_sub(
+                self.plan
+                    .peers
+                    .lock()
+                    .unwrap()
+                    .yield_to_tracker(now, self.limits.dialing),
+            );
+            let free = network.bt_dial_room(self.task, self.epoch, free);
+            // 状态通知可能先于新建 Future 的第一次轮询，不能重复消费尚未反映到 usage 的空位。
+            limit = limit
+                .min(self.pending.len().saturating_add(free))
+                .min(usage.connected.saturating_add(self.limits.dialing));
+            if self.pending.len() >= limit {
+                return Some(now + Duration::from_millis(250));
+            }
         }
         while let Some(entry) = self.next_candidate(now) {
             if entry.at > now {
@@ -428,19 +436,13 @@ impl<'a> Peers<'a> {
             let invited = entry.priority == Priority::Invited;
             let mut pool = self.plan.peers.lock().unwrap();
             let retry = pool.retry.get_mut(&k).expect("当前候选保留重试记录");
-            retry.stats.last_attempt_at_ms = Some(wall_ms());
+            retry.timing.last_attempt_at_ms = Some(wall_ms());
             self.plan.changed();
-            let direct_retry_ms = if invited {
+            if invited {
                 // 在提交时消费提前调度机会。随后即使任务暂停，也不能让第二份邀请重复提权。
                 retry.direct_backoff = false;
-                retry
-                    .until
-                    .map_or(0, |at| at.saturating_duration_since(now).as_millis())
-            } else {
-                0
-            };
+            }
             let activity = Arc::default();
-            pool.active.insert(k, Arc::downgrade(&activity));
             drop(pool);
             let mut peer = self.candidates[&k].clone();
             self.busy.insert(k, Arc::clone(&activity));
@@ -450,30 +452,6 @@ impl<'a> Peers<'a> {
             let deadline = now + config.session_timeout;
             let resolving = self.resolving;
             let epoch = self.epoch;
-            self.attempts = self.attempts.saturating_add(1);
-            let attempt = self.attempts;
-            // 大型种子可能有成千上万个 Peer，只记录首次拨号和低频进度。
-            if attempt == 1 || attempt.is_multiple_of(64) {
-                crate::diagnostics::bt(
-                    self.task,
-                    "peer_attempt",
-                    false,
-                    format_args!(
-                        "attempt={attempt} metadata={resolving} candidates={}",
-                        self.candidates.len()
-                    ),
-                );
-            }
-            if entry.priority != Priority::Ordinary || attempt <= 4 || attempt.is_multiple_of(16) {
-                bt_log!(
-                    "peer.attempt task={} metadata={resolving} attempt={attempt} swarm={:?} candidates={} priority={:?} explicit={} direct_retry_ms={direct_retry_ms}",
-                    self.task.1,
-                    k.0,
-                    self.candidates.len(),
-                    entry.priority,
-                    peer.has_explicit()
-                );
-            }
             self.pending.push(Box::pin(async move {
                 let result = transport
                     .run(&peer, invited, resolving, connection, deadline, epoch)
@@ -491,7 +469,6 @@ impl<'a> Peers<'a> {
         let key = entry.key;
         let activity = self.busy.remove(&key).expect("active peer");
         let mut pool = self.plan.peers.lock().unwrap();
-        pool.active.remove(&key);
         self.plan.changed();
         // 暂停本身不算失败。但在等待 B 答复时，直连已明确失败，继续后仍要保留其退避。
         if paused && !connection_failed(&result) {
@@ -513,6 +490,8 @@ impl<'a> Peers<'a> {
             return result;
         };
         let until = retry.record(now, &result, &activity, entry.priority);
+        let retry = *retry;
+        drop(pool);
         if retry.failures.iter().any(|&n| n > 0) {
             bt_log!(
                 "peer.retry task={} swarm={:?} failures={:?} wait_ms={}",
@@ -540,7 +519,6 @@ impl Drop for Peers<'_> {
         if !self.busy.is_empty() {
             let mut pool = self.plan.peers.lock().unwrap();
             for (&key, activity) in &self.busy {
-                pool.active.remove(&key);
                 pool.finish_paused(key, activity);
             }
             self.plan.changed();
@@ -557,6 +535,40 @@ mod tests {
     use super::*;
     use crate::bt::Swarm;
     use std::net::SocketAddr;
+
+    #[test]
+    fn missing_metadata_size_doubles_wait_but_a_rejected_block_is_not_a_bad_size() {
+        let mut retry = Retry::default();
+        let activity = Activity::default();
+        let mut now = Instant::now();
+        for seconds in [60, 120, 240, 480, 960, 1920, 3840, 7200, 7200] {
+            let next = retry.record(
+                now,
+                &Err(BtError::MetadataSize),
+                &activity,
+                Priority::Ordinary,
+            );
+            assert_eq!(next - now, Duration::from_secs(seconds));
+            assert_eq!(retry.ready_at(Priority::Ordinary, now), next);
+            assert_eq!(retry.ready_at(Priority::Invited, now), next);
+            now = next;
+        }
+        assert_eq!(metadata_size_delay(u8::MAX), Duration::from_secs(7200));
+        retry.delivered();
+        assert!(retry.timing.next_at_ms.is_none());
+        let next = retry.record(
+            now,
+            &Err(BtError::MetadataRejected),
+            &activity,
+            Priority::Ordinary,
+        );
+        assert_eq!(next - now, BT_TRANSPORT.step);
+        assert_eq!(retry.failures, [0, 0]);
+        assert_eq!(
+            retry.settle(next, &Err(BtError::MetadataSize), false) - next,
+            Duration::from_secs(60)
+        );
+    }
 
     #[test]
     fn tracker_gets_one_bounded_retry_window_only_when_waiting() {
@@ -614,13 +626,12 @@ mod tests {
             assert_eq!(state.ready_at(Priority::Ordinary, next), until);
         }
         // 主动和被动协调都可能在传输层失败。两者都不能触发新的提前邀请。
-        for (path, priority) in [
-            (crate::bt::quality::Path::Initiator, Priority::Ordinary),
-            (crate::bt::quality::Path::Target, Priority::Invited),
-        ] {
+        for priority in [Priority::Ordinary, Priority::Invited] {
             let mut state = retry;
             let punch = Activity::default();
-            punch.route.set(path).unwrap();
+            punch
+                .coordinated
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             let next_retry = state.record(next, &refused, &punch, priority);
             assert!(next_retry > until);
             assert_eq!(state.ready_at(Priority::Invited, next), next_retry);

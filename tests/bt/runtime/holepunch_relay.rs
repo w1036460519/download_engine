@@ -157,9 +157,6 @@ async fn tcp_initiator_needs_a_declared_port_before_relaying_to_c() {
     send(&mut a, &message(3, 0, carol, 0)).await;
     assert_eq!(read(&mut a).await, message(17, 1, carol, 0));
     assert_eq!(read(&mut c).await, message(23, 1, alice, 0));
-    let relay = app.management().session().await.unwrap().bt_quality.relay;
-    assert_eq!((relay.missing_endpoint, relay.rejected), (1, 1));
-    assert_eq!((relay.queued, relay.connect_frames_sent), (1, 2));
     close(app, task).await;
 }
 
@@ -186,9 +183,6 @@ async fn withdrawing_tcp_port_cancels_both_queued_connects_before_the_next_intro
         _ = async {
             barrier(&mut a).await;
             send_parked(&app, &mut a, &message(3, 0, carol, 0)).await;
-            let view = app.management().session().await.unwrap();
-            assert_eq!(view.bt_quality.relay.queued, 1);
-            assert_eq!(view.bt_quality.relay.connect_frames_sent, 0);
             send_parked(&app, &mut a, &port_update(0)).await;
         } => {}
         _ = async {
@@ -203,7 +197,6 @@ async fn withdrawing_tcp_port_cancels_both_queued_connects_before_the_next_intro
     barrier(&mut c).await;
     let view = app.management().session().await.unwrap();
     assert_eq!(view.control_upload.waiting, 0);
-    assert_eq!(view.bt_quality.relay.connect_frames_sent, 0);
     send(&mut a, &port_update(alice.port())).await;
     barrier(&mut a).await;
     advance_peer_clock(2).await;
@@ -274,9 +267,6 @@ async fn relay_forwards_connect_with_each_neighbors_extension_id() {
     assert_eq!(read(&mut a).await, message(17, 1, carol, 0));
     assert_eq!(read(&mut c).await, message(23, 1, alice, 0));
     let view = app.management().session().await.unwrap();
-    let relay = view.bt_quality.relay;
-    assert_eq!((relay.missing_endpoint, relay.rejected), (0, 0));
-    assert_eq!((relay.queued, relay.connect_frames_sent), (1, 2));
     assert_eq!((view.network.connected, view.network.dialing), (2, 0));
     assert_eq!(view.windows, Default::default());
     close(app, task).await;
@@ -289,9 +279,9 @@ async fn send_parked(app: &Runtime, s: &mut TcpStream, msg: &[u8]) {
             .session()
             .await
             .unwrap()
-            .bt_traffic
-            .peer_tcp
-            .received
+            .control_download
+            .bytes
+            .transferred
     };
     let end = received().await + (4 + msg.len() + 4) as u128;
     send(s, msg).await;

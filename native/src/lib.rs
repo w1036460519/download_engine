@@ -22,7 +22,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-const API_VERSION: u16 = 5;
+const API_VERSION: u16 = 7;
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 struct Engine {
     host: Arc<Host>,

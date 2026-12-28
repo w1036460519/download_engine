@@ -72,6 +72,7 @@ pub(super) struct Release(pub Arc<Notify>);
 
 /// 下载名额由同一任务的所有在途请求共享。最后一次写盘结束并归还名额时释放文件。
 struct TransferSlot {
+    // 任务内共用一个 Tokio 互斥锁，同时提供单个写许可和可变文件游标的所有权。
     writers: Option<Arc<Mutex<TaskWriters>>>,
     _release: Release,
 }
@@ -180,7 +181,15 @@ impl Scheduler {
     }
 
     pub fn probe(&mut self, run: Run) -> Result<Probe, Error> {
-        if self.probes.len() >= self.bound {
+        if self.probes.len() >= self.bound
+            && (!self.pool.task_scoped()
+                || self
+                    .probes
+                    .iter()
+                    .filter(|p| p.task == run.task_id())
+                    .count()
+                    >= self.bound)
+        {
             return Err(Error::Busy);
         }
         let slot = Arc::new(TransferSlot {
@@ -234,7 +243,15 @@ impl Scheduler {
                 return Err(Error::Paused);
             }
             e.check_work(r.task, r.upload.as_ref())?;
-            if self.waiting.len() >= self.bound {
+            if self.waiting.len() >= self.bound
+                && (!self.pool.task_scoped()
+                    || self
+                        .waiting
+                        .iter()
+                        .filter(|c| c.request.task == r.task)
+                        .count()
+                        >= self.bound)
+            {
                 return Err(Error::Busy);
             }
             Ok(s.protocol)
@@ -306,11 +323,25 @@ impl Scheduler {
 
     fn pick(&self) -> Option<usize> {
         let counts = self.usage();
+        let scoped = self.pool.task_scoped();
         let mut best = None;
         for (i, c) in self.waiting.iter().enumerate() {
             let id = c.request.task;
             let upload = c.request.upload.is_some();
-            if upload && counts.uploads >= self.slots.uploads {
+            if upload
+                && counts.uploads >= self.slots.uploads
+                && (!scoped
+                    || self
+                        .active
+                        .iter()
+                        .filter(|a| {
+                            a.task == id
+                                && a.direction == Direction::Upload
+                                && a.lease.strong_count() != 0
+                        })
+                        .count()
+                        >= self.slots.uploads)
+            {
                 continue;
             }
             if !upload
@@ -520,9 +551,20 @@ mod tests {
         // A 正在写盘时 B 必须等待，另一任务的 C 可以立即写入。
         assert!(b.writers().now_or_never().is_none());
         assert!(c.writers().now_or_never().unwrap().is_ok());
-        drop(writing);
+        // 阻塞作业失败时，返回错误也必须释放许可，同一任务可立即重试。
+        let failed = tokio::task::spawn_blocking(move || {
+            let _writers = writing;
+            Err::<(), _>(Error::Storage)
+        })
+        .await
+        .unwrap();
+        assert_eq!(failed, Err(Error::Storage));
         drop(a);
-        let writing = b.writers().await.unwrap();
+        let writing = b
+            .writers()
+            .now_or_never()
+            .expect("写入失败后应立即归还许可")
+            .unwrap();
         {
             let mut waiting = std::pin::pin!(b.writers());
             assert!(waiting.as_mut().now_or_never().is_none());
