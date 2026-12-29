@@ -65,7 +65,7 @@ class LoopbackApi(unittest.TestCase):
     def import_source(self, path, selected=None):
         path = path.resolve(strict=True)
         meta = self.call("bt/preview", {"torrent_path": str(path)})
-        self.assertTrue(meta["v1"] or meta["v2"])
+        self.assertIn(len(meta["info_hash"]), (20, 32))
         root = str(path.parent)
         identity = json.dumps([str(path), meta["fingerprint"], root], ensure_ascii=False, separators=(",", ":"))
         return dict(kind="imported_torrent", request=hashlib.sha256(identity.encode()).hexdigest(),
@@ -912,9 +912,9 @@ class NativeTest(LoopbackApi):
             data["trackers"][0]["announces"] = [row]
             row.update(attempted=True, state="empty", peers=10, last_announce_at=1234,
                        interval=600, min_interval=120, elapsed_ms=5, seeders=9, leechers=4)
-            history = dict(swarm="V1", last_attempt_at_ms=1234, next_at_ms=None,
+            history = dict(last_attempt_at_ms=1234, next_at_ms=None,
                            transport_failures=1, validation_failures=0)
-            data["peers"] = [dict(endpoint="127.0.0.1:51413", history=[dict(history, delivered=True,
+            data["peers"] = [dict(endpoint="127.0.0.1:51413", history=[dict(history, swarm="V1", delivered=True,
                              sources=dict(explicit=False, tracker=True, pex=False, dht=False))])]
             conn.execute("UPDATE task_resume SET snapshot=? WHERE task=?",
                          (json.dumps(data).encode(), task_id))

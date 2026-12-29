@@ -72,6 +72,7 @@ impl Target {
 /// 由持久化 Manager 提供，随第一次建档提交。运行时不解析、不记录来源参数。
 /// data 最大 4 MiB，可包含签名链接，不应放入调试输出、事件或公开任务列表。
 pub struct TaskInput {
+    pub info_hash: Option<crate::bt::InfoHash>,
     pub data: Vec<u8>,
     pub policy: Option<SharePolicy>,
 }
@@ -255,11 +256,11 @@ enum Message {
         Option<TaskInput>,
         Reply<Receipt>,
     ),
-    CachedMetadata(crate::bt::catalog::Hashes, Reply<Option<Arc<[u8]>>>),
-    RememberMetadata(TaskId, Arc<[u8]>, Reply<()>),
+    CachedMetadata(crate::bt::InfoHash, Reply<Option<Arc<[u8]>>>),
+    RememberMetadata(TaskId, crate::bt::InfoHash, Arc<[u8]>, Reply<()>),
     RegisterDirectories(TaskId, Vec<std::path::PathBuf>, Reply<()>),
     FindImport(String, Reply<Option<TaskId>>),
-    FindBtHash(crate::bt::catalog::Hashes, Reply<Option<TaskId>>),
+    FindBtHash(crate::bt::InfoHash, Reply<Option<TaskId>>),
     BtOutputs(TaskId, bool, Reply<BtOutputs>),
     MediaAvailable(TaskId, Arc<std::path::PathBuf>, u64, Reply<u64>),
     RestoreImport(

@@ -2,7 +2,7 @@
 use super::*;
 use download_kernel::{
     Error,
-    bt::{Magnet, MagnetTask, Metadata, Swarm},
+    bt::{Magnet, MagnetTask, Metadata},
 };
 use sha2::Sha256;
 #[path = "magnet/wire.rs"]
@@ -20,7 +20,7 @@ pub(super) async fn add(f: &Fixture, uri: &str, paused: bool) -> MagnetTask {
         .unwrap()
 }
 
-pub(super) async fn resolve(seed: &Task, pending: &MagnetTask, initial: Swarm) -> Metadata {
+pub(super) async fn resolve(seed: &Task, pending: &MagnetTask) -> Metadata {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a = l.local_addr().unwrap();
     let deadline = Instant::now() + TIME;
@@ -31,7 +31,6 @@ pub(super) async fn resolve(seed: &Task, pending: &MagnetTask, initial: Swarm) -
         },
         pending.fetch(
             a,
-            initial,
             Config {
                 peer_id: THEIR,
                 expected_peer: Some(OUR),
@@ -50,7 +49,7 @@ fn topics_names_hints_and_selection_are_bounded() {
     let xt = "urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let m = Magnet::parse(&format!("MAGNET:?xt={xt}&xt=urn:btih:abcdefghijklmnopqrstuvwxyz234567&dn=A%2BB+%E4%B8%AD&tr=udp%3A%2F%2Fexample.org%3A80&x.pe=%5B%3A%3A1%5D%3A6001")).unwrap();
     assert_eq!(
-        hex::encode(m.info_hash_v1().unwrap()),
+        hex::encode(m.identity().sha1().unwrap()),
         "00443214c74254b635cf84653a56d7c675be77df"
     );
     assert_eq!(m.display_name(), Some("A+B 中"));
@@ -61,7 +60,11 @@ fn topics_names_hints_and_selection_are_bounded() {
     );
     let h = "01".repeat(32);
     let both = Magnet::parse(&format!("magnet:?xt={xt}&xt=urn%3Abtmh%3A1220{h}")).unwrap();
-    assert_eq!(both.info_hash_v2(), Some([1; 32]));
+    assert_eq!(both.identity(), m.identity());
+    let reversed = Magnet::parse(&format!("magnet:?xt=urn:btmh:1220{h}&xt={xt}")).unwrap();
+    assert_eq!(reversed.identity(), m.identity());
+    let full = Magnet::parse(&format!("magnet:?xt=urn:btmh:1220{h}&xt=urn:btih:bad")).unwrap();
+    assert_eq!(full.identity().sha256(), Some([1; 32]));
     for s in [
         "xt=foo",
         "xt=urn:btmh:1220abcd",
@@ -97,10 +100,10 @@ fn pasted_magnet_retains_usable_hints_including_ipv6_and_skips_missing_udp_ports
     link.push('\u{a0}');
     let m = Magnet::parse(&link).unwrap();
     assert_eq!(
-        m.info_hash_v1().unwrap().as_slice(),
+        m.identity().sha1().unwrap().as_slice(),
         Sha1::digest(b"info").as_slice()
     );
-    assert!(m.info_hash_v2().is_none());
+    assert!(m.identity().sha256().is_none());
     assert_eq!(m.display_name(), Some("33"));
     assert_eq!(m.trackers().len(), 70);
     assert_eq!(
@@ -209,7 +212,6 @@ async fn duplicate_and_restart_preserve_pause_then_install_layout_in_place() {
     let denied = task
         .fetch(
             "127.0.0.1:1".parse().unwrap(),
-            Swarm::V1,
             config(),
             Instant::now() + TIME,
         )
@@ -226,7 +228,7 @@ async fn duplicate_and_restart_preserve_pause_then_install_layout_in_place() {
         .wait()
         .await
         .unwrap();
-    let metadata = resolve(&seed, &pending, Swarm::V1).await;
+    let metadata = resolve(&seed, &pending).await;
     assert_eq!(metadata.metainfo(), meta);
     assert!(!b.dir.path().join("out").exists());
     assert_eq!(b.h.bandwidth().usage(Scope::Direction(Down)).transferred, 0);
@@ -288,10 +290,7 @@ async fn same_content_different_addresses_keep_separate_intents_and_reject_unrel
         hex::encode(Sha256::digest(&meta[7..meta.len() - 1]))
     ))
     .unwrap();
-    assert_eq!(
-        dual.verify(&Torrent::parse(&meta).unwrap()),
-        Err(BtError::Identity)
-    );
+    dual.verify(&Torrent::parse(&meta).unwrap()).unwrap();
     f.h.submit(Command::Purge(other.id()))
         .await
         .unwrap()
@@ -328,7 +327,7 @@ async fn sharing_preserves_raw_info_when_outer_tracker_fields_change_length() {
         let entry = sender.selected("out", data.len() as u64);
         let task = torrent.add(&sender.h, vec![entry], false).await.unwrap();
         let seed = mse::fill_seed(task, &data).await;
-        let metadata = resolve(&seed, &pending, Swarm::V1).await;
+        let metadata = resolve(&seed, &pending).await;
         assert_eq!(metadata.metainfo(), minimal);
         assert_eq!(
             sender

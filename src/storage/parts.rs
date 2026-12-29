@@ -24,9 +24,7 @@ impl Manifest {
     }
 
     pub(super) fn parts_hash(meta: &Torrent) -> Option<String> {
-        meta.info_hash_v1()
-            .map(hex::encode)
-            .or_else(|| meta.info_hash_v2().map(hex::encode))
+        Some(hex::encode(meta.identity().as_bytes()))
     }
 
     /// 重新绑定沙盒根目录。只允许任务自己的编号或已校验的种子哈希，不能越界访问其他任务。

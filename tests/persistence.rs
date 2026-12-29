@@ -110,7 +110,7 @@ impl Fixture {
             &down,
             Unit {
                 range: 0..8,
-                evidence: Evidence::BtV1 {
+                evidence: Evidence::BtSha1 {
                     piece: Sha1::digest(data).into(),
                 },
             },

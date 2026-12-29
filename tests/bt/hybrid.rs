@@ -1,6 +1,6 @@
 //! 混合种子的两个握手地址共享任务，数据分片必须同时满足两套独立构造的摘要。
 use super::{encoding::*, *};
-use download_kernel::{bt::Swarm, storage::Evidence};
+use download_kernel::storage::Evidence;
 
 #[path = "hybrid/boundaries.rs"]
 mod boundaries;
@@ -111,11 +111,18 @@ impl Sample {
             .unwrap()
             .add(
                 &f.h,
-                vec![
-                    f.selected("one", 3),
-                    f.selected("empty", 0),
-                    f.selected("two", self.data.len() as u64),
-                ],
+                {
+                    let mut entries = vec![
+                        f.selected("one", 3),
+                        Entry::Padding((SIZE - 3) as u64),
+                        f.selected("empty", 0),
+                        f.selected("two", self.data.len() as u64),
+                    ];
+                    if self.entries.len() == 5 {
+                        entries.push(Entry::Padding((SIZE - self.data.len()) as u64));
+                    }
+                    entries
+                },
                 false,
             )
             .await
@@ -146,7 +153,7 @@ impl Sample {
     }
     async fn seed(&self, f: &Fixture) -> Task {
         let t = self.add(f).await;
-        let (mut s, job) = open(&t, Swarm::V1, Swarm::V1).await;
+        let (mut s, job) = open(&t).await;
         start(&mut s, 0xc0, 0).await;
         assert_eq!(read(&mut s).await, request(6, 0, 0, 3));
         send(&mut s, &piece(0, 0, b"abc")).await;
@@ -160,25 +167,13 @@ impl Sample {
     }
 }
 
-fn address(t: &Task, swarm: Swarm) -> [u8; 20] {
-    match swarm {
-        Swarm::V1 => t.torrent().info_hash_v1().unwrap(),
-        Swarm::V2 => t.torrent().info_hash_v2().unwrap()[..20]
-            .try_into()
-            .unwrap(),
-    }
-}
-
-async fn open(t: &Task, initial: Swarm, answer: Swarm) -> (TcpStream, Job) {
+async fn open(t: &Task) -> (TcpStream, Job) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = t.clone();
     let job = tokio::spawn(async move {
         let end = Instant::now() + TIME;
-        match initial {
-            Swarm::V1 => task.connect(addr, config(), end).await,
-            Swarm::V2 => task.connect_via(initial, addr, config(), end).await,
-        }
+        task.connect(addr, config(), end).await
     });
     let (mut s, _) = timeout(TIME, listener.accept()).await.unwrap().unwrap();
     s.set_nodelay(true).unwrap();
@@ -187,12 +182,9 @@ async fn open(t: &Task, initial: Swarm, answer: Swarm) -> (TcpStream, Job) {
         .await
         .unwrap()
         .unwrap();
-    let mut wanted = extended(address(t, initial), OUR);
-    if initial == Swarm::V1 {
-        wanted[27] = 0x10;
-    }
+    let wanted = advertised(t.torrent().info_hash(), OUR);
     assert_eq!(received[..], wanted);
-    s.write_all(&handshake(address(t, answer), THEIR))
+    s.write_all(&handshake(t.torrent().info_hash(), THEIR))
         .await
         .unwrap();
     (s, job)

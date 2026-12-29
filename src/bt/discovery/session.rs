@@ -3,7 +3,7 @@ mod live;
 use super::{Active, Key, Owner, Peer, Source};
 use crate::{
     Error,
-    bt::{BtError, MagnetTask, Metadata, Result, Swarm, Task, dht, pex, tracker},
+    bt::{BtError, MagnetTask, Metadata, Result, Task, dht, pex, tracker},
     network::NetworkError,
     storage::Entry,
 };
@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 /// 保留具体机制的错误，以便分别处理退避、控制器撤销和站点拒绝。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
-    Disabled, // 未启用该寻址版本的来源
+    Disabled, // 未启用该来源
     Tracker(tracker::Failure),
     Dht(dht::Failure),
     Peer(BtError),
@@ -54,12 +54,12 @@ enum Driver {
     Pex(pex::Session),
 }
 
-/// 单个任务的发现会话。默认所有机制关闭。每个寻址版本可以独立启停 Tracker 和 DHT。
+/// 单个任务的发现会话。默认所有机制关闭。可以独立启停 Tracker 和 DHT。
 /// 应用决定何时查找和拨号。释放整个会话会撤销它签发的授权。
 pub struct Session {
     owner: Owner,                       // 绑定前后任务实例号保持不变
     local: [u8; 20],                    // 各个活动来源和后续连接必须使用同一个本机标识
-    channels: BTreeMap<Source, Driver>, // 最多两套 Tracker、两套 DHT 和一个 PEX
+    channels: BTreeMap<Source, Driver>, // Tracker、DHT 和 PEX 各一个
     active: Active,                     // 所有候选快照共用拨号占位
     // 显式地址没有轮询驱动，由托管会话在拨号阶段签发授权。暂停期间保留已建立的连接。
     explicit: Option<(u64, CancellationToken)>,
@@ -84,6 +84,9 @@ impl Session {
         Self::empty(Owner::magnet(pending), peer_id)
     }
 
+    pub(crate) fn identity(&self) -> crate::bt::InfoHash {
+        self.owner.identity()
+    }
     fn empty(owner: Owner, local: [u8; 20]) -> Self {
         Self {
             owner,
@@ -100,43 +103,34 @@ impl Session {
     }
 
     /// 启用指定版本的 Tracker。站点取自原始种子或已批准公开发现的磁力任务。
-    pub fn enable_tracker(
-        &mut self,
-        client: &tracker::Client,
-        swarm: Swarm,
-    ) -> std::result::Result<(), Failure> {
+    pub fn enable_tracker(&mut self, client: &tracker::Client) -> std::result::Result<(), Failure> {
         if self.local != client.peer_id() {
             return Err(Failure::Peer(BtError::Handshake));
         }
-        let source = Source::Tracker(swarm);
+        let source = Source::Tracker;
         if self.channels.contains_key(&source) {
             return Err(Failure::Tracker(tracker::Failure::Busy));
         }
-        let driver = tracker::Session::new(client.clone(), self.owner.clone(), swarm)
-            .map_err(Failure::Tracker)?;
+        let driver =
+            tracker::Session::new(client.clone(), self.owner.clone()).map_err(Failure::Tracker)?;
         self.channels
             .insert(source, Driver::Tracker(Box::new(driver)));
         Ok(())
     }
 
     /// 复用本引擎已绑定的 DHT 节点。私有任务、错误引擎或标识不匹配时拒绝。
-    pub fn enable_dht(
-        &mut self,
-        node: &dht::Node,
-        swarm: Swarm,
-    ) -> std::result::Result<(), Failure> {
+    pub fn enable_dht(&mut self, node: &dht::Node) -> std::result::Result<(), Failure> {
         if self.owner.private() {
             return Err(Failure::Dht(dht::Failure::Private));
         }
         if self.local != node.peer_id().map_err(Failure::Dht)? {
             return Err(Failure::Peer(BtError::Handshake));
         }
-        let source = Source::Dht(swarm);
+        let source = Source::Dht;
         if self.channels.contains_key(&source) {
             return Err(Failure::Dht(dht::Failure::Busy));
         }
-        let driver =
-            dht::Session::new(node.clone(), self.owner.clone(), swarm).map_err(Failure::Dht)?;
+        let driver = dht::Session::new(node.clone(), self.owner.clone()).map_err(Failure::Dht)?;
         self.channels.insert(source, Driver::Dht(driver));
         Ok(())
     }
@@ -174,12 +168,8 @@ impl Session {
     }
 
     /// 主动发送 Tracker 停止事件并移除会话。超时、站点错误或丢弃等待都不保留注册。
-    pub async fn stop_tracker(
-        &mut self,
-        swarm: Swarm,
-        deadline: Instant,
-    ) -> std::result::Result<(), Failure> {
-        let Some(Driver::Tracker(mut t)) = self.channels.remove(&Source::Tracker(swarm)) else {
+    pub async fn stop_tracker(&mut self, deadline: Instant) -> std::result::Result<(), Failure> {
+        let Some(Driver::Tracker(mut t)) = self.channels.remove(&Source::Tracker) else {
             return Err(Failure::Disabled);
         };
         t.stop(deadline).await.map_err(Failure::Tracker)
@@ -216,7 +206,7 @@ impl Session {
         Ok(task)
     }
 
-    /// 只列出当前可拨号的候选。按寻址版本及数字地址去重，数量受当前来源上限约束。
+    /// 只列出当前可拨号的候选。按数字地址去重，数量受当前来源上限约束。
     /// 已暂停时返回空列表，删除、阶段失效或网络策略拒绝时返回错误。
     pub async fn peers(&self) -> Result<Vec<Peer>> {
         let h = self.owner.handle();

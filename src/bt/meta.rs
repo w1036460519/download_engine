@@ -3,7 +3,7 @@ use super::{
     BtError::{Metainfo, Unsupported},
     Result,
     bencode::{self, Value},
-    v2,
+    file_tree,
 };
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -12,41 +12,40 @@ use std::{collections::BTreeSet, ops::Range};
 /// 一个逻辑文件。真实文件按种子顺序映射到调用方授权的路径，填充不占磁盘。
 #[derive(Debug)]
 pub struct File {
-    pub path: Vec<String>, // v1 含顶层名称，纯 v2 使用文件树路径，无名填充可为空
+    pub path: Vec<String>, // SHA-1 含顶层名称，纯 file_tree 使用文件树路径，无名填充可为空
     pub length: u64,       // 文件的逻辑长度
     pub padding: bool,     // 仅由零字节组成
     pub(super) span: Range<u64>, // 对齐后的协议逻辑范围
 }
 
 #[derive(Debug)]
-pub(super) enum Hashes {
-    V1(Vec<[u8; 20]>),
-    V2(v2::Index),
-    Hybrid { v1: Vec<[u8; 20]>, v2: v2::Index },
+pub(super) enum PieceIntegrity {
+    Sha1(Vec<[u8; 20]>),
+    Merkle(file_tree::Index),
 }
 
-impl Hashes {
+impl PieceIntegrity {
     pub fn len(&self) -> usize {
         match self {
-            Self::V1(pieces) => pieces.len(),
-            Self::V2(index) | Self::Hybrid { v2: index, .. } => index.len,
+            Self::Sha1(pieces) => pieces.len(),
+            Self::Merkle(index) => index.len,
         }
     }
 }
 
-/// 已验证的 v1、纯 v2 或混合种子。完整任务标识和握手中的 20 字节地址分开保留。
+/// 已验证的种子。握手地址从任务标识派生。
 pub struct Torrent {
     pub(super) import: Option<Box<super::catalog::Import>>, // 只持有到绑定任务，在提交时移交存储层
     pub(super) tiered: bool, // 记录原始种子是否含 announce-list，仅用于目录数据往返
     pub(super) trackers: Vec<Vec<url::Url>>, // 外层 Tracker 分组，不作为可信授权或对外交换的内容
     pub(super) info: std::sync::Arc<[u8]>, // 完整原始字典，供 BEP 9 交换，不包含外部 Tracker 或片层
-    pub(super) hash: [u8; 20], // 握手中的寻址字段
-    pub(super) swarm: [u8; 32], // 原始 info 字典的完整 SHA-256
-    pub(super) files: Vec<File>, // 用户可映射的文件列表
-    pub(super) length: u64,  // 协议地址空间长度，包含中间对齐空隙
-    pub(super) size: u32,    // 标准片长
-    pub(super) hashes: Hashes, // 对应版本的校验依据
-    pub(super) private: bool, // 是否限制对端来源
+    pub(super) identity: super::InfoHash,
+    pub(super) content_digest: [u8; 32], // 原始 info 字典的完整 SHA-256
+    pub(super) files: Vec<File>,         // 用户可映射的文件列表
+    pub(super) length: u64,              // 协议地址空间长度，包含中间对齐空隙
+    pub(super) size: u32,                // 标准片长
+    pub(super) hashes: PieceIntegrity,   // 选定布局的校验依据
+    pub(super) private: bool,            // 是否限制对端来源
 }
 
 impl std::fmt::Debug for Torrent {
@@ -89,19 +88,34 @@ pub(super) fn attributes(value: &Value<'_>) -> Result<bool> {
 }
 
 impl Torrent {
-    /// 从完整 .torrent 字节读取 v1、纯 v2 或混合布局。拒绝非规范编码、链接、路径冲突和不一致的片数。
-    /// 输入最多 16 MiB，嵌套不超过 48 层。混合种子的两套布局、片层和真实文件顺序必须一致。
+    /// 从完整 .torrent 字节读取 SHA-1、纯 file_tree 或混合布局。拒绝非规范编码、链接、路径冲突和不一致的片数。
+    /// 有 pieces 时优先采用文件列表。指定完整身份时严格使用相应布局。
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         Self::parse_input(bytes, false)
     }
 
     /// 库中已存有交换内容，读取时不再产生一份用于添加任务的副本。
-    pub(crate) fn decode_stored(bytes: &[u8]) -> Result<Self> {
-        Self::from_root(&bencode::decode(bytes)?)
+    pub(crate) fn decode_stored(bytes: &[u8], identity: super::InfoHash) -> Result<Self> {
+        Self::from_root(&bencode::decode(bytes)?, Some(identity))
     }
 
-    pub(super) fn from_root(root: &Value<'_>) -> Result<Self> {
-        let mut torrent = Self::parse_info(root)?;
+    pub(crate) fn decode_bound(bytes: &[u8], fingerprint: &str) -> Result<Self> {
+        let root = bencode::decode(bytes)?;
+        let selected = if fingerprint.starts_with("bt2:") {
+            Some(super::InfoHash::Sha256(
+                Sha256::digest(root.field(b"info")?.raw).into(),
+            ))
+        } else {
+            None
+        };
+        let t = Self::from_root(&root, selected)?;
+        if t.fingerprint() != fingerprint {
+            return Err(Metainfo);
+        }
+        Ok(t)
+    }
+    pub(super) fn from_root(root: &Value<'_>, selected: Option<super::InfoHash>) -> Result<Self> {
+        let mut torrent = Self::parse_info(root, selected)?;
         torrent.tiered = root.get(b"announce-list").is_some();
         torrent.trackers = super::tracker::tiers(root);
         Ok(torrent)
@@ -112,7 +126,7 @@ impl Torrent {
         &self.trackers
     }
 
-    fn parse_info(root: &Value<'_>) -> Result<Self> {
+    fn parse_info(root: &Value<'_>, selected: Option<super::InfoHash>) -> Result<Self> {
         let info = root.field(b"info")?;
         let version = info.get(b"meta version").map(Value::number).transpose()?;
         match version {
@@ -129,13 +143,23 @@ impl Torrent {
             None | Some(0) => false,
             _ => return Err(Metainfo),
         };
-        if version == Some(2) {
-            return v2::parse(root, info, size, private);
+        if let Some(id) = selected
+            && !id.verify(info.raw)
+        {
+            return Err(super::BtError::Identity);
         }
-        Self::parse_v1(info, size, private)
+        if selected.map_or(info.get(b"pieces").is_none(), |id| {
+            matches!(id, super::InfoHash::Sha256(_))
+        }) {
+            if version != Some(2) {
+                return Err(Metainfo);
+            }
+            return file_tree::parse(root, info, size, private);
+        }
+        Self::parse_flat(info, size, private)
     }
 
-    pub(super) fn parse_v1(info: &Value<'_>, size: u32, private: bool) -> Result<Self> {
+    fn parse_flat(info: &Value<'_>, size: u32, private: bool) -> Result<Self> {
         let name = component(info.field(b"name")?)?;
         let hybrid = info.get(b"meta version").is_some();
         // 一些客户端优先使用 UTF-8 扩展字段。两种读法若会得到不同布局，禁止加入混合网络。
@@ -227,62 +251,45 @@ impl Torrent {
             tiered: false,
             trackers: Vec::new(),
             info: info.raw.into(),
-            hash: Sha1::digest(info.raw).into(),
-            swarm: Sha256::digest(info.raw).into(),
+            identity: super::InfoHash::Sha1(Sha1::digest(info.raw).into()),
+            content_digest: Sha256::digest(info.raw).into(),
             files,
             length,
             size,
-            hashes: Hashes::V1(hashes.to_vec()),
+            hashes: PieceIntegrity::Sha1(hashes.to_vec()),
             private,
         })
     }
-    /// 默认出站握手使用的 20 字节标识。混合种子从 v1 发起，允许协商升级。
-    /// 纯 v2 仅在握手寻址时截短 SHA-256。
+    pub fn identity(&self) -> super::InfoHash {
+        self.identity
+    }
+    /// 仅用于网络寻址。
     pub fn info_hash(&self) -> [u8; 20] {
-        self.hash
+        self.identity.wire_hash()
     }
-    /// 返回原始 info 字典的 SHA-1。纯 v2 未声明 v1 布局，返回 None。
-    pub fn info_hash_v1(&self) -> Option<[u8; 20]> {
-        (!matches!(self.hashes, Hashes::V2(_))).then_some(self.hash)
-    }
-
-    /// 返回纯 v2 或混合种子的完整 SHA-256，v1 种子返回 None。
-    pub fn info_hash_v2(&self) -> Option<[u8; 32]> {
-        self.v2().map(|_| self.swarm)
-    }
-
-    pub(super) fn v2(&self) -> Option<&v2::Index> {
+    pub(super) fn file_tree(&self) -> Option<&file_tree::Index> {
         match &self.hashes {
-            Hashes::V2(index) | Hashes::Hybrid { v2: index, .. } => Some(index),
-            Hashes::V1(_) => None,
+            PieceIntegrity::Merkle(index) => Some(index),
+            PieceIntegrity::Sha1(_) => None,
         }
     }
     pub(crate) fn evidence(&self, index: u32) -> Result<crate::storage::Evidence> {
         use crate::storage::Evidence;
         match &self.hashes {
-            Hashes::V1(hashes) => Ok(Evidence::BtV1 {
+            PieceIntegrity::Sha1(hashes) => Ok(Evidence::BtSha1 {
                 piece: *hashes.get(index as usize).ok_or(super::BtError::Wire)?,
             }),
-            Hashes::V2(v2) | Hashes::Hybrid { v2, .. } => {
-                let file = v2.file(index)?;
+            PieceIntegrity::Merkle(file_tree) => {
+                let file = file_tree.file(index)?;
                 let root = file.tree.node(file.tree.base, index - file.start)?;
-                if let Hashes::Hybrid { v1, .. } = &self.hashes {
-                    let padding = self.v1_span(index)?.end - self.span(index)?.end;
-                    return Ok(Evidence::BtHybridPiece {
-                        piece: v1[index as usize],
-                        root,
-                        height: file.tree.base,
-                        padding: u32::try_from(padding).map_err(|_| Metainfo)?,
-                    });
-                }
-                Ok(Evidence::BtV2Piece {
+                Ok(Evidence::BtMerklePiece {
                     root,
                     height: file.tree.base,
                 })
             }
         }
     }
-    /// 返回种子中的全部文件，包含 v1 显式填充和零长条目。纯 v2 和混合种子的对齐空隙由 add 自动生成。
+    /// 文件列表包含显式填充和零长条目。文件树布局由 add 自动补齐对齐空隙。
     pub fn files(&self) -> &[File] {
         &self.files
     }
@@ -295,18 +302,12 @@ impl Torrent {
         self.private
     }
 
-    // v1 对端可请求填充区。混合种子的正常下载和存储始终只使用真实范围。
-    pub(super) fn v1_span(&self, index: u32) -> Result<Range<u64>> {
-        let start = self.span(index)?.start;
-        Ok(start..self.length.min(start + u64::from(self.size)))
-    }
-
     pub(crate) fn span(&self, index: u32) -> Result<Range<u64>> {
         if index as usize >= self.hashes.len() {
             return Err(super::BtError::Wire);
         }
         let start = u64::from(index) * u64::from(self.size);
-        let end = match self.v2() {
+        let end = match self.file_tree() {
             Some(indexes) => indexes.file(index)?.end,
             None => self.length,
         };

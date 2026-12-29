@@ -84,7 +84,7 @@ pub(crate) struct Managed {
 impl Managed {
     /// v1 的显式填充占用种子文件编号，v2 和混合种子使用不含对齐区的文件树。
     pub(crate) fn explicit_padding(&self) -> bool {
-        matches!(self.bt_proof, Some(crate::integrity::ProofKind::V1))
+        matches!(self.bt_proof, Some(crate::integrity::ProofKind::Sha1))
     }
 
     pub fn written(&self) -> u64 {
@@ -406,7 +406,7 @@ impl Managed {
         {
             return Err(Error::Conflict);
         }
-        if matches!(unit.evidence, Evidence::BtV1 { .. }) {
+        if matches!(unit.evidence, Evidence::BtSha1 { .. }) {
             self.cross.check_unit(&unit.range)?;
         }
         let mut selected = false;
@@ -438,6 +438,15 @@ impl Managed {
         unit: &Unit,
         writers: Option<&mut TaskWriters>,
     ) -> Result<(), Error> {
+        self.seal_unit(protocol, unit, writers, false)
+    }
+    fn seal_unit(
+        &self,
+        protocol: Protocol,
+        unit: &Unit,
+        writers: Option<&mut TaskWriters>,
+        buffered: bool,
+    ) -> Result<(), Error> {
         let recover = writers.is_none();
         let mut state = self.ledger.lock().map_err(|_| Error::Storage)?;
         if state
@@ -463,7 +472,25 @@ impl Managed {
             {
                 self.fill_padding(&mut state, &unit.range, writers)?;
             }
-            self.check_content(&state, unit, recover)?;
+            if buffered {
+                // 正文已在内存校验。保留跨文件私有区及输出文件的同步屏障。
+                let sync = |file: &OwnedFile, offset: u64| {
+                    file.open_at(offset, true)?
+                        .sync_all()
+                        .storage("sync", &file.path)
+                };
+                if let Some((file, offset)) = &source {
+                    sync(file, *offset)?;
+                } else {
+                    for (part, span) in self.manifest.slices(unit.range.clone()) {
+                        if let Some(file) = &part.file {
+                            sync(file, span.start - part.span.start)?;
+                        }
+                    }
+                }
+            } else {
+                self.check_content(&state, unit, recover)?;
+            }
         }
         if let Some((file, offset)) = &source {
             self.project(file, *offset, &unit.range, recover)?;
@@ -477,15 +504,26 @@ impl Managed {
 
     // 新下载的片和需要从私有文件补写到输出的片按协议校验。
     fn check_content(&self, state: &Ledger, unit: &Unit, recover: bool) -> Result<(), Error> {
+        Self::check_chunks(unit, recover, |consume| {
+            self.scan(state, unit.range.clone(), !recover, consume)
+        })
+    }
+
+    fn check_chunks(
+        unit: &Unit,
+        recover: bool,
+        scan: impl FnOnce(&mut dyn FnMut(&[u8])) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let piece = match unit.evidence {
-            Evidence::BtV1 { piece }
+            Evidence::BtSha1 { piece }
             | Evidence::BtHybrid { piece, .. }
             | Evidence::BtHybridPiece { piece, .. } => Some(piece),
             _ => None,
         };
         let mut sha1 = piece.map(|_| sha1::Sha1::new());
         let mut merkle = match unit.evidence {
-            Evidence::BtV2Piece { root, height } | Evidence::BtHybridPiece { root, height, .. } => {
+            Evidence::BtMerklePiece { root, height }
+            | Evidence::BtHybridPiece { root, height, .. } => {
                 if height > crate::integrity::merkle::MAX_HEIGHT
                     || unit.range.end - unit.range.start > (16_384u64 << height)
                 {
@@ -499,7 +537,7 @@ impl Managed {
             Evidence::Ed2k { part } => Some((md4::Md4::new(), part)),
             _ => None,
         };
-        self.scan(state, unit.range.clone(), !recover, |chunk| {
+        scan(&mut |chunk| {
             if let Some((tree, _, _)) = &mut merkle {
                 tree.update(chunk);
             }
@@ -523,14 +561,17 @@ impl Managed {
                 padding -= n;
             }
         }
-        let bad_v1 = sha1.map(|h| <[u8; 20]>::from(h.finalize())) != piece;
-        let bad_v2 = merkle.is_some_and(|(tree, height, root)| !tree.matches(height, root));
+        let bad_sha1 = sha1.map(|h| <[u8; 20]>::from(h.finalize())) != piece;
+        let bad_tree = merkle.is_some_and(|(tree, height, root)| !tree.matches(height, root));
         // 恢复时单套证据损坏只使该片失效，不能让整个任务库无法打开。
-        if !recover && matches!(unit.evidence, Evidence::BtHybridPiece { .. }) && bad_v1 != bad_v2 {
+        if !recover
+            && matches!(unit.evidence, Evidence::BtHybridPiece { .. })
+            && bad_sha1 != bad_tree
+        {
             return Err(Error::HashConflict);
         }
-        if bad_v1
-            || bad_v2
+        if bad_sha1
+            || bad_tree
             || md4.is_some_and(|(h, expected)| <[u8; 16]>::from(h.finalize()) != expected)
         {
             return Err(Error::NotVerified);
@@ -584,4 +625,71 @@ fn read_chunks(
         offset += n as u64;
     }
     Ok(())
+}
+
+/// 只有已通过整片摘要的不可变块序列能进入批量写入接口。
+pub(crate) struct VerifiedBlocks {
+    unit: Unit,
+    blocks: Vec<(u32, Box<[u8]>)>,
+}
+impl VerifiedBlocks {
+    pub(crate) fn check(unit: Unit, blocks: Vec<(u32, Box<[u8]>)>) -> Result<Self, Error> {
+        Managed::check_chunks(&unit, false, |consume| {
+            let mut at = 0u64;
+            let len = unit.range.end - unit.range.start;
+            let zero = [0; 16384];
+            for (offset, data) in &blocks {
+                let begin = u64::from(*offset);
+                if begin < at || begin + data.len() as u64 > len {
+                    return Err(Error::InvalidInput);
+                }
+                while at < begin {
+                    let n = (begin - at).min(zero.len() as u64) as usize;
+                    consume(&zero[..n]);
+                    at += n as u64;
+                }
+                consume(data);
+                at += data.len() as u64;
+            }
+            while at < len {
+                let n = (len - at).min(zero.len() as u64) as usize;
+                consume(&zero[..n]);
+                at += n as u64;
+            }
+            Ok(())
+        })?;
+        Ok(Self { unit, blocks })
+    }
+    pub(crate) fn unit(&self) -> &Unit {
+        &self.unit
+    }
+    pub(crate) fn save(&self, disk: &Managed, writers: &mut TaskWriters) -> Result<(), Error> {
+        super::diagnostics::bt_save(|| self.write_verified(disk, writers))
+    }
+    fn write_verified(&self, disk: &Managed, writers: &mut TaskWriters) -> Result<(), Error> {
+        if disk.sealed_unit(self.unit.range.start)?.as_ref() == Some(&self.unit) {
+            return Ok(());
+        }
+        // 仅允许补零虚拟填充区，真实文件不可留下未写入的缺口。
+        let mut blocks = self.blocks.iter().peekable();
+        for (part, span) in disk.manifest.slices(self.unit.range.clone()) {
+            if !part.selected && !part.skipped {
+                continue;
+            }
+            let mut pos = span.start;
+            while pos < span.end {
+                let (begin, data) = blocks.next().ok_or(Error::InvalidInput)?;
+                let end = pos + data.len() as u64;
+                if self.unit.range.start + u64::from(*begin) != pos || end > span.end {
+                    return Err(Error::InvalidInput);
+                }
+                disk.write(pos..end, data, writers)?;
+                pos = end;
+            }
+        }
+        if blocks.next().is_some() {
+            return Err(Error::InvalidInput);
+        }
+        disk.seal_unit(Protocol::Bt, &self.unit, Some(writers), true)
+    }
 }

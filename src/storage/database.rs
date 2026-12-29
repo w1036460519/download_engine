@@ -18,7 +18,7 @@ use std::{
 };
 
 const APPLICATION_ID: i32 = 0x514B444C;
-const VERSION: i32 = 9;
+const VERSION: i32 = 10;
 
 #[cfg(test)]
 mod tests;
@@ -56,6 +56,7 @@ pub(super) fn decode<T: DeserializeOwned>(value: Vec<u8>) -> Result<T, Error> {
 
 /// 仅添加命令有宿主输入或导入元数据，其他命令不需要在数据库层复制一份。
 pub(super) struct PendingInput {
+    pub info_hash: Option<crate::bt::InfoHash>,
     pub input: Option<Vec<u8>>,
     pub import: Option<Import>,
 }
@@ -201,6 +202,9 @@ impl Database {
             )?;
         } else if app == APPLICATION_ID && matches!(version, 7 | 8) {
             migration::upgrade(&tx, version)?;
+            migration::identities(&tx)?;
+        } else if app == APPLICATION_ID && version == 9 {
+            migration::single_hash(&tx)?;
         } else if app != APPLICATION_ID || version != VERSION {
             return Err(Error::InvalidStore);
         }
@@ -558,7 +562,7 @@ impl TaskState<Header> {
         Ok(Some(super::Archived {
             explicit_padding: matches!(
                 crate::integrity::ProofKind::parse(fingerprint),
-                Some(crate::integrity::ProofKind::V1)
+                Some(crate::integrity::ProofKind::Sha1)
             ),
             view: TaskView {
                 task,

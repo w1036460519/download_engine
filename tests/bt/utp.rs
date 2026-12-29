@@ -1,6 +1,6 @@
 //! 所有数据只经过回环端口。故障注入器只看固定 UDP 头，不复用传输层解析逻辑。
 use super::*;
-use download_kernel::bt::{Swarm, UtpEndpoint};
+use download_kernel::bt::UtpEndpoint;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 
@@ -86,7 +86,7 @@ async fn utp_recovers_missing_and_duplicate_encrypted_payload_without_double_cou
     let deadline = Instant::now() + TIME;
     let (send, recv) = tokio::join!(
         Box::pin(seed.accept_utp(&server, mse::required(), deadline)),
-        Box::pin(dest.connect_utp(&client, address, Swarm::V1, remote(), deadline))
+        Box::pin(dest.connect_utp(&client, address, remote(), deadline))
     );
     assert_eq!((send, recv), (Ok(()), Ok(())));
     let wire_sent = timeout(TIME, proxy).await.unwrap().unwrap();
@@ -112,7 +112,7 @@ async fn pure_v2_magnet_and_file_use_same_port_and_live_global_budget() {
     use download_kernel::{Limit, network::Path};
     let (a, b) = (Fixture::new().await, Fixture::new().await);
     let (seed, data) = v2::dht_seed(&a).await;
-    let hash = seed.torrent().info_hash_v2().unwrap();
+    let hash = seed.torrent().identity().sha256().unwrap();
     let pending = magnet::add(
         &b,
         &format!("magnet:?xt=urn:btmh:1220{}", hex::encode(hash)),
@@ -126,11 +126,11 @@ async fn pure_v2_magnet_and_file_use_same_port_and_live_global_budget() {
     bw.set_limit(Scope::Combined, Limit::Blocked);
     let (send, meta) = tokio::join!(
         Box::pin(seed.accept_utp(&server, mse::required(), deadline)),
-        Box::pin(pending.fetch_utp(&client, address, Swarm::V2, remote(), deadline))
+        Box::pin(pending.fetch_utp(&client, address, remote(), deadline))
     );
     send.unwrap();
     let torrent = meta.unwrap().into_torrent();
-    assert_eq!(torrent.info_hash_v2(), Some(hash));
+    assert_eq!(torrent.identity().sha256(), Some(hash));
     assert_eq!(bw.usage(Scope::Combined).transferred, 0);
     let dest = pending
         .bind(torrent, vec![b.selected("out", data.len() as u64)])
@@ -155,7 +155,7 @@ async fn pure_v2_magnet_and_file_use_same_port_and_live_global_budget() {
     };
     let (send, recv, resumed) = tokio::join!(
         Box::pin(seed.accept_utp(&server, mse::required(), deadline)),
-        Box::pin(dest.connect_utp(&client, address, Swarm::V2, remote(), deadline)),
+        Box::pin(dest.connect_utp(&client, address, remote(), deadline)),
         timeout(TIME, release)
     );
     assert_eq!((send, recv), (Ok(()), Ok(())));
@@ -201,7 +201,7 @@ async fn binding_is_exclusive_and_network_changes_revoke_old_handles() {
         Err(BtError::Unsupported)
     );
     assert_eq!(
-        private.connect_utp(&ep, addr, Swarm::V1, config(), d).await,
+        private.connect_utp(&ep, addr, config(), d).await,
         Err(BtError::Unsupported)
     );
     assert_eq!(net.usage().recent_dials, 0);
@@ -265,10 +265,7 @@ async fn pause_interrupts_passive_wait_and_a_zero_window_handshake() {
     let dial = {
         let task = task.clone();
         let ep = ep.clone();
-        tokio::spawn(async move {
-            task.connect_utp(&ep, remote, Swarm::V1, config(), deadline)
-                .await
-        })
+        tokio::spawn(async move { task.connect_utp(&ep, remote, config(), deadline).await })
     };
     let mut buf = [0u8; 1024];
     let (n, addr) = timeout(TIME, server.recv_from(&mut buf))
@@ -329,7 +326,7 @@ async fn ratio_stop_drains_the_last_authorized_segment_on_the_shared_port() {
         let d = Instant::now() + TIME;
         let (send, recv) = tokio::join!(
             Box::pin(seed.accept_utp(&server, mse::required(), d)),
-            Box::pin(dest.connect_utp(&client, server.local_addr(), Swarm::V1, remote(), d))
+            Box::pin(dest.connect_utp(&client, server.local_addr(), remote(), d))
         );
         assert_eq!((send, recv), (Ok(()), Ok(())), "第 {copy} 次分享");
         let task = a.h.snapshot(seed.id()).await.unwrap().task;
@@ -357,16 +354,16 @@ async fn dht_candidate_keeps_seeding_on_the_same_utp_port_after_v2_download() {
     let publisher = dht::node(&a, vec![relay.local_addr()], source.local_addr().port()).await;
     let lookup = dht::node(&b, vec![publisher.local_addr()], shared.local_addr().port()).await;
     let d = Instant::now() + TIME;
-    let mut publication = publisher.session(&seed, Swarm::V2).unwrap();
+    let mut publication = publisher.session(&seed).unwrap();
     assert_eq!(publication.next(d).await.unwrap().announced, 1);
-    let hash = seed.torrent().info_hash_v2().unwrap();
+    let hash = seed.torrent().identity().sha256().unwrap();
     let pending = magnet::add(
         &b,
         &format!("magnet:?xt=urn:btmh:1220{}", hex::encode(hash)),
         false,
     )
     .await;
-    let mut search = lookup.public_magnet(&pending, Swarm::V2).unwrap();
+    let mut search = lookup.public_magnet(&pending).unwrap();
     let candidate = search.next(d).await.unwrap().peers.pop().unwrap();
     assert_eq!(candidate.address(), source.local_addr());
     let (service, metadata) = tokio::join!(
@@ -381,7 +378,7 @@ async fn dht_candidate_keeps_seeding_on_the_same_utp_port_after_v2_download() {
         )
         .await
         .unwrap();
-    assert_eq!(task.torrent().info_hash_v2(), Some(hash));
+    assert_eq!(task.torrent().identity().sha256(), Some(hash));
     let peer = promoted.pop().unwrap();
     let original = {
         let ep = source.clone();
@@ -412,7 +409,7 @@ async fn dht_candidate_keeps_seeding_on_the_same_utp_port_after_v2_download() {
     };
     let (up, down) = tokio::join!(
         Box::pin(task.accept_utp(&shared, server_cfg, d)),
-        Box::pin(copy.connect_utp(&third, shared.local_addr(), Swarm::V2, client_cfg, d))
+        Box::pin(copy.connect_utp(&third, shared.local_addr(), client_cfg, d))
     );
     assert_eq!((up, down), (Ok(()), Ok(())));
     assert_eq!(fs::read(c.dir.path().join("out")).unwrap(), data);

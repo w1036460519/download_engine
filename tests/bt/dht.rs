@@ -4,10 +4,7 @@ mod wire;
 use super::*;
 use download_kernel::{
     Protocol,
-    bt::{
-        Swarm,
-        dht::{Failure, Node, Settings},
-    },
+    bt::dht::{Failure, Node, Settings},
     network::{NetworkError, Policy},
 };
 use std::{
@@ -45,26 +42,20 @@ async fn jump(seconds: u64) {
     tokio::time::resume();
 }
 
-pub(super) async fn transfer(f: &Fixture, seed: &Task, data: &[u8], swarm: Swarm) {
+pub(super) async fn transfer(f: &Fixture, seed: &Task, data: &[u8]) {
     let router = Fixture::new().await;
     let relay = node(&router, vec![], 6100).await;
-    transfer_via(f, seed, data, swarm, relay.local_addr()).await;
+    transfer_via(f, seed, data, relay.local_addr()).await;
     relay.shutdown().await;
     router.close().await;
 }
 
-pub(super) async fn transfer_via(
-    f: &Fixture,
-    seed: &Task,
-    data: &[u8],
-    swarm: Swarm,
-    router: SocketAddrV4,
-) {
+pub(super) async fn transfer_via(f: &Fixture, seed: &Task, data: &[u8], router: SocketAddrV4) {
     let b = Fixture::new().await;
     let listener = TcpListener::bind(local()).await.unwrap();
     let source = listener.local_addr().unwrap();
     let a = node(f, vec![router], source.port()).await;
-    let mut upload = a.session(seed, swarm).unwrap();
+    let mut upload = a.session(seed).unwrap();
     let published = upload.next(Instant::now() + TIME).await.unwrap();
     assert_eq!((published.responses, published.announced), (1, 1));
     assert!(published.peers.is_empty());
@@ -76,18 +67,18 @@ pub(super) async fn transfer_via(
         if source.port() == 6200 { 6201 } else { 6200 },
     )
     .await;
-    let xt = match swarm {
-        Swarm::V1 => format!(
+    let xt = match seed.torrent().identity() {
+        download_kernel::bt::InfoHash::Sha1(_) => format!(
             "btih:{}",
-            hex::encode(seed.torrent().info_hash_v1().unwrap())
+            hex::encode(seed.torrent().identity().sha1().unwrap())
         ),
-        Swarm::V2 => format!(
+        download_kernel::bt::InfoHash::Sha256(_) => format!(
             "btmh:1220{}",
-            hex::encode(seed.torrent().info_hash_v2().unwrap())
+            hex::encode(seed.torrent().identity().sha256().unwrap())
         ),
     };
     let pending = magnet::add(&b, &format!("magnet:?xt=urn:{xt}"), false).await;
-    let mut session = client.public_magnet(&pending, swarm).unwrap();
+    let mut session = client.public_magnet(&pending).unwrap();
     let mut report = session.next(Instant::now() + TIME).await.unwrap();
     assert_eq!(report.announced, 0);
     assert_eq!(report.responses, 2);
@@ -146,7 +137,7 @@ async fn v1_dht_bootstraps_follows_referral_finds_source_and_downloads_over_mse(
     let f = Fixture::new().await;
     let data = mse::content();
     let seed = mse::seed(&f, &data).await;
-    transfer(&f, &seed, &data, Swarm::V1).await;
+    transfer(&f, &seed, &data).await;
     f.close().await;
 }
 
@@ -163,15 +154,9 @@ async fn private_task_and_cross_engine_handles_cannot_open_a_dht_session() {
         .await
         .unwrap();
     let client = node(&f, vec![], 6000).await;
-    assert!(matches!(
-        client.session(&t, Swarm::V1),
-        Err(Failure::Private)
-    ));
+    assert!(matches!(client.session(&t), Err(Failure::Private)));
     let t = b.task(b"abc", 3).await;
-    assert!(matches!(
-        client.session(&t, Swarm::V1),
-        Err(Failure::Invalid)
-    ));
+    assert!(matches!(client.session(&t), Err(Failure::Invalid)));
     assert_eq!(f.h.network().usage().recent_dials, 0);
     assert_eq!(
         f.h.bandwidth().control_usage(Upload).messages.transferred,
@@ -208,8 +193,8 @@ async fn network_policy_blocks_binding_and_network_rotation_releases_port() {
     ));
     let addr = client.local_addr();
     let t = f.task(b"data", 4).await;
-    let mut s = client.session(&t, Swarm::V1).unwrap();
-    assert!(matches!(client.session(&t, Swarm::V1), Err(Failure::Busy)));
+    let mut s = client.session(&t).unwrap();
+    assert!(matches!(client.session(&t), Err(Failure::Busy)));
     f.h.network().network_changed().unwrap();
     assert_eq!(
         s.next(Instant::now() + TIME).await.err(),
@@ -230,7 +215,7 @@ async fn pause_during_lookup_drops_transaction_and_does_not_restart_manual_pause
     };
     let client = node(&f, vec![addr], 6000).await;
     let task = f.task(b"data", 4).await;
-    let mut session = client.session(&task, Swarm::V1).unwrap();
+    let mut session = client.session(&task).unwrap();
     let work = tokio::spawn(async move {
         session
             .next(Instant::now() + Duration::from_secs(600))
@@ -275,7 +260,7 @@ async fn first_verified_data_wakes_lookup_for_publication_without_waiting_for_em
     let relay = node(&router, vec![], 6100).await;
     let client = node(&f, vec![relay.local_addr()], 6200).await;
     let task = f.task(b"abcdefgh", 4).await;
-    let mut session = client.session(&task, Swarm::V1).unwrap();
+    let mut session = client.session(&task).unwrap();
     let initial = session.next(Instant::now() + TIME).await.unwrap();
     assert_eq!(initial.announced, 0);
     assert!(initial.peers.is_empty());

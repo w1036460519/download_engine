@@ -21,7 +21,7 @@ pub(super) fn snapshot(dir: &TempDir, id: TaskId) -> Value {
 }
 
 #[tokio::test]
-async fn hybrid_magnet_resume_groups_both_swarms_per_url_and_keeps_manual_sites() {
+async fn hybrid_magnet_resume_keeps_one_clock_per_url_and_keeps_manual_sites() {
     let dir = tempfile::tempdir().unwrap();
     let original = "https://127.0.0.1/announce?pass=secret";
     let manual = "udp://127.0.0.1:6969/announce";
@@ -58,11 +58,11 @@ async fn hybrid_magnet_resume_groups_both_swarms_per_url_and_keeps_manual_sites(
         assert_eq!(site["source"], source);
         assert!(site["tier"].is_null());
         let announces = site["announces"].as_array().unwrap();
-        assert_eq!(announces.len(), 2);
-        for (announce, swarm) in announces.iter().zip([Swarm::V1, Swarm::V2]) {
-            assert_eq!(announce["swarm"], serde_json::to_value(swarm).unwrap());
+        assert_eq!(announces.len(), 1);
+        for announce in announces {
+            assert!(announce.get("swarm").is_none());
             assert_eq!(announce["attempted"], false);
-            assert_eq!(announce.as_object().unwrap().len(), 5);
+            assert_eq!(announce.as_object().unwrap().len(), 4);
             assert!(announce.get("requests").is_none() && announce.get("traffic").is_none());
         }
     }
@@ -79,7 +79,7 @@ async fn hybrid_magnet_resume_groups_both_swarms_per_url_and_keeps_manual_sites(
 }
 
 #[tokio::test]
-async fn offline_merge_keeps_both_bound_swarms_when_magnet_only_declared_one() {
+async fn offline_merge_keeps_single_identity_when_magnet_only_declared_one() {
     use crate::encoding::{LEAF, bytes, dict, digest, file, int};
     use download_kernel::runtime::TrackerInput;
 
@@ -122,15 +122,17 @@ async fn offline_merge_keeps_both_bound_swarms_when_magnet_only_declared_one() {
         };
         let task = app.add_bt(source, cfg.clone(), true).await.unwrap();
         let id = task.id();
-        task.bind_files(files(&dir, 4)).await.unwrap();
+        if xt.starts_with("btmh") {
+            assert!(task.metainfo().is_none());
+        } else {
+            task.bind_files(files(&dir, 4)).await.unwrap();
+        }
         app.shutdown().await.unwrap();
         let bound = snapshot(&dir, id);
         assert_eq!(
             bound["trackers"][0]["announces"].as_array().unwrap().len(),
-            2
+            1
         );
-
-        // 重启后不恢复驱动，直接用原始单哈希磁链追加站点。两个站点都应保留双版本。
         let app = open(&dir).await;
         app.merge_bt_trackers(
             id,

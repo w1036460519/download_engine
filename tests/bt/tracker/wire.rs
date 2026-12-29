@@ -23,7 +23,7 @@ async fn https_requires_trusted_chain_and_accepts_chunked_dictionary_and_ipv6() 
     assert!(result.is_err());
     drop(session);
     let client = Client::with_trusted_roots(settings(), vec![crate::tls::CERT.to_vec()]).unwrap();
-    let mut session = client.session(&task, Swarm::V1).unwrap();
+    let mut session = client.session(&task).unwrap();
     let started = Instant::now();
     let (result, ()) = tokio::join!(session.next(Instant::now() + TIME), async {
         let (s, _) = timeout(TIME, l.accept()).await.unwrap().unwrap();
@@ -156,7 +156,7 @@ async fn udp_checks_transactions_forwards_url_data_and_uses_only_v2_prefix() {
     );
     let pending = magnet::add(&f, &link, false).await;
     let client = Client::new(settings()).unwrap();
-    let mut session = client.public_magnet(&pending, Swarm::V2).unwrap();
+    let mut session = client.public_magnet(&pending).unwrap();
     let started = Instant::now();
     let (result, ()) = tokio::join!(session.next(Instant::now() + TIME), async {
         let mut buf = [0u8; 1300];
@@ -376,10 +376,7 @@ async fn retry_never_disables_only_this_session() {
             .is_err()
     );
     drop(session);
-    let mut resumed = Client::new(settings())
-        .unwrap()
-        .session(&task, Swarm::V1)
-        .unwrap();
+    let mut resumed = Client::new(settings()).unwrap().session(&task).unwrap();
     announce(&l, &mut resumed, &response(&[])).await;
     f.close().await;
 }

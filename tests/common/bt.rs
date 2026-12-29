@@ -47,6 +47,11 @@ pub(crate) fn handshake(hash: [u8; 20], id: [u8; 20]) -> Vec<u8> {
     bytes.extend(id);
     bytes
 }
+pub(crate) fn advertised(hash: [u8; 20], id: [u8; 20]) -> Vec<u8> {
+    let mut hello = extended(hash, id);
+    hello[27] |= 4;
+    hello
+}
 pub(crate) fn extended(hash: [u8; 20], id: [u8; 20]) -> Vec<u8> {
     let mut hello = handshake(hash, id);
     hello[25] |= 0x10;
@@ -75,7 +80,7 @@ pub(crate) async fn outbound_with(task: &Task, settings: Config) -> (TcpStream, 
         .unwrap()
         .unwrap();
     let hash = task.torrent().info_hash();
-    assert_eq!(&raw[..], extended(hash, OUR));
+    assert_eq!(&raw[..], advertised(hash, OUR));
     let reply = handshake(hash, THEIR);
     for part in reply.chunks(5) {
         s.write_all(part).await.unwrap();

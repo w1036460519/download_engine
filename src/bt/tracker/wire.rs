@@ -235,8 +235,14 @@ impl Reply {
     /// 校验 HTTP(S) 返回的字典。可选的最小间隔、人数缺失或无效时仍接收有效候选。
     pub(super) fn parse(data: &[u8]) -> Result<Response> {
         let bad = |_| Failure::Malformed;
+        // 仅去除字典外的空白和可选 UTF-8 BOM，不搜索任意嵌套字典。
+        let data = data.trim_ascii_start();
+        let data = data
+            .strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(data)
+            .trim_ascii_start();
         let (d, tail) = bencode::dictionary_prefix(data, 8192).map_err(bad)?;
-        if !tail.is_empty() {
+        if !tail.trim_ascii().is_empty() {
             return Err(Failure::Malformed);
         }
         if d.get(b"failure reason").is_some() {
@@ -265,25 +271,30 @@ impl Reply {
                     return Err(Failure::Malformed);
                 }
                 for peer in list {
-                    let ip = peer.field(b"ip").and_then(Value::bytes).map_err(bad)?;
-                    let port = peer.field(b"port").and_then(Value::number).map_err(bad)?;
-                    let id = peer
-                        .get(b"peer id")
-                        .map(|v| {
-                            v.bytes()
-                                .map_err(bad)?
-                                .try_into()
-                                .map_err(|_| Failure::Malformed)
-                        })
-                        .transpose()?;
-                    // 普通列表只采纳数字地址，不让远端任意触发 DNS。
-                    if let Some(ip) = std::str::from_utf8(ip).ok().and_then(|s| s.parse().ok()) {
-                        reply.insert(
-                            ip,
-                            u16::try_from(port).map_err(|_| Failure::Malformed)?,
-                            id,
-                        )?;
-                    }
+                    // 列表元素已经被 bencode 完整分隔，单项错误不影响其余节点。
+                    let Some(ip) = peer
+                        .get(b"ip")
+                        .and_then(|v| v.bytes().ok())
+                        .and_then(|b| std::str::from_utf8(b).ok())
+                        .and_then(|s| s.parse().ok())
+                    else {
+                        continue;
+                    };
+                    let Some(port) = peer
+                        .get(b"port")
+                        .and_then(|v| v.number().ok())
+                        .and_then(|n| u16::try_from(n).ok())
+                    else {
+                        continue;
+                    };
+                    let id = match peer.get(b"peer id") {
+                        Some(v) => match v.bytes().ok().and_then(|b| b.try_into().ok()) {
+                            Some(id) => Some(id),
+                            None => continue,
+                        },
+                        None => None,
+                    };
+                    reply.insert(ip, port, id)?;
                 }
             }
         } else if d.get(b"peers6").is_none() {
@@ -299,6 +310,17 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_peers_survive_padding_and_broken_siblings() {
+        let body=b" \xef\xbb\xbf\nd8:intervali60e5:peersli7ed2:ip9:127.0.0.14:porti70000eed2:ip9:127.0.0.14:porti6881ee3:badee\r\n";
+        let Ok(Response::Accepted(reply)) = Reply::parse(body) else {
+            panic!("expected dictionary")
+        };
+        assert_eq!(reply.peers.len(), 1);
+        assert!(reply.peers.contains_key(&"127.0.0.1:6881".parse().unwrap()));
+        assert!(Reply::parse(&[body.as_slice(), b"de"].concat()).is_err());
+    }
 
     #[test]
     fn retry_in_accepts_numeric_strings_and_bounds_large_delays() {

@@ -6,7 +6,7 @@ use super::{
 use crate::{
     Download, EngineHandle, Error, TaskId,
     bt::{
-        BtError, Metadata, Swarm, bt_log, dht,
+        BtError, Metadata, bt_log, dht,
         discovery::{ExplicitPeers, Failure, Report, Session, Source},
         tracker,
     },
@@ -26,6 +26,7 @@ struct Context {
     h: EngineHandle,
     id: TaskId,
     limits: Limits,
+    peer_slots: Arc<tokio::sync::Semaphore>,
     config: Arc<BtConfig>,
     explicit: Option<ExplicitPeers>,
     status: watch::Sender<Status>,
@@ -145,22 +146,15 @@ impl Context {
     }
 
     async fn activate(&self, bound: &Bound, session: &mut Session) -> Result<()> {
-        let (v1, v2, private) = match bound {
-            Bound::Pending(t) => (t.magnet().info_hash_v1(), t.magnet().info_hash_v2(), false),
-            Bound::Files(t) => (
-                t.torrent().info_hash_v1(),
-                t.torrent().info_hash_v2(),
-                t.torrent().is_private(),
-            ),
-        };
+        let private = matches!(bound,Bound::Files(t) if t.torrent().is_private());
+
         let enabled = session.enabled();
         let explicit = !private && self.explicit.as_ref().is_some_and(ExplicitPeers::allowed);
-        let swarms = [v1.map(|_| Swarm::V1), v2.map(|_| Swarm::V2)];
-        for swarm in swarms.into_iter().flatten() {
+        {
             if let Some(client) = &self.config.tracker
-                && !enabled.contains(&Source::Tracker(swarm))
+                && !enabled.contains(&Source::Tracker)
             {
-                match session.enable_tracker(client, swarm) {
+                match session.enable_tracker(client) {
                     Err(e @ Failure::Tracker(tracker::Failure::Untrusted))
                         if self.config.dht.is_some() || explicit =>
                     {
@@ -169,19 +163,18 @@ impl Context {
                     r => r?,
                 }
             }
-            // 私有混合种子只维护一条受信 Tracker 授权链，v1 握手仍可升级。
             if private {
-                break;
+                return Ok(());
             }
             if let Some(dht) = &self.config.dht
-                && !enabled.contains(&Source::Dht(swarm))
+                && !enabled.contains(&Source::Dht)
             {
                 let result = match dht.node(&self.h).await {
-                    Ok(node) => session.enable_dht(&node, swarm),
+                    Ok(node) => session.enable_dht(&node),
                     Err(error) => Err(Failure::Dht(error)),
                 };
                 if let Err(error) = result {
-                    if !explicit && !session.enabled().contains(&Source::Tracker(swarm)) {
+                    if !explicit && !session.enabled().contains(&Source::Tracker) {
                         return Err(error);
                     }
                     // DHT 端口暂不可用时仍可走已授权的站点，下次激活时再尝试绑定。
@@ -251,6 +244,12 @@ impl Driver {
             h,
             id: bound.id(),
             explicit,
+            peer_slots: Arc::new(tokio::sync::Semaphore::new(
+                limits
+                    .per_task
+                    .min(limits.connections)
+                    .min(crate::network::BT_PEERS),
+            )),
             limits,
             config,
             status,
@@ -285,8 +284,8 @@ impl Driver {
                 // 主动退出仅给已启动的站点一次有限的停止机会，不为未启动的来源拨号。
                 let deadline = Instant::now() + Duration::from_secs(1);
                 for source in self.session.enabled() {
-                    if let Source::Tracker(swarm) = source {
-                        let _ = self.session.stop_tracker(swarm, deadline).await;
+                    if let Source::Tracker = source {
+                        let _ = self.session.stop_tracker(deadline).await;
                     }
                 }
                 BtState::Closed
@@ -316,6 +315,7 @@ impl Driver {
         let mut changed = Changes::new(&ctx.h);
         let mut epoch = ctx.h.network().epoch();
         let mut metadata = self.cached.take();
+        let mut handoff: Vec<Box<crate::bt::Handoff>> = vec![];
         let mut slot: Option<crate::network::DownloadSlot> = None;
         let mut paused = false;
         loop {
@@ -324,6 +324,13 @@ impl Driver {
                 return Ok(());
             }
             let interrupted = slot.as_ref().is_some_and(|s| s.cancelled());
+            if interrupted
+                || epoch != ctx.h.network().epoch()
+                || !matches!(state, BtState::AwaitingLayout | BtState::Downloading)
+                || handoff.first().is_some_and(|p| p.expires <= Instant::now())
+            {
+                handoff.clear();
+            }
             let was_paused = paused;
             paused = state == BtState::Paused;
             if interrupted || (paused && !was_paused && ctx.h.network().task_scoped()) {
@@ -366,6 +373,7 @@ impl Driver {
             if ctx.status.borrow().metadata.is_some() {
                 let approval = tokio::select! {
                     r = changed.changed() => { r.map_err(|e| Peer(e.into()))?; continue; }
+                    _ = async {if let Some(p)=handoff.first() {sleep_until(p.expires).await}},if !handoff.is_empty()=>{handoff.clear();continue;}
                     Some(approval) = self.incoming.recv() => approval,
                 };
                 match bind(&mut self.session, ctx, &mut metadata, approval.entries).await {
@@ -381,11 +389,6 @@ impl Driver {
                             false,
                             format_args!("files={}", task.torrent().files().len()),
                         );
-                        let meta = task.torrent();
-                        plan.promote([
-                            meta.info_hash_v1().is_some(),
-                            meta.info_hash_v2().is_some(),
-                        ]);
                         self.bound = Bound::Files(task);
                         ctx.status.send_modify(|s| {
                             s.metadata = None;
@@ -437,7 +440,15 @@ impl Driver {
                     Ok(false) => {}
                 }
             }
-            let result = Self::active(
+            let storage_failure = async {
+                match &self.bound {
+                    Bound::Files(t) => t.write_failure().await,
+                    Bound::Pending(_) => std::future::pending().await,
+                }
+            };
+            let result = tokio::select! {
+              e=storage_failure=>return Err(Peer(e)),
+              r=Self::active(
                 ctx,
                 &self.bound,
                 &mut self.session,
@@ -445,10 +456,16 @@ impl Driver {
                 &mut changed,
                 plan,
                 &mut slot,
-            )
-            .await;
+                std::mem::take(&mut handoff),
+            )=>r,
+            };
             match result {
-                Ok(Some(m)) => {
+                Ok(Some(mut m)) => {
+                    if ctx.config.pex.is_none() {
+                        handoff = std::mem::take(&mut m.handoff);
+                    } else {
+                        m.handoff.clear();
+                    }
                     let bytes = m.shared_bytes();
                     let files = m.torrent().files();
                     bt_log!(
@@ -466,7 +483,11 @@ impl Driver {
                         format_args!("bytes={} files={}", bytes.len(), files.len()),
                     );
                     // 只有已验证的最小种子可以跨任务复用。缓存写入失败仍可完成本次显式绑定。
-                    if let Err(e) = ctx.h.remember_metadata(ctx.id, bytes.clone()).await {
+                    if let Err(e) = ctx
+                        .h
+                        .remember_metadata(ctx.id, m.torrent().identity(), bytes.clone())
+                        .await
+                    {
                         crate::diagnostics::bt(
                             ctx.id,
                             "metadata_cache_failed",
@@ -503,6 +524,7 @@ impl Driver {
         changed: &mut Changes,
         plan: &tracker::Plan,
         slot: &mut Option<crate::network::DownloadSlot>,
+        handoff: Vec<Box<crate::bt::Handoff>>,
     ) -> Result<Option<Metadata>> {
         ctx.activate(bound, session).await?;
         let transport = match &ctx.config.utp {
@@ -512,7 +534,6 @@ impl Driver {
             Some(port) => Transport::Utp(port.endpoint(&ctx.h).await.map_err(Peer)?),
             None => Transport::Tcp,
         };
-        let mut live = session.live(ctx.explicit.as_ref()).map_err(Peer)?;
         let mut peers = Peers::new(
             ctx.id,
             &ctx.limits,
@@ -520,7 +541,16 @@ impl Driver {
             transport,
             matches!(bound, Bound::Pending(_)),
             plan,
+            &ctx.peer_slots,
         );
+        let mut pieces = match bound {
+            Bound::Files(task) => Some(task.changes()),
+            Bound::Pending(_) => None,
+        };
+        peers.handoff = handoff;
+        let pool = peers.metadata.clone();
+        let mut outcome=async {
+        let mut live = session.live(ctx.explicit.as_ref()).map_err(Peer)?;
         peers.refresh(&live);
         loop {
             let (state, pending) = ctx.schedule().await?;
@@ -547,7 +577,7 @@ impl Driver {
                     return Ok(None);
                 }
                 loop {
-                    if !peers.busy() || ctx.h.network().epoch() != epoch {
+                    if peers.is_empty() || ctx.h.network().epoch() != epoch {
                         return Ok(None);
                     }
                     let (state, pending) = ctx.schedule().await?;
@@ -581,7 +611,7 @@ impl Driver {
             // stopped 的回包可能晚于重新允许分享的命令。只替换已结束的会话，
             // 其它寻址版本仍保留各自的重询期限。
             if !live.retired.is_empty()
-                && (state != BtState::Completed || !live.has_tracker() && !peers.busy())
+                && (state != BtState::Completed || !live.has_tracker() && peers.is_empty())
             {
                 let retired = std::mem::take(&mut live.retired);
                 drop(live);
@@ -593,14 +623,17 @@ impl Driver {
             let wake = match state {
                 BtState::Resolving | BtState::Downloading | BtState::Seeding => {
                     ctx.publish(state);
-                    peers.fill(&ctx.config, &ctx.h)
+                    let wake=peers.fill(&ctx.config,&ctx.h);
+                    // 首轮无有效候选或额度时放弃交接，不保留未获正文授权的连接。
+                    peers.handoff.clear();
+                    wake
                 }
                 // 已启动的站点按协议顺序通告 completed、stopped。停止期间不再发起新拨号。
-                BtState::Completed if live.has_tracker() || peers.busy() => {
+                BtState::Completed if live.has_tracker() || !peers.is_empty() => {
                     ctx.publish(state);
                     None
                 }
-                BtState::Blocked if peers.busy() => {
+                BtState::Blocked if !peers.is_empty() => {
                     // 收紧名额只影响新准入。已有连接继续独立核对上下行权限。
                     ctx.publish(state);
                     None
@@ -609,6 +642,7 @@ impl Driver {
             };
             tokio::select! {
                 r = changed.changed() => r.map_err(|e| Peer(e.into()))?,
+                _ = async {if let Some(rx)=&mut pieces {let _=rx.changed().await;}}, if pieces.is_some() => peers.activate(),
                 event = live.changed() => {
                     peers.refresh(&live);
                     match event {
@@ -616,6 +650,9 @@ impl Driver {
                         Ok(_) | Err(Failure::Tracker(tracker::Failure::Closed) | Failure::Dht(dht::Failure::Closed)) => {}
                         Err(error) => ctx.error(error),
                     }
+                }
+                _ = async {if let Some(p)=&pool{p.failed.notified().await}},if pool.is_some()=>{
+                    if let Some(p)=&pool{p.reset_failed();peers.refresh(&live);}
                 }
                 result = peers.finished(false) => match result {
                     Ok(Some(metadata)) => return Ok(Some(metadata)),
@@ -627,6 +664,16 @@ impl Driver {
                 _ = async { if let Some(t) = wake { sleep_until(t).await } }, if wake.is_some() => {}
             }
         }
+        }.await;
+        // 阶段切换前先归还所有旧连接及块凭证，暂停或退出由 Drop 兜底。
+        if let Ok(Some(m)) = &mut outcome
+            && !m.torrent().is_private()
+            && ctx.config.pex.is_none()
+        {
+            peers.collect(m).await;
+        }
+        peers.shutdown().await;
+        outcome
     }
 }
 
@@ -658,7 +705,8 @@ async fn bind(
             .metadata
             .clone()
             .ok_or(Error::Conflict)?;
-        tokio::task::spawn_blocking(move || Metadata::parse(bytes))
+        let id = session.identity();
+        tokio::task::spawn_blocking(move || Metadata::selected(bytes, id))
             .await
             .map_err(|_| Error::Closed)??
     };

@@ -9,12 +9,15 @@ fn full_info_identity_and_canonical_piece_layers_are_required() {
     let end = raw.windows(marker.len()).position(|x| x == marker).unwrap();
     let expected = digest(&raw[7..end]);
     let meta = Torrent::parse(&raw).unwrap();
-    assert_eq!(meta.info_hash_v2(), Some(expected));
+    assert_eq!(meta.identity().sha256(), Some(expected));
     assert_eq!(meta.info_hash(), expected[..20]);
     assert_eq!(meta.files()[0].path, ["x"]);
     assert_eq!(meta.piece_length(), SIZE as u32);
     assert_eq!(
-        Torrent::parse(&single(b"old", 3)).unwrap().info_hash_v2(),
+        Torrent::parse(&single(b"old", 3))
+            .unwrap()
+            .identity()
+            .sha256(),
         None
     );
     let mut no_layer = raw[..end].to_vec();

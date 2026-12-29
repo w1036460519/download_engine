@@ -3,8 +3,8 @@ use super::database::{Database, PendingInput};
 use crate::{
     Error, TaskId,
     bt::{
-        Torrent,
-        catalog::{Exchange, Hashes, Import, valid_digest},
+        InfoHash, Torrent,
+        catalog::{Exchange, Import, valid_digest},
     },
     controller::{Command, OperationId},
 };
@@ -12,33 +12,33 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::Arc;
 
 fn store(conn: &Connection, data: &Exchange) -> Result<i64, Error> {
-    let Hashes { v1, v2 } = data.hashes;
-    // 任一别名命中时必须整组一致，禁止把两个不同的内容合并或替换第一份数据。
-    if let Some((id, matches)) = conn
+    let torrent = checked_torrent(data)?;
+    let fingerprint = torrent.fingerprint();
+    if let Some((id, old)) = conn
         .query_row(
-            "SELECT id, v1 IS ?1 AND v2 IS ?2 FROM task_metadata WHERE v1=?1 OR v2=?2",
-            params![v1, v2],
-            |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
+            "SELECT id,fingerprint FROM task_metadata WHERE info_hash=?1",
+            [data.identity.as_bytes()],
+            |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
         )
         .optional()?
     {
-        return if matches {
+        return if old == fingerprint {
             Ok(id)
         } else {
             Err(Error::Conflict)
         };
     }
-    let fingerprint = checked_torrent(data)?.fingerprint();
     conn.execute(
-        "INSERT INTO task_metadata(v1,v2,exchange,fingerprint) VALUES(?1,?2,?3,?4)",
-        params![v1, v2, data.bytes.as_ref(), fingerprint],
+        "INSERT INTO task_metadata(info_hash,exchange,fingerprint) VALUES(?1,?2,?3)",
+        params![data.identity.as_bytes(), data.bytes.as_ref(), fingerprint],
     )?;
     Ok(conn.last_insert_rowid())
 }
 
 fn checked_torrent(data: &Exchange) -> Result<Torrent, Error> {
-    let torrent = Torrent::decode_stored(&data.bytes).map_err(|_| Error::InvalidStore)?;
-    if torrent.catalog_hashes() != data.hashes || !torrent.trackers().is_empty() {
+    let torrent =
+        Torrent::decode_stored(&data.bytes, data.identity).map_err(|_| Error::InvalidStore)?;
+    if !torrent.trackers().is_empty() {
         return Err(Error::InvalidStore);
     }
     Ok(torrent)
@@ -49,16 +49,13 @@ impl Database {
     pub(super) fn bt_torrent(conn: &Connection, id: TaskId) -> Result<Option<Torrent>, Error> {
         let data = conn
             .query_row(
-                "SELECT m.v1,m.v2,m.exchange FROM tasks t
+                "SELECT m.info_hash,m.exchange FROM tasks t
              JOIN task_metadata m ON m.id=t.metadata_id WHERE t.id=?1",
                 [id.1],
                 |row| {
                     Ok(Exchange {
-                        hashes: Hashes {
-                            v1: row.get(0)?,
-                            v2: row.get(1)?,
-                        },
-                        bytes: row.get::<_, Vec<u8>>(2)?.into(),
+                        identity: InfoHash::stored(row.get(0)?)?,
+                        bytes: row.get::<_, Vec<u8>>(1)?.into(),
                     })
                 },
             )
@@ -66,27 +63,30 @@ impl Database {
         data.as_ref().map(checked_torrent).transpose()
     }
 
-    pub(crate) fn cached_metadata(&self, hashes: Hashes) -> Result<Option<Arc<[u8]>>, Error> {
-        let (v1, v2) = (hashes.v1, hashes.v2);
-        // 双身份只命中一侧或指向两个不同记录时，不能降级为普通未命中后再访问公开网络。
-        let found = self
+    pub(crate) fn cached_metadata(&self, hash: InfoHash) -> Result<Option<Arc<[u8]>>, Error> {
+        Ok(self
             .conn
             .query_row(
-                "SELECT (?1 IS NULL OR v1 IS ?1) AND (?2 IS NULL OR v2 IS ?2), exchange
-               FROM task_metadata WHERE v1=?1 OR v2=?2",
-                params![v1, v2],
-                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                "SELECT exchange FROM task_metadata WHERE info_hash=?1",
+                [hash.as_bytes()],
+                |r| r.get::<_, Vec<u8>>(0),
             )
-            .optional()?;
-        match found {
-            None => Ok(None),
-            Some((true, bytes)) => Ok(Some(bytes.into())),
-            Some((false, _)) => Err(Error::Conflict),
-        }
+            .optional()?
+            .map(Arc::from))
     }
-
+    #[cfg(test)]
     pub(crate) fn remember_metadata(&mut self, bytes: Arc<[u8]>) -> Result<(), Error> {
-        let meta = Torrent::preview(&bytes).map_err(|_| Error::InvalidInput)?;
+        let identity = Torrent::parse(&bytes)
+            .map_err(|_| Error::InvalidInput)?
+            .identity();
+        self.remember_selected(bytes, identity)
+    }
+    pub(crate) fn remember_selected(
+        &mut self,
+        bytes: Arc<[u8]>,
+        identity: InfoHash,
+    ) -> Result<(), Error> {
+        let meta = Torrent::selected(&bytes, identity).map_err(|_| Error::InvalidInput)?;
         if meta.is_private() {
             return Err(Error::Blocked);
         }
@@ -127,11 +127,20 @@ impl Database {
                 return Err(Error::Conflict);
             }
         }
+        let info_hash = input.as_ref().and_then(|i| i.info_hash);
+        if let Some(hash) = info_hash
+            && (import.as_ref().is_some_and(|i| i.exchange.identity != hash)
+                || self.find_bt_hash(hash)?.is_some()
+                || self.pending.values().any(|p| p.info_hash == Some(hash)))
+        {
+            return Err(Error::Conflict);
+        }
         let id = self.allocate_id()?;
         if import.is_some() || input.is_some() {
             self.pending.insert(
                 id.1,
                 PendingInput {
+                    info_hash,
                     import,
                     input: input.map(|source| source.data),
                 },
@@ -163,6 +172,12 @@ impl Database {
         task: TaskId,
         pending: &PendingInput,
     ) -> Result<(), Error> {
+        if let Some(hash) = pending.info_hash {
+            conn.execute(
+                "UPDATE tasks SET info_hash=?2 WHERE id=?1",
+                params![task.1, hash.as_bytes()],
+            )?;
+        }
         if let Some(meta) = &pending.import {
             let metadata = store(conn, &meta.exchange)?;
             if let Some(preview) = &meta.preview {
@@ -192,22 +207,15 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) fn find_bt_hash(&self, hashes: Hashes) -> Result<Option<TaskId>, Error> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT t.id, (?1 IS NULL OR m.v1 IS ?1) AND (?2 IS NULL OR m.v2 IS ?2)
-             FROM tasks t JOIN task_metadata m ON m.id=t.metadata_id
-             WHERE t.input IS NOT NULL AND (m.v1=?1 OR m.v2=?2) LIMIT 2",
-        )?;
-        let mut rows = stmt.query(params![hashes.v1, hashes.v2])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let id = TaskId(self.namespace, row.get(0)?);
-        // 旧库可能已有多个实例，身份冲突时不能擅自替换其中之一。
-        if !row.get::<_, bool>(1)? || rows.next()?.is_some() {
-            return Err(Error::Conflict);
-        }
-        Ok(Some(id))
+    pub(crate) fn find_bt_hash(&self, hash: InfoHash) -> Result<Option<TaskId>, Error> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM tasks WHERE info_hash=?1",
+                [hash.as_bytes()],
+                |r| Ok(TaskId(self.namespace, r.get(0)?)),
+            )
+            .optional()?)
     }
 
     pub(crate) fn find_import(&self, request: &str) -> Result<Option<TaskId>, Error> {
@@ -229,19 +237,16 @@ impl Database {
         }
         self.conn
             .query_row(
-                "SELECT m.v1,m.v2,m.exchange,i.trackers FROM tasks i
+                "SELECT m.info_hash,m.exchange,i.trackers FROM tasks i
             JOIN task_metadata m ON m.id=i.metadata_id WHERE i.id=?1 AND i.request=?2",
                 params![id.1, request],
                 |row| {
                     Ok((
                         Exchange {
-                            hashes: Hashes {
-                                v1: row.get(0)?,
-                                v2: row.get(1)?,
-                            },
-                            bytes: row.get::<_, Vec<u8>>(2)?.into(),
+                            identity: InfoHash::stored(row.get(0)?)?,
+                            bytes: row.get::<_, Vec<u8>>(1)?.into(),
                         },
-                        row.get(3)?,
+                        row.get(2)?,
                     ))
                 },
             )

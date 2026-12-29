@@ -1,9 +1,9 @@
 //! 哈希请求独立于对端的 choke 状态。使用上传授权和磁盘窗口按需构造叶层，单连接串行处理。
 use super::{
     BtError, Config, Result, Task,
+    file_tree::Span,
     merkle::{Hash, Layers, Leaves},
     proof::Query,
-    v2::Span,
 };
 use crate::{
     Error,
@@ -21,7 +21,7 @@ impl Job {
     // 同一文件根可对应多份本地文件。只从有完整对外授权的副本读取。
     fn source<'a>(&self, task: &'a Task) -> Option<(&'a Span, u32, u32)> {
         let q = self.query;
-        for file in task.torrent().v2()?.candidates(&q.root) {
+        for file in task.torrent().file_tree()?.candidates(&q.root) {
             let tree = &file.tree;
             if !q.valid(tree) {
                 return None;

@@ -67,7 +67,7 @@ async fn both_directions_classify_once_and_only_count_real_bytes() {
         let dest = b.task(&data, BLOCK).await;
         let handshakes = crate::observe_handshakes();
         let cfg = settings(policy, payload, true);
-        transfer_with(&source, &dest, &b.h, cfg, cfg, None).await;
+        transfer_with(&source, &dest, &b.h, cfg, cfg).await;
         assert_eq!(handshakes(mode_name(mode)), (1, 1));
         assert_eq!(fs::read(b.dir.path().join("out")).unwrap(), data);
         let n = data.len() as u128;
@@ -117,7 +117,7 @@ async fn mse_timeout_or_disconnect_retries_plaintext_once_on_a_fresh_connection(
         let hash = task.torrent().info_hash();
         let mut raw = [0; 68];
         peer.read_exact(&mut raw).await.unwrap();
-        assert_eq!(raw.as_slice(), extended(hash, OUR));
+        assert_eq!(raw.as_slice(), advertised(hash, OUR));
         // Transmission #6913。握手应答、位图和 unchoke 合并到同一次写入。
         let mut reply = handshake(hash, THEIR);
         reply.extend([0, 0, 0, 2, 5, 0x80, 0, 0, 0, 1, 1]);
@@ -143,7 +143,7 @@ async fn plain_first_can_retry_mse_but_never_creates_a_third_socket() {
     let (l, mut first, job) = dial(&task, config()).await;
     let mut raw = [0; 68];
     first.read_exact(&mut raw).await.unwrap();
-    assert_eq!(raw.as_slice(), extended(task.torrent().info_hash(), OUR));
+    assert_eq!(raw.as_slice(), advertised(task.torrent().info_hash(), OUR));
     drop(first);
     let (mut second, _) = timeout(TIME, l.accept()).await.unwrap().unwrap();
     second.read_exact(&mut [0; 96]).await.unwrap();
@@ -289,7 +289,7 @@ async fn encrypted_body_waits_for_shared_tokens_and_resumes_on_hot_change() {
     };
     tokio::join!(
         release,
-        transfer_with(&source, &dest, &b.h, required(), required(), None)
+        transfer_with(&source, &dest, &b.h, required(), required())
     );
     assert_eq!(bw.usage(scope).transferred, data.len() as u128);
     assert_eq!(bw.waiting(scope), 0);

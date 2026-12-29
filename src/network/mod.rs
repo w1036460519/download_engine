@@ -29,6 +29,7 @@ pub(crate) use directory::Registration;
 pub use directory::SourceStats;
 pub use pool::{ChannelLease, Incoming};
 use pool::{Connection, Pending, Stream};
+pub(crate) use pool::{PeerOperation, PeerStatus};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},

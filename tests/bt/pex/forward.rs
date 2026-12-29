@@ -128,7 +128,7 @@ async fn incoming_tcp_source_port_is_not_advertised_without_explicit_listening_p
 }
 
 #[tokio::test]
-async fn hybrid_keeps_plain_v1_and_upgraded_v2_contacts_and_grants_separate() {
+async fn hybrid_merges_two_reports_for_one_address() {
     let f = Fixture::new().await;
     let task = hybrid::discovery_task(&f).await;
     let mut session = Session::new(
@@ -140,28 +140,18 @@ async fn hybrid_keeps_plain_v1_and_upgraded_v2_contacts_and_grants_separate() {
     )
     .await
     .unwrap();
-    let (mut a, ja) = dial_with(&task, THEIR, true, Swarm::V1).await;
-    let (mut b, jb) = dial_with(&task, [3; 20], true, Swarm::V2).await;
+    let (mut a, ja) = dial_with(&task, THEIR, true).await;
+    let (mut b, jb) = dial_with(&task, [3; 20], true).await;
     let endpoint = ([127, 0, 0, 1], 6205).into();
     for s in [&mut a, &mut b] {
         send(s, &negotiate(9)).await;
         send(s, &update(2, b"added", endpoint)).await;
         barrier(s).await;
     }
-    let peers = candidates(&mut session, 2).await;
-    assert_eq!(
-        peers.iter().map(Peer::swarm).collect::<Vec<_>>(),
-        vec![Swarm::V1, Swarm::V2]
-    );
-    quiet(&mut a).await;
-    quiet(&mut b).await;
+    let peers = candidates(&mut session, 1).await;
+    assert_eq!(peers[0].address(), endpoint);
     drop(a);
-    ja.await.unwrap().unwrap();
-    assert_eq!(
-        peers[0].connect(config(), end()).await,
-        Err(BtError::Cancelled)
-    );
-    assert_eq!(session.peers().unwrap()[0].swarm(), Swarm::V2);
+    let _ = ja.await.unwrap();
     drop(b);
     jb.await.unwrap().unwrap();
     f.close().await;

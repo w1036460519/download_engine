@@ -2,7 +2,7 @@
 use super::{Database, VERSION, decode, encode};
 use crate::{
     Error, TaskId,
-    bt::{Torrent, catalog::Hashes},
+    bt::{InfoHash, Magnet, Torrent},
     storage::{TaskState, progress},
 };
 use rusqlite::{Transaction, params};
@@ -86,20 +86,24 @@ fn copy_metadata(tx: &Transaction<'_>) -> Result<(), Error> {
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
-        let hashes = Hashes {
-            v1: row.get(1)?,
-            v2: row.get(2)?,
-        };
+        let identity = legacy_identity(row.get(1)?, row.get(2)?)?;
         let bytes: Vec<u8> = row.get(3)?;
         let torrent = Torrent::parse(&bytes).map_err(|_| Error::InvalidStore)?;
-        if torrent.catalog_hashes() != hashes || !torrent.trackers().is_empty() {
+        if torrent.identity() != identity || !torrent.trackers().is_empty() {
             return Err(Error::InvalidStore);
         }
         tx.execute(
-            "INSERT INTO task_metadata(id,v1,v2,exchange,fingerprint) VALUES(?1,?2,?3,?4,?5)",
-            params![id, hashes.v1, hashes.v2, bytes, torrent.fingerprint()],
+            "INSERT INTO task_metadata(id,info_hash,exchange,fingerprint) VALUES(?1,?2,?3,?4)",
+            params![id, identity.as_bytes(), bytes, torrent.fingerprint()],
         )?;
     }
+    // 保留旧主键后再为仅含 btmh 的来源补入独立的缓存记录。
+    tx.execute_batch(
+        "INSERT INTO task_metadata(fingerprint,info_hash,exchange)
+        SELECT 'bt2:'||substr(m.fingerprint,5),b.v2,b.exchange
+        FROM bt_metadata b JOIN task_metadata m ON m.id=b.id
+        WHERE b.committed=1 AND b.v1 IS NOT NULL AND b.v2 IS NOT NULL;",
+    )?;
     Ok(())
 }
 
@@ -145,6 +149,125 @@ fn copy_files(tx: &Transaction<'_>, namespace: i64) -> Result<(), Error> {
                 params![id, task.size.to_be_bytes()],
             )?;
         }
+    }
+    Ok(())
+}
+
+fn legacy_identity(short: Option<[u8; 20]>, full: Option<[u8; 32]>) -> Result<InfoHash, Error> {
+    short
+        .map(InfoHash::Sha1)
+        .or_else(|| full.map(InfoHash::Sha256))
+        .ok_or(Error::InvalidStore)
+}
+
+// 保留任务号和外键。表替换和补全身份共用开库的独占事务。
+pub(super) fn single_hash(tx: &Transaction<'_>) -> Result<(), Error> {
+    let recognized:bool=tx.query_row("SELECT count(*)=7 FROM pragma_table_info('task_metadata') WHERE name IN ('task','id','v1','v2','exchange','hashes','fingerprint')",[],|r|r.get(0))?;
+    if !recognized {
+        return Err(Error::InvalidStore);
+    }
+    tx.execute_batch("ALTER TABLE tasks ADD COLUMN info_hash BLOB CHECK(info_hash IS NULL OR length(info_hash) IN (20,32));
+    CREATE UNIQUE INDEX tasks_identity ON tasks(info_hash);
+    CREATE TEMP TABLE old_links AS SELECT id,request,metadata_id,trackers FROM tasks WHERE metadata_id IS NOT NULL;
+    UPDATE tasks SET request=NULL,metadata_id=NULL,trackers=NULL WHERE metadata_id IS NOT NULL;
+    CREATE TEMP TABLE old_exchange AS SELECT * FROM task_metadata;
+    DROP TABLE task_metadata;")?;
+    let schema = include_str!("../schema.sql");
+    let start = schema
+        .find("CREATE TABLE task_metadata (")
+        .ok_or(Error::InvalidStore)?;
+    let ddl = schema[start..]
+        .split_once(';')
+        .ok_or(Error::InvalidStore)?
+        .0;
+    tx.execute_batch(ddl)?;
+    tx.execute_batch("INSERT INTO task_metadata(id,task,fingerprint,info_hash,exchange,hashes)
+    SELECT id,task,replace(fingerprint,'bt-hybrid:','bt1:'),coalesce(v1,v2),exchange,hashes FROM old_exchange;
+    INSERT INTO task_metadata(fingerprint,info_hash,exchange)
+    SELECT replace(fingerprint,'bt-hybrid:','bt2:'),v2,exchange FROM old_exchange WHERE v1 IS NOT NULL AND v2 IS NOT NULL;
+    UPDATE tasks SET (request,metadata_id,trackers)=(SELECT request,metadata_id,trackers FROM old_links WHERE old_links.id=tasks.id) WHERE id IN(SELECT id FROM old_links);
+    DROP TABLE old_links; DROP TABLE old_exchange;")?;
+    identities(tx)?;
+    tx.pragma_update(None, "user_version", VERSION)?;
+    Ok(())
+}
+
+pub(super) fn identities(tx: &Transaction<'_>) -> Result<(), Error> {
+    let mut stmt=tx.prepare("SELECT t.id,t.input,m.info_hash,m.fingerprint FROM tasks t LEFT JOIN task_metadata m ON t.metadata_id=m.id WHERE t.input IS NOT NULL OR m.info_hash IS NOT NULL")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let input: Option<Vec<u8>> = row.get(1)?;
+        let selected = input
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .and_then(|v| {
+                let source = v.get("source")?;
+                if source.get("kind")?.as_str()? != "public_magnet" {
+                    return None;
+                }
+                Magnet::parse(source.get("uri")?.as_str()?)
+                    .ok()
+                    .map(|m| m.identity())
+            });
+        let stored = row
+            .get::<_, Option<Vec<u8>>>(2)?
+            .map(InfoHash::stored)
+            .transpose()?;
+        let Some(hash) = selected.or(stored) else {
+            continue;
+        };
+        if input.is_some() {
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE info_hash=?1)",
+                [hash.as_bytes()],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::Conflict);
+            }
+            tx.execute(
+                "UPDATE tasks SET info_hash=?2 WHERE id=?1",
+                params![id, hash.as_bytes()],
+            )?;
+        }
+        if stored.is_none() {
+            continue;
+        }
+        let fingerprint: String = row.get(3)?;
+        let Some(digest) = fingerprint.strip_prefix("bt1:") else {
+            continue;
+        };
+        let state: Vec<u8> =
+            tx.query_row("SELECT state FROM tasks WHERE id=?1", [id], |r| r.get(0))?;
+        if !state.windows(10).any(|w| w == b"bt-hybrid:") {
+            continue;
+        }
+        let mut task: TaskState = decode(state)?;
+        let key = task
+            .manifest
+            .as_mut()
+            .and_then(|m| m.bt_binding.as_mut())
+            .unwrap_or(&mut task.key.fingerprint);
+        if *key != format!("bt-hybrid:{digest}") {
+            return Err(Error::InvalidStore);
+        }
+        *key = format!(
+            "{}:{digest}",
+            if matches!(hash, InfoHash::Sha1(_)) {
+                "bt1"
+            } else {
+                "bt2"
+            }
+        );
+        let meta: i64 = tx.query_row(
+            "SELECT id FROM task_metadata WHERE info_hash=?1 AND fingerprint=?2",
+            params![hash.as_bytes(), key.as_str()],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE tasks SET state=?2,metadata_id=?3 WHERE id=?1",
+            params![id, encode(&task)?, meta],
+        )?;
     }
     Ok(())
 }

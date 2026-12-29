@@ -1,4 +1,4 @@
-//! 每片两个位，分别表示文件选择和已验证进度。占用状态由片的独占锁决定。
+//! 每片两个位，分别表示文件选择和已验证进度。活跃片内独立领取各块。
 use super::{Bits, FileAccess};
 use std::{ops::Range, sync::Arc};
 
@@ -30,6 +30,7 @@ impl PieceMap {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.len
     }
@@ -81,28 +82,18 @@ impl PieceMap {
         fresh
     }
 
-    /// 从游标开始按片号递增查找，走到末尾再从第 0 片继续。每个字最多读取一次。
+    /// 每字跳过未选、已完成和对端没有的片。
     pub(super) fn find(
         &self,
         remote: &Bits,
-        cursor: usize,
         mut accept: impl FnMut(usize) -> bool,
     ) -> Option<usize> {
-        let cursor = if cursor < self.len { cursor } else { 0 };
-        let first = cursor / WIDTH;
-        let mut before = 0;
-        for i in (first..self.wanted.len()).chain(0..first) {
+        for i in 0..self.wanted.len() {
             let missing = self.wanted[i] & !self.verified[i];
             if missing == 0 {
                 continue;
             }
             let mut available = missing & remote.word(i);
-            if i == first {
-                // 首字被游标分为两段，前半段留到其他字均没有可领片时再使用。
-                let mask = u64::MAX >> (cursor % WIDTH);
-                before = available & !mask;
-                available &= mask;
-            }
             while available != 0 {
                 let index = i * WIDTH + available.leading_zeros() as usize;
                 if accept(index) {
@@ -110,13 +101,6 @@ impl PieceMap {
                 }
                 available &= !Self::bit(index);
             }
-        }
-        while before != 0 {
-            let index = first * WIDTH + before.leading_zeros() as usize;
-            if accept(index) {
-                return Some(index);
-            }
-            before &= !Self::bit(index);
         }
         None
     }
@@ -139,18 +123,18 @@ mod tests {
         }
         let mut remote = Bits::new(130);
         remote.set(64);
-        assert_eq!(map.find(&remote, 0, |_| false), None);
-        assert_eq!(map.find(&remote, 0, |_| true), Some(64));
+        assert_eq!(map.find(&remote, |_| false), None);
+        assert_eq!(map.find(&remote, |_| true), Some(64));
         assert!(map.verify(64));
         assert!(!map.verify(64));
         assert!(map.is_verified(64));
         assert!(!map.is_verified(usize::MAX));
-        assert_eq!(map.find(&remote, 0, |_| true), None);
+        assert_eq!(map.find(&remote, |_| true), None);
     }
 
     #[test]
-    fn word_search_matches_piece_order_for_every_tail_and_cursor() {
-        // 覆盖空种子、每种不足 8 字节的末字、完整字边界以及同一个字内回绕。
+    fn word_search_matches_piece_order_for_every_tail() {
+        // 覆盖空种子、每种不足 8 字节的末字和完整字边界。
         for len in 0..=130 {
             let mut map = PieceMap::new(len);
             let mut remote = Bits::new(len);
@@ -166,16 +150,15 @@ mod tests {
                     assert!(map.verify(i));
                 }
             }
-            for cursor in 0..=len {
-                let expected = (cursor..len)
-                    .chain(0..cursor)
-                    .find(|i| i % 3 != 1 && i % 5 != 2 && !matches!(i % 7, 1 | 3));
-                assert_eq!(
-                    map.find(&remote, cursor, |i| i % 7 != 1),
-                    expected,
-                    "len={len} cursor={cursor}"
-                );
-            }
+            let expected = (0..len)
+                .filter(|i| i % 3 != 1 && i % 5 != 2 && i % 7 != 3)
+                .collect::<Vec<_>>();
+            let mut actual = vec![];
+            map.find(&remote, |i| {
+                actual.push(i);
+                false
+            });
+            assert_eq!(actual, expected);
         }
     }
 }

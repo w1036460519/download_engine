@@ -8,7 +8,6 @@ fn relay_prefers_the_observed_udp_mapping_even_if_the_tcp_ports_coincide() {
     let port = 6400;
     let addr = SocketAddr::from(([192, 0, 2, 1], port));
     let contact = Contact {
-        swarm: Swarm::V1,
         remote: addr,
         local: ([192, 0, 2, 2], 7000).into(),
         identity: [1; 20],
@@ -41,13 +40,9 @@ fn relay_prefers_the_observed_udp_mapping_even_if_the_tcp_ports_coincide() {
         ..contact
     };
     book.live.insert(udp, utp);
-    let lookup = |book: &Book| book.relay_contact(Swarm::V1, addr).map(|(id, _)| id);
+    let lookup = |book: &Book| book.relay_contact(addr).map(|(id, _)| id);
     assert_eq!(lookup(&book), Some(udp));
-    assert!(
-        book.relay_contact(Swarm::V1, (addr.ip(), 6600).into())
-            .is_none()
-    );
-    assert!(book.relay_contact(Swarm::V2, addr).is_none());
+    assert!(book.relay_contact((addr.ip(), 6600).into()).is_none());
     let conflict = ConnectionId::for_test();
     book.live.insert(
         conflict,
@@ -86,7 +81,6 @@ fn prefer_observed_mapping_then_known_port_and_skip_unavailable_reporters() {
         book.live.insert(
             id,
             Contact {
-                swarm: Swarm::V1,
                 remote: ([127, 0, 0, 1], port).into(),
                 local: ([127, 0, 0, 1], 7000).into(),
                 identity: [port as u8; 20],
@@ -111,20 +105,19 @@ fn prefer_observed_mapping_then_known_port_and_skip_unavailable_reporters() {
     let (unknown, _tcp_rx) = introduce(6882, false, false);
     let (known, _inbound_rx) = introduce(6883, false, true);
     let (observed, utp_rx) = introduce(6884, true, false);
-    assert_eq!(book.reporter(Swarm::V1, target, false), Some(observed));
-    assert_eq!(book.reporter(Swarm::V1, target, true), Some(observed));
-    assert_eq!(book.reporter(Swarm::V2, target, true), None);
+    assert_eq!(book.reporter(target, false), Some(observed));
+    assert_eq!(book.reporter(target, true), Some(observed));
 
     let slot = book.punch.lanes[&observed].tx.try_reserve().unwrap();
-    assert_eq!(book.reporter(Swarm::V1, target, false), Some(known));
+    assert_eq!(book.reporter(target, false), Some(known));
     drop(slot);
-    assert_eq!(book.reporter(Swarm::V1, target, false), Some(observed));
+    assert_eq!(book.reporter(target, false), Some(observed));
     drop(utp_rx);
-    assert_eq!(book.reporter(Swarm::V1, target, false), Some(known));
+    assert_eq!(book.reporter(target, false), Some(known));
     book.punch.negotiate(known, None);
-    assert_eq!(book.reporter(Swarm::V1, target, false), Some(unknown));
+    assert_eq!(book.reporter(target, false), Some(unknown));
     book.withdraw(unknown);
-    assert_eq!(book.reporter(Swarm::V1, target, false), None);
+    assert_eq!(book.reporter(target, false), None);
 }
 
 #[test]

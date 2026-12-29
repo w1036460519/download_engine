@@ -3,23 +3,26 @@ use super::*;
 use download_kernel::{bt::discovery::Failure, runtime::BtUtp};
 
 #[tokio::test]
-async fn hybrid_announces_both_hashes_once_per_network_and_falls_back_when_dht_port_is_busy() {
+async fn hybrid_announces_selected_hash_once_per_network_and_falls_back_when_dht_port_is_busy() {
     let dir = tempfile::tempdir().unwrap();
     let app = open(&dir).await;
     let site = server().await;
     let torrent = hybrid::discovery_torrent(&endpoint(&site));
-    let hashes = [
-        torrent.info_hash_v1().unwrap(),
-        torrent.info_hash_v2().unwrap()[..20].try_into().unwrap(),
-    ];
+    let hashes = [torrent.identity().sha1().unwrap()];
     let entries = torrent
         .files()
         .iter()
         .enumerate()
-        .map(|(i, f)| Entry::Selected {
-            path: dir.path().join(format!("file-{i}")),
-            length: f.length,
-            share: true,
+        .map(|(i, f)| {
+            if f.padding {
+                Entry::Padding(f.length)
+            } else {
+                Entry::Selected {
+                    path: dir.path().join(format!("file-{i}")),
+                    length: f.length,
+                    share: true,
+                }
+            }
         })
         .collect();
     let occupied = tokio::net::UdpSocket::bind(dht::local()).await.unwrap();
@@ -41,7 +44,7 @@ async fn hybrid_announces_both_hashes_once_per_network_and_falls_back_when_dht_p
             app.network_changed().unwrap();
         }
         let mut found = Vec::new();
-        for _ in 0..2 {
+        for _ in &hashes {
             let line = reply(&site, &response(&[])).await;
             assert!(line.contains("event=started") && !line.contains("trackerid="));
             let encoded = line
@@ -124,7 +127,7 @@ async fn pex_introduction_starts_another_peer_while_tracker_is_sleeping() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(buf.as_slice(), extended(hash, OUR));
+    assert_eq!(buf.as_slice(), advertised(hash, OUR));
     s.write_all(&extended(hash, [3; 20])).await.unwrap();
     assert!(read(&mut s).await.windows(11).any(|w| w == b"6:ut_pexi2e"));
     assert_eq!(read(&mut s).await, [5, 0]);
@@ -531,14 +534,8 @@ async fn incoming_seed(via_utp: bool, busy_v4: Option<u16>) {
     let peer = if let Some(addr) = udp {
         let sender = sender.clone();
         tokio::spawn(async move {
-            seed.connect_utp(
-                &sender,
-                addr,
-                Swarm::V1,
-                mse::required(),
-                Instant::now() + TIME,
-            )
-            .await
+            seed.connect_utp(&sender, addr, mse::required(), Instant::now() + TIME)
+                .await
         })
     } else {
         assert_eq!(udp, None);
@@ -727,19 +724,19 @@ async fn disabled_completed_announces_keep_upload_alive_and_can_restart() {
 
 #[tokio::test]
 async fn first_tracker_is_persisted_before_resume_for_each_authorized_swarm() {
-    for versions in [vec![Swarm::V1], vec![Swarm::V2], vec![Swarm::V1, Swarm::V2]] {
+    for case in ["torrent", "magnet", "dual"] {
         let dir = tempfile::tempdir().unwrap();
         let site = server().await;
         let cfg = Arc::new(settings());
         let source = || {
-            if versions == [Swarm::V1] {
+            if case == "torrent" {
                 return BtSource::Torrent {
                     torrent: Torrent::parse(&single(b"data", 4)).unwrap(),
                     entries: files(&dir, 4),
                 };
             }
             let mut uri = format!("magnet:?xt=urn:btmh:1220{}", "ab".repeat(32));
-            if versions.contains(&Swarm::V1) {
+            if case == "dual" {
                 uri.push_str(&format!("&xt=urn:btih:{}", "cd".repeat(20)));
             }
             BtSource::PublicMagnet {
@@ -760,9 +757,9 @@ async fn first_tracker_is_persisted_before_resume_for_each_authorized_swarm() {
         app.shutdown().await.unwrap();
         let paused = tracker_resume::snapshot(&dir, id);
         let states = paused["trackers"][0]["announces"].as_array().unwrap();
-        assert_eq!(states.len(), versions.len());
-        for (status, swarm) in states.iter().zip(&versions) {
-            assert_eq!(status["swarm"], serde_json::to_value(swarm).unwrap());
+        assert_eq!(states.len(), 1);
+        for status in states {
+            assert!(status.get("swarm").is_none());
             assert_eq!(status["state"], "unchecked");
             assert_eq!(status["attempted"], false);
             assert!(status["next_at_ms"].is_null());
@@ -773,7 +770,7 @@ async fn first_tracker_is_persisted_before_resume_for_each_authorized_swarm() {
         assert_eq!(app.task_connection_count(id), 0);
         quiet(&site).await;
         command(&app, Command::Resume(Target::Task(id))).await;
-        for _ in versions {
+        for _ in 0..1 {
             assert!(reply(&site, &response(&[])).await.contains("event=started"));
         }
         app.set_online(false).await.unwrap();
@@ -849,7 +846,7 @@ async fn tracker_increment_is_idempotent_wakes_waiter_and_restores_policy_and_ba
     res.unwrap();
 }
 
-/// 只给两个块的缓冲，第一个请求一直在途。后续每个请求都依赖上一个乱序块归还空间。
+/// 两个连接分别领取一个块，快节点能在慢节点响应前拿到剩余所有块。
 #[tokio::test]
 async fn out_of_order_blocks_release_their_windows_before_the_first_block_arrives() {
     const BLOCK: usize = 16 * 1024;
@@ -872,15 +869,21 @@ async fn out_of_order_blocks_release_their_windows_before_the_first_block_arrive
         torrent,
         entries: files(&dir, payload.len() as u64),
     };
-    let mut task = app
-        .add_bt(source, Arc::new(settings()), false)
-        .await
-        .unwrap();
-    announce(&site, &remote).await;
-    let mut s = socket(&remote, hash).await;
+    let mut cfg = settings();
+    cfg.connection.expected_peer = None;
+    let mut task = app.add_bt(source, Arc::new(cfg), false).await.unwrap();
+    let second = server().await;
+    let mut addrs = compact(remote.local_addr().unwrap());
+    addrs.extend(compact(second.local_addr().unwrap()));
+    reply(&site, &response(&addrs)).await;
+    let mut slow = socket(&remote, hash).await;
+    start(&mut slow, 0x80, 0).await;
+    assert_eq!(read(&mut slow).await, request(6, 0, 0, BLOCK as u32));
+    let (mut s, _) = timeout(TIME, second.accept()).await.unwrap().unwrap();
+    s.read_exact(&mut [0; 68]).await.unwrap();
+    s.write_all(&handshake(hash, [4; 20])).await.unwrap();
     start(&mut s, 0x80, 0).await;
     let out = dir.path().join("out");
-    assert_eq!(read(&mut s).await, request(6, 0, 0, BLOCK as u32));
     for i in 1..4 {
         let offset = i * BLOCK;
         assert_eq!(
@@ -888,11 +891,11 @@ async fn out_of_order_blocks_release_their_windows_before_the_first_block_arrive
             request(6, 0, offset as u32, BLOCK as u32)
         );
         if i > 1 {
-            // 以新请求作为写盘完成的同步点，首块仍未返回，不能提前发布 HAVE。
+            // 以新请求作为收块完成的同步点，首块仍未返回，不能提前发布 HAVE。
             let bytes = fs::read(&out).unwrap();
-            assert_eq!(&bytes[BLOCK..offset], &payload[BLOCK..offset]);
+            assert!(bytes.is_empty());
             let partial = app.management().snapshot(task.id()).await.unwrap().task;
-            assert_eq!(partial.written, (offset - BLOCK) as u64);
+            assert_eq!(partial.written, 0);
             assert_eq!(partial.download, Download::Active);
             assert_eq!(
                 (partial.verified, partial.recoverable, partial.shareable),
@@ -905,7 +908,9 @@ async fn out_of_order_blocks_release_their_windows_before_the_first_block_arrive
         )
         .await;
     }
-    send(&mut s, &piece(0, 0, &payload[..BLOCK])).await;
+    expect_quiet(&s).await;
+    send(&mut slow, &piece(0, 0, &payload[..BLOCK])).await;
+    let mut s = slow;
     assert_eq!(read(&mut s).await, [4, 0, 0, 0, 0]);
     assert_eq!(read(&mut s).await, [3]);
     finished(&site).await;
@@ -919,9 +924,9 @@ async fn out_of_order_blocks_release_their_windows_before_the_first_block_arrive
     app.shutdown().await.unwrap();
 }
 
-/// 模拟一个持续传输的 Peer。第二个 Block 先返回，整片校验后才能通告 HAVE。
+/// 持续传输的 Peer 依次请求各块，整片校验后才能通告 HAVE。
 #[tokio::test]
-async fn pipelined_peer_outlives_initial_deadline_and_reorders_blocks() {
+async fn serial_peer_outlives_initial_deadline_and_requests_one_block_at_a_time() {
     let dir = tempfile::tempdir().unwrap();
     let (site, remote) = (server().await, server().await);
     let payload = [vec![1u8; 16384], vec![2; 16384], vec![3; 37]].concat();
@@ -944,12 +949,16 @@ async fn pipelined_peer_outlives_initial_deadline_and_reorders_blocks() {
     announce(&site, &remote).await;
     let mut s = socket(&remote, hash).await;
     start(&mut s, 0xc0, 0).await;
-    for offset in [0, 16384] {
-        assert_eq!(read(&mut s).await, request(6, 0, offset, 16384));
-    }
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 16384));
     advance_peer_clock(3).await;
-    send(&mut s, &piece(0, 16384, &payload[16384..32768])).await;
+    assert!(
+        timeout(Duration::from_millis(40), s.read_u8())
+            .await
+            .is_err()
+    );
     send(&mut s, &piece(0, 0, &payload[..16384])).await;
+    assert_eq!(read(&mut s).await, request(6, 0, 16384, 16384));
+    send(&mut s, &piece(0, 16384, &payload[16384..32768])).await;
     assert_eq!(read(&mut s).await, [4, 0, 0, 0, 0]);
     assert_eq!(read(&mut s).await, request(6, 1, 0, 37));
     send(&mut s, &piece(1, 0, &payload[32768..])).await;
@@ -1030,5 +1039,91 @@ async fn stalled_peer_cools_down_across_pause_and_releases_the_piece() {
     assert_eq!(view.network.occupied, 0);
     assert_eq!(view.network.discoveries, 0);
     quiet(&site).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_timeout_returns_block_and_reuses_socket_after_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Runtime::open_task_scoped(runtime_config(common::limits()), dir.path())
+        .await
+        .unwrap();
+    let (site, remote) = (server().await, server().await);
+    let task = app
+        .add_bt(source(&dir, &site, false), Arc::new(settings()), false)
+        .await
+        .unwrap();
+    announce(&site, &remote).await;
+    let hash = tracker::torrent(&[endpoint(&site)], false).info_hash();
+    let mut s = socket(&remote, hash).await;
+    assert_eq!(read(&mut s).await, [5, 0]);
+    send(&mut s, &[5, 128]).await;
+    assert_eq!(read(&mut s).await, [2]);
+    advance_peer_clock(35).await;
+    send(&mut s, &[1]).await;
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
+    advance_peer_clock(11).await;
+    assert_eq!(read(&mut s).await, request(8, 0, 0, 4));
+    assert_eq!(
+        app.management().session().await.unwrap().windows.requests,
+        0
+    );
+    send(&mut s, &piece(0, 0, b"late")).await;
+    assert!(
+        timeout(Duration::from_millis(50), s.read_u8())
+            .await
+            .is_err()
+    );
+    advance_peer_clock(11).await;
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
+    send(&mut s, &piece(0, 0, b"data")).await;
+    assert_eq!(read(&mut s).await, [4, 0, 0, 0, 0]);
+    command(&app, Command::Remove(task.id())).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_tracker_ids_are_advisory_and_actual_identity_is_unique() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Runtime::open_task_scoped(runtime_config(common::limits()), dir.path())
+        .await
+        .unwrap();
+    let (site, a, b) = (server().await, server().await, server().await);
+    let mut cfg = settings();
+    cfg.connection.expected_peer = None;
+    let task = app
+        .add_bt(source(&dir, &site, false), Arc::new(cfg), false)
+        .await
+        .unwrap();
+    let hash = tracker::torrent(&[endpoint(&site)], false).info_hash();
+    let mut list = vec![b'l'];
+    for (listener, id) in [(&a, 7u8), (&a, 7), (&b, 8)] {
+        list.extend(encoding::dict(&[
+            (b"ip", encoding::bytes(b"127.0.0.1")),
+            (b"peer id", encoding::bytes(&[id; 20])),
+            (
+                b"port",
+                encoding::int(listener.local_addr().unwrap().port() as usize),
+            ),
+        ]));
+    }
+    list.push(b'e');
+    reply(
+        &site,
+        &encoding::dict(&[(b"interval", encoding::int(3600)), (b"peers", list)]),
+    )
+    .await;
+    let mut first = socket(&a, hash).await;
+    start(&mut first, 0x80, 0).await;
+    assert_eq!(read(&mut first).await, request(6, 0, 0, 4));
+    let mut dup = socket(&b, hash).await;
+    assert_eq!(
+        timeout(TIME, dup.read(&mut [0; 1])).await.unwrap().unwrap(),
+        0
+    );
+    quiet(&a).await;
+    send(&mut first, &piece(0, 0, b"data")).await;
+    assert_eq!(read(&mut first).await, [4, 0, 0, 0, 0]);
+    command(&app, Command::Remove(task.id())).await;
     app.shutdown().await.unwrap();
 }

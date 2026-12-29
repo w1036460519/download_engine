@@ -57,10 +57,9 @@ impl Announce {
     }
 }
 
-pub(super) const STAGE_TIMEOUT: Duration = Duration::from_secs(20);
-
 /// 一个固定远端的一轮 UDP 通信，连接和通告共享套接字及本地端口。
 struct Datagram<'a> {
+    stage: Option<Duration>,
     /// 已绑定目标地址的套接字，由内核过滤其他来源的报文。
     socket: UdpSocket,
     /// 与其他协议共享的带宽预算，每次重传都要重新申请。
@@ -76,7 +75,7 @@ impl Datagram<'_> {
     async fn exchange(&self, request: &[u8], expires: Option<Instant>) -> Result<Option<Vec<u8>>> {
         // 多收一个字节，区分恰好达到上限的合法回复与被套接字截断的超长报文。
         let mut data = vec![0; MAX_RESPONSE + 1];
-        // 连接 ID 和通告分别从首次成功发送计时。第 15 秒重发不延长截止。
+        // 连接 ID 和通告分别从首次成功发送计时。应用在阶段预算过半时重传一次，不延长截止。
         let mut stage_end = self.deadline;
         for retry in 0..=8 {
             self.socket.writable().await?;
@@ -107,9 +106,20 @@ impl Datagram<'_> {
                 Err(e) => return Err(e.into()),
             }
             // 重传等待从 15 秒起翻倍，连接 ID 有效期和外层请求超时都可能提前结束等待。
-            let mut until = Instant::now() + Duration::from_secs(15 << retry);
-            if retry == 0 {
-                stage_end = stage_end.map(|end| end.min(Instant::now() + STAGE_TIMEOUT));
+            let now = Instant::now();
+            let mut until = now + Duration::from_secs(15 << retry);
+            if let (Some(end), Some(stage)) = (stage_end, self.stage) {
+                let end = if retry == 0 {
+                    end.min(now + stage)
+                } else {
+                    end
+                };
+                stage_end = Some(end);
+                until = if retry == 0 {
+                    now + end.saturating_duration_since(now) / 2
+                } else {
+                    end
+                };
             }
             if let Some(end) = stage_end {
                 until = until.min(end);
@@ -157,6 +167,7 @@ pub(super) async fn send(
     budget: &Bandwidth,
     cancel: &CancellationToken,
     deadline: Option<Instant>,
+    stage: Option<Duration>,
 ) -> Result<Reply> {
     let local = if address.is_ipv4() {
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
@@ -166,6 +177,7 @@ pub(super) async fn send(
     let socket = UdpSocket::bind(local).await?;
     socket.connect(address).await?;
     let io = Datagram {
+        stage,
         socket,
         budget,
         deadline,
@@ -192,4 +204,53 @@ pub(super) async fn send(
         reply.compact(&response[20..], address.is_ipv6())?;
         return Ok(reply);
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn adaptive_udp_retries_once_without_extending_the_stage() {
+    let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(remote.local_addr().unwrap()).await.unwrap();
+    let budget = Bandwidth::new();
+    budget
+        .set_control(
+            Upload,
+            crate::ControlBudget {
+                bytes_per_second: 10000000.try_into().unwrap(),
+                burst_bytes: 4096.try_into().unwrap(),
+                messages_per_second: 10000.try_into().unwrap(),
+                burst_messages: 100.try_into().unwrap(),
+                max_message: 1024.try_into().unwrap(),
+                max_waiters: 2.try_into().unwrap(),
+            },
+        )
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let start = Instant::now();
+    let io = Datagram {
+        socket,
+        stage: Some(Duration::from_secs(2)),
+        deadline: Some(start + Duration::from_secs(4)),
+        budget: &budget,
+        cancel: &CancellationToken::new(),
+    };
+    let msg = packet(MAGIC, 0, 1);
+    assert_eq!(io.exchange(&msg, None).await, Err(Failure::Timeout));
+    assert!((Duration::from_secs(2)..Duration::from_millis(2010)).contains(&start.elapsed()));
+    let mut bytes = [0; 16];
+    for _ in 0..2 {
+        timeout_at(
+            Instant::now() + Duration::from_secs(1),
+            remote.recv(&mut bytes),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&bytes[..], msg.as_slice());
+    }
+    assert_eq!(
+        remote.try_recv(&mut bytes).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

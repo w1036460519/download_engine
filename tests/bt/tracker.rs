@@ -3,10 +3,7 @@ use super::*;
 use crate::encoding::{bytes, dict, int};
 use download_kernel::{
     Error, Protocol,
-    bt::{
-        Swarm,
-        tracker::{Client, Event, Failure, Report, Session},
-    },
+    bt::tracker::{Client, Event, Failure, Report, Session},
 };
 use std::sync::Arc;
 
@@ -55,10 +52,7 @@ async fn setup(f: &Fixture, urls: &[String], private: bool) -> (Task, Session) {
         .add(&f.h, vec![f.selected("out", 4)], false)
         .await
         .unwrap();
-    let session = Client::new(settings())
-        .unwrap()
-        .session(&t, Swarm::V1)
-        .unwrap();
+    let session = Client::new(settings()).unwrap().session(&t).unwrap();
     (t, session)
 }
 pub(super) async fn announce(
@@ -94,7 +88,7 @@ async fn empty_public_magnet_sites_respect_each_interval_and_do_not_spin() {
     let task = magnet::add(&f, &link, false).await;
     let session = Client::new(settings())
         .unwrap()
-        .public_magnet(&task, Swarm::V1)
+        .public_magnet(&task)
         .unwrap();
     check_independent_sites(&f, session, a, b).await;
     f.close().await;
@@ -170,9 +164,9 @@ async fn parallel_magnet_merges_sources_without_reannouncing_or_extending_grants
     let task = magnet::add(&f, &link, false).await;
     let mut discovery = Discovery::public_magnet(&task, OUR);
     discovery
-        .enable_tracker(&Client::new(settings()).unwrap(), Swarm::V1)
+        .enable_tracker(&Client::new(settings()).unwrap())
         .unwrap();
-    let source = Source::Tracker(Swarm::V1);
+    let source = Source::Tracker;
     let first = dict(&[
         (b"interval", int(300)),
         (b"peers", bytes(&compact(a.local_addr().unwrap()))),
@@ -246,7 +240,7 @@ async fn private_source_downloads_then_announces_complete_and_stop_once() {
         Err(BtError::Unsupported)
     );
     assert!(matches!(
-        Client::new(settings()).unwrap().session(&task, Swarm::V1),
+        Client::new(settings()).unwrap().session(&task),
         Err(Failure::Busy)
     ));
     let mut list = compact(address);
@@ -266,7 +260,7 @@ async fn private_source_downloads_then_announces_complete_and_stop_once() {
         let (mut s, _) = timeout(TIME, peer.accept()).await.unwrap().unwrap();
         let mut hello = [0; 68];
         s.read_exact(&mut hello).await.unwrap();
-        assert_eq!(&hello[..], extended(task.torrent().info_hash(), OUR));
+        assert_eq!(&hello[..], advertised(task.torrent().info_hash(), OUR));
         s.write_all(&handshake(task.torrent().info_hash(), THEIR))
             .await
             .unwrap();
@@ -447,7 +441,7 @@ async fn proxy_and_denied_ip_prevent_tracker_requests_before_socket_creation() {
         .unwrap();
     let mut cfg = settings();
     cfg.tracker = Arc::new(|_, address| address.is_none());
-    let mut session = Client::new(cfg).unwrap().session(&t, Swarm::V1).unwrap();
+    let mut session = Client::new(cfg).unwrap().session(&t).unwrap();
     assert_eq!(
         session.next(Instant::now() + TIME).await.err(),
         Some(Failure::Untrusted)
@@ -461,7 +455,7 @@ async fn proxy_and_denied_ip_prevent_tracker_requests_before_socket_creation() {
 }
 
 #[tokio::test]
-async fn hybrid_announces_each_hash_independently_but_private_has_one_active_tracker() {
+async fn hybrid_only_announces_selected_hash() {
     use crate::encoding::{LEAF, digest, file};
     for private in [false, true] {
         let f = Fixture::new().await;
@@ -489,35 +483,23 @@ async fn hybrid_announces_each_hash_independently_but_private_has_one_active_tra
             .await
             .unwrap();
         let c = Client::new(settings()).unwrap();
-        let mut legacy = c.session(&task, Swarm::V1).unwrap();
-        let modern = c.session(&task, Swarm::V2);
-        if private {
-            assert!(matches!(modern, Err(Failure::Busy)));
-        } else {
-            let mut modern = modern.unwrap();
-            let mut deadlines = vec![];
-            for (session, hash, interval) in [
-                (&mut legacy, Sha1::digest(&info).to_vec(), 120),
-                (&mut modern, digest(&info)[..20].to_vec(), 600),
-            ] {
-                let body = dict(&[(b"interval", int(interval)), (b"peers", bytes(&[]))]);
-                let (report, request) = announce(&l, session, &body).await;
-                assert_eq!(report.event, Event::Started);
-                deadlines.push(report.next.unwrap());
-                let raw = request
-                    .split("info_hash=")
-                    .nth(1)
-                    .unwrap()
-                    .split('&')
-                    .next()
-                    .unwrap();
-                assert_eq!(
-                    percent_encoding::percent_decode_str(raw).collect::<Vec<_>>(),
-                    hash
-                );
-            }
-            // 两次响应来自同一个 URL，第二个 InfoHash 的期限不能覆盖第一个。
-            assert!(deadlines[0] < deadlines[1]);
+        let mut legacy = c.session(&task).unwrap();
+        assert!(c.session(&task).is_err());
+        if !private {
+            let body = dict(&[(b"interval", int(120)), (b"peers", bytes(&[]))]);
+            let (report, request) = announce(&l, &mut legacy, &body).await;
+            assert_eq!(report.event, Event::Started);
+            let raw = request
+                .split("info_hash=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap();
+            assert_eq!(
+                percent_encoding::percent_decode_str(raw).collect::<Vec<_>>(),
+                Sha1::digest(&info).to_vec()
+            );
         }
         f.close().await;
     }
@@ -593,10 +575,7 @@ async fn queued_tracker_rounds_share_dial_budget_and_leave_body_slots_free() {
             .add(&f.h, vec![f.selected(&format!("out{i}"), 4)], false)
             .await
             .unwrap();
-        let mut session = Client::new(settings())
-            .unwrap()
-            .session(&t, Swarm::V1)
-            .unwrap();
+        let mut session = Client::new(settings()).unwrap().session(&t).unwrap();
         jobs.push(tokio::spawn(async move {
             session.next(Instant::now() + TIME).await.map(|r| r.event)
         }));
@@ -661,10 +640,7 @@ async fn partial_selection_and_padding_never_report_full_seed_or_send_completed(
         )
         .await
         .unwrap();
-    let mut session = Client::new(settings())
-        .unwrap()
-        .session(&t, Swarm::V1)
-        .unwrap();
+    let mut session = Client::new(settings()).unwrap().session(&t).unwrap();
     let (_, first) = announce(&l, &mut session, &response(&[])).await;
     assert!(first.contains("&left=7&"));
     let (mut socket, job) = outbound(&t).await;
@@ -707,7 +683,7 @@ async fn public_tracker_window_keeps_sliding_after_finding_peers() {
     let task = magnet::add(&f, &link, false).await;
     let mut session = Client::new(settings())
         .unwrap()
-        .public_magnet(&task, Swarm::V1)
+        .public_magnet(&task)
         .unwrap();
     let mut requests = vec![];
     let mut paths = std::collections::HashSet::new();

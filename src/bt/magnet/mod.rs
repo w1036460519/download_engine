@@ -1,5 +1,7 @@
 //! 磁力任务和文件下载共用同一任务实例。只有完整的种子身份与授权布局都通过才能创建文件。
 mod fetch;
+mod shared;
+pub(crate) use shared::MetadataPool;
 mod layers;
 mod uri;
 
@@ -16,9 +18,8 @@ use url::Url;
 /// 磁力声明及待筛选的来源。运行期身份只使用规范化地址摘要。
 #[derive(Clone)]
 pub struct Magnet {
-    source: [u8; 32],                     // 规范化 URI 的摘要，包括来源及选文件参数
-    v1: Option<[u8; 20]>,                 // SHA-1
-    v2: Option<[u8; 32]>,                 // 完整 SHA-256
+    source: [u8; 32], // 规范化 URI 的摘要，包括来源及选文件参数
+    identity: super::InfoHash,
     name: Option<String>,                 // 显示提示，不参与路径选择
     trackers: Vec<Url>,                   // 尚未授权的 Tracker
     peers: Vec<SocketAddr>,               // 尚未授权的直接对端
@@ -36,14 +37,28 @@ pub struct MagnetTask {
 
 /// 经过完整校验的种子。保存 metainfo 后可在重启时直接调用 Torrent::parse 重新绑定。
 pub struct Metadata {
+    pub(crate) handoff: Vec<Box<super::Handoff>>,
     bytes: Arc<[u8]>, // 最小种子，只含原始 info 和必要的片层
     torrent: Torrent, // 已通过本地种子入口的全部检查
 }
 
 impl Metadata {
+    #[cfg(test)]
     pub(crate) fn parse(bytes: Arc<[u8]>) -> Result<Self> {
         let torrent = Torrent::parse(&bytes)?;
-        Ok(Self { bytes, torrent })
+        Ok(Self {
+            bytes,
+            torrent,
+            handoff: vec![],
+        })
+    }
+    pub(crate) fn selected(bytes: Arc<[u8]>, identity: super::InfoHash) -> Result<Self> {
+        let torrent = Torrent::selected(&bytes, identity)?;
+        Ok(Self {
+            bytes,
+            torrent,
+            handoff: vec![],
+        })
     }
 
     pub(crate) fn shared_bytes(&self) -> Arc<[u8]> {
@@ -55,6 +70,9 @@ impl Metadata {
         &self.bytes
     }
     /// 读取校验后的布局，供调用方选择文件和授权路径。
+    pub(crate) fn piece_count(&self) -> usize {
+        self.torrent().hashes.len()
+    }
     pub fn torrent(&self) -> &Torrent {
         &self.torrent
     }
@@ -68,7 +86,7 @@ impl Metadata {
 pub(crate) struct Budget(pub(super) Arc<Semaphore>);
 impl Default for Budget {
     fn default() -> Self {
-        Self(Arc::new(Semaphore::new(2)))
+        Self(Arc::new(Semaphore::new(2 * super::bencode::MAX_BYTES)))
     }
 }
 
@@ -121,7 +139,7 @@ impl Magnet {
         };
         let mut owner = h.for_task(id);
         if h.network().task_scoped() {
-            // 同一解析任务的所有候选共享两份元数据缓冲，其他任务独立。
+            // 按字节限制同一任务的原始 info 缓冲，总量相当于两份最大元数据。
             owner.bt.metadata = Budget::default();
         }
         Ok(MagnetTask {

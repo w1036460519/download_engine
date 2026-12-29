@@ -102,7 +102,7 @@ async fn encrypted_peers_keep_stream_aligned_after_different_bitfield_segments()
         }
     }
     let handshakes = crate::observe_handshakes();
-    transfer_with(&seed, &dest, &b.h, mse::required(), mse::required(), None).await;
+    transfer_with(&seed, &dest, &b.h, mse::required(), mse::required()).await;
     assert_eq!(handshakes("Rc4"), (1, 1));
     assert_eq!(fs::read(b.dir.path().join("out")).unwrap(), b"X");
     a.close().await;
@@ -207,5 +207,52 @@ async fn segmented_bitfield_rejects_bad_lengths_spare_bits_and_truncated_tail() 
             (0, 0, 0)
         );
     }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn inbound_handshake_publishes_verified_bitfield_and_have_wakes_download() {
+    let f = Fixture::new().await;
+    let t = f.task(b"abcdefgh", 4).await;
+    let (mut first, first_job) = outbound(&t).await;
+    start(&mut first, 0x80, 0).await;
+    assert_eq!(read(&mut first).await, request(6, 0, 0, 4));
+    send(&mut first, &piece(0, 0, b"abcd")).await;
+    assert_eq!(read(&mut first).await, [4, 0, 0, 0, 0]);
+    assert_eq!(read(&mut first).await, [3]);
+    drop(first);
+    first_job.await.unwrap().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    let hash = t.torrent().info_hash();
+    let job = tokio::spawn(async move { t.accept(stream, config(), Instant::now() + TIME).await });
+    peer.write_all(&handshake(hash, THEIR)).await.unwrap();
+    let mut hello = [0; 68];
+    timeout(TIME, peer.read_exact(&mut hello))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&hello[28..48], hash);
+    // 未请求元数据，也未发送 Interested，Rust 应主动公布已校验的第 0 片。
+    assert_eq!(read(&mut peer).await, [5, 0x80]);
+    send(&mut peer, &[5, 0x80]).await;
+    send(&mut peer, &[1]).await;
+    assert!(
+        timeout(Duration::from_millis(100), peer.read_u8())
+            .await
+            .is_err()
+    );
+    send(&mut peer, &[4, 0, 0, 0, 1]).await;
+    assert_eq!(read(&mut peer).await, [2]);
+    assert_eq!(read(&mut peer).await, request(6, 1, 0, 4));
+    send(&mut peer, &piece(1, 0, b"efgh")).await;
+    assert_eq!(read(&mut peer).await, [4, 0, 0, 0, 1]);
+    assert_eq!(read(&mut peer).await, [3]);
+    drop(peer);
+    job.await.unwrap().unwrap();
     f.close().await;
 }

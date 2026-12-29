@@ -19,8 +19,7 @@ pub struct SourceStats {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Registration {
     Standard,
-    BtV1,
-    BtV2,
+    Bt,
 }
 
 /// 凭证按路径分开保存，名额在候选最后一条路径释放时归还。
@@ -142,7 +141,7 @@ impl Binding {
     /// 路径仅在超时或不可达后固定冷却，连续失败计数由业务调度器维护。
     pub fn fail(&mut self, route: Route, retry: Duration) {
         let delay = match self.kind {
-            Registration::BtV1 | Registration::BtV2 => retry.min(crate::backoff::BT_TRANSPORT.step),
+            Registration::Bt => retry.min(crate::backoff::BT_TRANSPORT.step),
             Registration::Standard => retry,
         };
         let until = Instant::now()

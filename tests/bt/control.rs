@@ -115,17 +115,15 @@ async fn choke_cancels_the_current_request_and_unchoke_retries_it() {
 }
 
 #[tokio::test]
-async fn malformed_frames_spare_bits_late_bitfield_and_unsolicited_piece_fail_closed() {
+async fn unsafe_bitfields_upload_ranges_and_oversize_frames_fail_closed() {
     let f = Fixture::new().await;
     let t = f.task(b"abcd", 4).await;
     for bad in [
         vec![5, 1],
         vec![5, 0, 0],
-        vec![1, 1],
-        vec![4, 0, 0, 0, 1],
         request(6, 0, 0, 16385),
-        piece(0, 0, b"bad"),
-        vec![20],
+        vec![99; 4097],
+        vec![7; 16394],
     ] {
         let (mut s, job) = outbound(&t).await;
         assert_eq!(read(&mut s).await, [5, 0]);
@@ -334,5 +332,93 @@ async fn keepalive_refreshes_idle_but_cannot_extend_a_block_request() {
             .unwrap(),
         Err(BtError::Timeout)
     );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn framed_noise_and_duplicate_blocks_do_not_displace_real_responses() {
+    let f = Fixture::new().await;
+    let t = f.task(b"abcdefgh", 4).await;
+    let (mut s, job) = outbound(&t).await;
+    assert_eq!(read(&mut s).await, [5, 0]);
+    send(&mut s, &[1, 1]).await;
+    send(&mut s, &[4, 0, 0, 0, 99]).await;
+    send(&mut s, &[20]).await;
+    send(&mut s, &[5, 0xc0]).await;
+    send(&mut s, &[1]).await;
+    assert_eq!(read(&mut s).await, [2]);
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
+    send(&mut s, &piece(0, 0, b"bad")).await;
+    send(&mut s, &piece(u32::MAX, u32::MAX, b"abcd")).await;
+    send(&mut s, &piece(0, 0, b"abcd")).await;
+    assert_eq!(read(&mut s).await, [4, 0, 0, 0, 0]);
+    assert_eq!(read(&mut s).await, request(6, 1, 0, 4));
+    send(&mut s, &piece(0, 0, b"xxxx")).await;
+    send(&mut s, &[98, 0, 0, 0, 1, 1]).await;
+    send(&mut s, &piece(1, 0, b"efgh")).await;
+    assert_eq!(read(&mut s).await, [4, 0, 0, 0, 1]);
+    assert_eq!(read(&mut s).await, [3]);
+    drop(s);
+    job.await.unwrap().unwrap();
+    assert_eq!(fs::read(f.dir.path().join("out")).unwrap(), b"abcdefgh");
+    assert_eq!(f.h.bandwidth().usage(Scope::Direction(Down)).transferred, 8);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn repeated_bad_frames_are_bounded_without_publishing() {
+    let f = Fixture::new().await;
+    let t = f.task(b"abcd", 4).await;
+    let (mut s, job) = outbound(&t).await;
+    start(&mut s, 0x80, 0).await;
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
+    for _ in 0..8 {
+        send(&mut s, &[98]).await;
+    }
+    send(&mut s, &piece(0, 0, b"bad")).await;
+    assert_eq!(
+        timeout(TIME, job).await.unwrap().unwrap(),
+        Err(BtError::Wire)
+    );
+    assert_eq!(f.h.snapshot(t.id()).await.unwrap().task.written, 0);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn short_noise_can_only_recover_an_exact_outstanding_piece_header() {
+    let f = Fixture::new().await;
+    let t = f.task(b"abcdefgh", 4).await;
+    let (mut s, job) = outbound(&t).await;
+    start(&mut s, 0xc0, 0).await;
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
+    s.write_all(b"junk!").await.unwrap();
+    // 片号不匹配的伪帧头不能取得写盘资格。
+    send(&mut s, &piece(1, 0, b"xxxx")).await;
+    send(&mut s, &piece(0, 0, b"abcd")).await;
+    s.write_all(&[0xff; 64]).await.unwrap();
+    assert_eq!(read(&mut s).await, [4, 0, 0, 0, 0]);
+    assert_eq!(read(&mut s).await, request(6, 1, 0, 4));
+    send(&mut s, &piece(1, 0, b"efgh")).await;
+    assert_eq!(read(&mut s).await, [4, 0, 0, 0, 1]);
+    assert_eq!(read(&mut s).await, [3]);
+    drop(s);
+    job.await.unwrap().unwrap();
+    assert_eq!(fs::read(f.dir.path().join("out")).unwrap(), b"abcdefgh");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn noise_over_recovery_budget_closes_without_writing() {
+    let f = Fixture::new().await;
+    let t = f.task(b"abcd", 4).await;
+    let (mut s, job) = outbound(&t).await;
+    start(&mut s, 0x80, 0).await;
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
+    s.write_all(&[0xff; 77]).await.unwrap();
+    assert_eq!(
+        timeout(TIME, job).await.unwrap().unwrap(),
+        Err(BtError::Wire)
+    );
+    assert_eq!(f.h.snapshot(t.id()).await.unwrap().task.written, 0);
     f.close().await;
 }

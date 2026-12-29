@@ -48,7 +48,7 @@ fn new_database_keeps_its_namespace_and_enforces_foreign_keys_on_reopen() {
     );
     assert_eq!(tables(&db.conn), EXPECTED);
     db.conn.execute_batch(
-        "INSERT INTO task_metadata(id,v1,exchange,fingerprint) VALUES(1,zeroblob(20),x'03','bt');
+        "INSERT INTO task_metadata(id,info_hash,exchange,fingerprint) VALUES(1,zeroblob(20),x'03','bt');
          INSERT INTO tasks(id,state) VALUES(1,x'01');
          INSERT INTO tasks(id,state,input,request,metadata_id,trackers,root,paths)
            VALUES(2,x'02',x'07','request',1,x'04','/root',x'05');
@@ -424,7 +424,7 @@ fn old_torrent_keeps_validated_pieces_and_its_own_tracker_data() {
         .unwrap();
     conn.execute(
         "INSERT INTO bt_metadata(id,committed,v1,exchange) VALUES(17,1,?1,?2)",
-        params![torrent.info_hash_v1(), bytes],
+        params![torrent.identity().sha1(), bytes],
     )
     .unwrap();
     conn.execute_batch(
@@ -589,4 +589,55 @@ fn compact_progress_rejects_wrong_evidence_and_unused_tail_bits() {
     assert_eq!(iter.next(), Some(Ok(first)));
     assert_eq!(iter.next(), Some(Err(Error::InvalidStore)));
     assert_eq!(iter.next(), None);
+}
+
+#[test]
+fn upgrade_single_identity_backfills_pending_and_preserves_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("identity.db");
+    let db = Database::open(&path).unwrap();
+    let conn = &db.conn;
+    conn.execute_batch("PRAGMA foreign_keys=OFF;
+        DROP TABLE task_metadata;
+        DROP TABLE tasks;
+        CREATE TABLE tasks(id INTEGER PRIMARY KEY,state BLOB NOT NULL,input BLOB,request TEXT UNIQUE,metadata_id INTEGER REFERENCES task_metadata(id),trackers BLOB,root TEXT UNIQUE,paths BLOB) STRICT;
+        CREATE TABLE task_metadata(id INTEGER PRIMARY KEY,task INTEGER UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,fingerprint TEXT UNIQUE,v1 BLOB UNIQUE,v2 BLOB UNIQUE,exchange BLOB,hashes BLOB) STRICT;
+        PRAGMA user_version=9;
+        PRAGMA foreign_keys=ON;").unwrap();
+    let short = [1u8; 20];
+    let full = [2u8; 32];
+    let key = format!("bt-hybrid:{}", "02".repeat(32));
+    conn.execute(
+        "INSERT INTO task_metadata(id,fingerprint,v1,v2,exchange) VALUES(1,?1,?2,?3,x'01')",
+        params![key, short, full],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO tasks(id,state,input,metadata_id,request,trackers) VALUES(1,x'01',x'02',1,'preview',x'04')",[]).unwrap();
+    let input = serde_json::json!({"source":{"kind":"public_magnet","uri":format!("magnet:?xt=urn:btmh:1220{}",hex::encode(full))}});
+    conn.execute(
+        "INSERT INTO tasks(id,state,input) VALUES(2,x'01',?1)",
+        [encode(&input).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(
+        db.find_bt_hash(crate::bt::InfoHash::Sha1(short))
+            .unwrap()
+            .unwrap()
+            .1,
+        1
+    );
+    assert_eq!(
+        db.find_bt_hash(crate::bt::InfoHash::Sha256(full))
+            .unwrap()
+            .unwrap()
+            .1,
+        2
+    );
+    assert!(has(
+        &db.conn,
+        "SELECT 1 FROM tasks WHERE id=1 AND metadata_id=1 AND request='preview'"
+    ));
+    assert!(!has(&db.conn, "PRAGMA foreign_key_check"));
 }

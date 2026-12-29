@@ -9,7 +9,7 @@ pub(super) use punch::{request, serve as serve_punches};
 mod tests;
 mod wire;
 use super::{
-    BtError, Peer, PeerPolicy, Result, Swarm, Task,
+    BtError, Peer, PeerPolicy, Result, Task,
     discovery::{Grant, Owner, Source},
 };
 use crate::{Error, TaskId, network::Network};
@@ -125,7 +125,7 @@ impl Session {
         })
     }
 
-    /// 读取两个寻址版本下当前未连接的候选。每个候选在五分钟内可用于发起连接，
+    /// 读取当前未连接的候选。每个候选在五分钟内可用于发起连接，
     /// 最后一条引荐被撤回或网络换代后提前失效。重复读取不自动发起连接。
     pub fn peers(&self) -> Result<Vec<Peer>> {
         let limit = self.core.capacity()?;
@@ -137,15 +137,14 @@ impl Session {
         let until = Instant::now() + Duration::from_secs(300);
         let invited = invitations
             .into_iter()
-            .map(|(swarm, addr, ticket)| (swarm, addr, ticket.valid.clone(), Some(ticket)));
+            .map(|(addr, ticket)| (addr, ticket.valid.clone(), Some(ticket)));
         Ok(invited
-            .chain(list.into_iter().map(|(s, a, t)| (s, a, t, None)))
-            .filter(|(_, a, _, _)| (settings.peer)(*a))
+            .chain(list.into_iter().map(|(a, t)| (a, t, None)))
+            .filter(|(a, _, _)| (settings.peer)(*a))
             .take(limit)
-            .map(|(swarm, address, token, invitation)| {
+            .map(|(address, token, invitation)| {
                 Peer::new(
                     Owner::Task(self.task.clone()),
-                    swarm,
                     address,
                     self.core.epoch,
                     settings.peer_id,

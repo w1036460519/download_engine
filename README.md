@@ -79,7 +79,7 @@ cargo test --locked
 | --- | --- | --- | --- |
 | H2 | [x] | H1 | 不同 URL 独立建档，文件重名自动编号。同一 URL 动态分段、强验证器、HTTP/2 流控。校验 200/206/416 和同一连接多任务隔离 |
 | B2 | [x] | B1、K7 | 纯 v2 的 SHA-256 完整标识、文件树、对齐、16 KiB 叶块、piece layers 校验、哈希请求与证明收发。拒绝错误根和错误证明，验证单文件选择、上传及重启后的进度恢复 |
-| B3 | [x] | B1、B2 | 混合种子双标识、布局一致性、握手升级及两套网络联合取数。拒绝不一致布局，断点独立保留两套证据，禁止以 v1 成功标记 v2 完成 |
+| B3 | [x] | B1、B2 | 单任务使用一个完整 InfoHash，按来源选定文件布局、发现地址和校验证据 |
 | B4 | [x] | B1、N1 | MSE/PE 入站与出站。允许、强制、禁用策略分别测试，普通握手、MSE 后明文及 RC4 与参考客户端互通。握手超时有限重试，强制模式禁止回退。协商结果写入本机事件 |
 | B5 | [x] | B2–B4 | v1/v2/混合磁力、元数据、Tracker、DHT、标准 PEX、µTP 与隐私限制。纯 btmh 从零开始找源到做种，v2 寻址截断值不得替代完整身份。私有资源不经公共发现或自有会合 |
 | E2 | [x] | E1、N1 | Server、Kad2 来源查找和发布、SX、TCP/UDP 回调、队列重询、Buddy、混淆和可选 SecureIdent v1。分别关闭 Server 和 Kad2 验证独立找源。测试双 Low ID 失败的明确信息 |
@@ -203,13 +203,13 @@ pub async fn start_torrent(
 ```
 
 - [调度和恢复](src/runtime/bittorrent/driver.rs)按任务实例运行。同一运行期重复绑定须复用同一个配置 `Arc`，不会改变已有授权。原生管理层根据已保存的种子导入请求或磁链、元数据和当前文件选择构造 `BtSource`，调用 `restore_bt(id, source, config)`。原件丢失不妨碍恢复。未绑定的磁链在取得元数据后由 Rust [自动准备文件](native/src/api/tasks/imports.rs)。删除后的旧实例不会通过恢复重建。
-- 公开任务至少指定 Tracker 或 DHT。混合种子按可用版本分别查找。私有资源只接受可信种子及其受信 Tracker，混合私有种子沿用单个 v1 通告会话，握手允许升级。磁力中的直接地址和文件名不会自动变成授权。PEX 仅在公开任务绑定文件后启用。
+- 公开任务至少指定 Tracker 或 DHT。私有资源只接受可信种子及其受信 Tracker。磁力中的直接地址和文件名不会自动变成授权。PEX 仅在公开任务绑定文件后启用。
 - 使用同一个 `Arc<BtDht>` 或 `Arc<BtUtp>` 在引擎内共享[端口](src/runtime/bittorrent/ports.rs)。未配置时使用 TCP。`BtUtp::new` 只用 µTP。`BtUtp::after_tcp` 先用 TCP 获取元数据或传输正文，建连被拒绝、超时或不可达时，在同一网络和剩余时限内按需绑定共享端口，再用 µTP 尝试一次。`BtUtp::after_tcp_dual_stack` 按目标地址族选择独立的 IPv4 或 IPv6 端口，两族共享连接和带宽限制。两次拨号各自检查授权和资源额度。MSE 策略沿用 `connection.encryption`。换网时调用 `network_changed()`，离线时调用 `set_online(false)`。应用负责提供真实可达的通告端口。默认不监听 TCP 入站。
 - 主动调用 [`runtime.listen_bt(listener, config.clone(), allow)`](src/runtime/inbound.rs) 可以向同一配置实例下正在下载或做种的公开任务分派 TCP 连接。明文和 MSE 使用同一批候选。v1 与 v2 按握手标识选取任务，歧义、私有种子和未绑定文件的磁力任务都不接入。同一引擎的 TCP 和 µTP 共用入站上限及单 IP 限额。
 - [`runtime.listen_bt_utp(config.clone()).await`](src/runtime/inbound.rs) 在 `config.utp` 的共享 UDP 端口启动入站。仅配置出站不会接收新会话。可对 `BtUtp::after_tcp` 指定 `.prefer_port(port)`，优先绑定通告端口，被占用时仅出站回退到原配置地址。查询 `runtime.bt_utp_addr().await` 可取得接收入站的实际地址，双栈优先返回 IPv4，其次返回 IPv6。协议暂停时停止应答 SYN 并撤销等待握手的连接。离线或换网后旧端口及在途会话失效，恢复在线时重新绑定。
 - [原生应用的任务级配额](docs/connection-budget.md)让每个任务独立管理连接、拨号、元数据和正文缓冲。应用暂停时释放连接和在途请求，恢复时重新通告。独立内核的托管会话仍可跨暂停保留连接。
 - [发现等待](src/bt/discovery/session/live.rs)按来源保留在途请求。[Peer 调度](src/runtime/bittorrent/peers.rs)按版本和地址去重，应用在解析期和正文期每任务均最多同时调度 30 个 Peer，正文期继续遵守动态限速。[到期队列](src/runtime/bittorrent/peers/schedule.rs)在限时会合邀请和直连候选之间轮流分配名额。Tracker、DHT、PEX 和显式地址共用直连队列，同一地址合并来源后保留排队位置和已有退避。
-- Peer 连接失败、中断及下载超时共用一个计数，每次增加 10 秒，最长 30 分钟。数据校验、身份及协议错误共用另一计数，每次增加 60 秒，最长 2 小时。首次扩展握手缺少有效的 `metadata_size` 时，按该计数从 60 秒起逐次翻倍，最长 2 小时。对端明确拒绝元数据请求时只等待 10 秒，不增加校验失败次数。握手成功保留计数，取得有效元数据或通过整片校验后清零。内建 BT 路径只做短暂冷却，暂停和本机资源不足不增加失败次数。
+- Peer 连接失败、中断及下载超时共用一个计数，每次增加 10 秒，最长 30 分钟。数据校验、身份及协议错误共用另一计数，每次增加 60 秒，最长 2 小时。首次扩展握手明确给出无效的 `metadata_size` 时，按该计数从 60 秒起逐次翻倍，最长 2 小时。对端明确拒绝元数据请求时只等待 10 秒，不增加校验失败次数。握手成功保留计数，取得有效元数据或通过整片校验后清零。内建 BT 路径只做短暂冷却，暂停和本机资源不足不增加失败次数。
 - [选片](src/bt/pieces.rs)每个 Peer 同时领取一片。校验提交成功后保留完成标记，继续领取下一片。下载或校验失败时，未提交的片立即回到待选集合，失败的 Peer 按原因退避。退避结束后仍可领取同一片，无需记录每片的历次领取者。
 - 来源失败可用 `task.last_error()` 查看。若出现 `Failed`，修正来源后可通过 `restore_bt` 重新授权。
 - `Seeding` 表示完成后可继续分享，`Completed` 表示下载已完成且分享停止或无可分享片。达到倍率时立即通知发现会话，停止新增拨号。退出时所有任务并行收尾，每个任务最多用一秒尝试向已启动的 Tracker 通告停止，远端不一定收到。见[应用回环](tests/bt/runtime.rs)、[重启与传输](tests/bt/runtime/transfer.rs)和[上游问题复核](docs/upstream-regressions.md#a122-bt-通告与分享调度)。
@@ -276,7 +276,7 @@ pub async fn start_ed2k(
 
 ## K6 持久化约定
 
-[SQLite 任务库 v9](src/storage/schema.sql) 使用五张业务表。每个数据库由一个控制器独占。应用入口使用 `application/db/tasks.sqlite3`，底层 `EngineHandle::open` 也可以指定父目录已存在的绝对路径。
+[SQLite 任务库 v10](src/storage/schema.sql) 使用五张业务表。每个数据库由一个控制器独占。应用入口使用 `application/db/tasks.sqlite3`，底层 `EngineHandle::open` 也可以指定父目录已存在的绝对路径。
 
 | 表 | 保存内容 |
 | --- | --- |
@@ -290,7 +290,7 @@ pub async fn start_ed2k(
 
 [可靠进度](src/storage/progress.rs)按协议恢复。BT 和 ED2K 有对应元数据时使用位图，HTTP 保存同一资源各个固定分片的已刷盘位置，各片可分别续传。[统计](src/controller/metrics.rs)按任务采样，异常退出可能丢失最近的增量，调度不能用累计流量推断已完成的片。详见[任务加载与数据库](docs/task-loading.md#5-数据库与归属)。
 
-[迁移](src/storage/database/migration.rs)在一个独占事务中将本内核的 v7、v8 升级到 v9。保留已提交任务、来源、托管进度及 BT 站点快照。旧底层非托管单文件保留路径，独立断点不再恢复。旧命令、回执及暂存记录不导入。更早的旧引擎仅由[应用入口](src/storage/trial.rs)按固定位置和结构识别处理。
+[迁移](src/storage/database/migration.rs)在一个独占事务中将本内核的 v7、v8、v9 升级到 v10。保留已提交任务、来源、托管进度及 BT 站点快照。旧底层非托管单文件保留路径，独立断点不再恢复。旧命令、回执及暂存记录不导入。更早的旧引擎仅由[应用入口](src/storage/trial.rs)按固定位置和结构识别处理。
 
 ## K7 文件布局和分享
 
@@ -320,7 +320,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 | `Stream` | HTTP 建档时长度未知。确认版本与长度后按片顺序写入，各片独立保存断点。无法续传的响应顺序写入，完成前仅报告 `written`。完整收尾后通过 `complete` 确认长度 | 禁止分享 |
 
 - [写盘](src/controller/disk.rs) 使用半开逻辑区间。三个协议都通过 `write_chunk` 写入，完整窗口也可使用 `write`。同一任务的多个连接可以并行接收，各次写入按偏移串行使用[共享文件句柄](src/storage/managed/writers.rs)。每个活跃下载任务最多缓存 8 个写句柄，随下载名额释放。等待本任务写入期间不占用全局磁盘并发名额。
-- 受信校验层提供 `Unit` 的完整范围和协议证据。BT v1 校验 SHA-1，v2 校验片根，混合片同时校验两者。ED2K 校验分片 MD4。通过校验并提交后才能计入可靠进度。已封存的单元拒绝覆盖，重复提交相同单元可重试。
+- 受信校验层提供 `Unit` 的完整范围和协议证据。BT 按选定布局校验 SHA-1 或片根。ED2K 校验分片 MD4。通过校验并提交后才能计入可靠进度。已封存的单元拒绝覆盖，重复提交相同单元可重试。
 - [进度和授权](src/task/content.rs) 分开维护。`size` 表示协议逻辑大小，`selected_size` 区分未知和零长。`written`、`verified`、`recoverable`、`shareable` 分别统计已写入、已验证、可恢复和获得分享授权的选中内容。跨文件片只要含未授权的真实字节就不能上传整片。
 - [进度恢复](src/controller/worker/prepare.rs) 在开始或继续下载时，按普通输出和私有交界片是否存在修正完成位图。传输中不监测文件长度、修改时间或内容变化。上传按已授权区间读取，若用户修改或替换同名文件，可能分享修改后的字节。
 - [分享时长](src/task/service.rs) 使用单调时钟。默认无限制，`SharePolicy::Seconds` 按完成后实际可提供分享的累计秒数停止。全局、协议和任务暂停、手动停分享、离线、撤权、禁止上传正文及进程停机均不计时。上传名额降为零后已有上传可收尾，无在途上传时停止计时。普通限速、下载受限或单个 Peer 受限不停止计时。网络管理器用 `set_online` 更新状态。服务时间和上传量一起保存，异常退出可能丢失上次提交后的增量。
@@ -371,7 +371,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 1. 按 N1 设置资源上限，和 H1 共用同一 `EngineHandle`、任务库及控制消息预算。用 [Torrent::parse](src/bt/meta.rs) 读取完整种子。[bencode 解码器](src/bt/bencode.rs) 检查字典键顺序、重复键、十进制表示和尾随数据。上限为 16 MiB 输入、48 层嵌套和 262144 个值。[BEP 3](https://www.bittorrent.org/beps/bep_0003.html) 握手使用原始 `info` 字典字节的 SHA-1，内核用同一字节范围的 SHA-256 隔离任务。纯 v2 和混合种子的处理分别见 B2、B3。
 2. 按 `torrent.files()` 顺序提供 `Vec<Entry>`。选中的文件传 `Selected`，给出父目录已存在的绝对路径。未选文件传 `Skip(length)`，至少选中一个真实文件。种子提供的文件名只用于展示和选择，禁止符号链接。按 [BEP 47](https://www.bittorrent.org/beps/bep_0047.html) 处理以 `attr=p` 标识的片尾填充，映射到 `Padding`。单段填充最多 64 MiB。调用 [torrent.add(&handle, entries, paused)](src/bt/pieces.rs) 得到任务。该底层入口重启时由调用方重新提供种子对象和相同映射。API 7 导入从数据库取回元数据和布局，不读取种子原件。重复添加保留原暂停意图及当前文件选择。显式传入分享倍率时更新倍率。仅选零长文件或仅缺完成回执时可调用 `task.finish_if_ready()`。通过 `Command::SelectBt { task, expected, outputs }` 改选，按非填充文件顺序提供绝对路径或 `None`。后续恢复使用改选后的映射。
 3. 用 [bt::Config](src/bt/mod.rs) 指定本地 Peer ID、可选预期对端 ID、磁盘编号和空闲超时。调用 [task.connect(address, config, deadline)](src/bt/connect.rs) 连接已批准的地址，或用 `task.accept(stream, config, deadline)` 接管已筛选的入站连接。截止时间使用 Tokio 单调时钟。每个 TCP 会话独占套接字，握手拒绝错误种子、自连接和预期 ID 不符的对端。Peer ID 不能用作经过认证的身份。私有种子按 [BEP 27](https://www.bittorrent.org/beps/bep_0027.html) 限制来源，B1 禁止手工连接。B5.2 仅允许使用当前受信 Tracker 的出站候选。
-4. [会话](src/bt/session.rs) 处理位图、HAVE、兴趣、阻塞、请求、取消和保活接收。每条连接同时只领取一片。片内的请求窗口初始为 2，按响应时间调整到 1～32 个块，每个块最多 16 KiB，按窗口和文件边界进一步缩小。响应按请求位置匹配，每次读取后直接按偏移写入，乱序到达的块不等待前面的块。不同对端可以并行领取不同的整片。发请求前必须取得名额和窗口，收到匹配的块头后才按可读字节竞争令牌。断线或暂停后，下一位 Peer 可[接力下载](docs/bt-parts.md#peer-断开后如何接力)，复用完整写入的块。校验时本地补零，整片通过协议校验且断点已提交后才发布。未选和禁止分享的真实内容会阻止其所在的整片发布。
+4. [会话](src/bt/session.rs) 处理位图、HAVE、兴趣、阻塞、请求、取消和保活接收。每个 Peer 一次只领取一个块，完成或归还后才领取下一个。多个 Peer 可以并行下载同一片的不同块。每个块最多 16 KiB，按窗口和文件边界进一步缩小。应用任务中，请求超时会取消并归还该块，连接可用时保留连接，退避 10 秒后再尝试。连接满额且有候选等待时，优先回收距上次派发至少 10 秒的非 Choke 空闲连接，其次考虑 Choke 空闲连接，同类先回收最久未派发的连接。收到匹配的块头后才按可读字节竞争令牌。断线或暂停后，下一位 Peer 可[接力下载](docs/bt-parts.md#peer-断开后如何接力)，复用完整写入的块。校验时本地补零，整片通过协议校验且断点已提交后才发布。未选和禁止分享的真实内容会阻止其所在的整片发布。
 5. [上传](src/bt/upload.rs) 在独立方向申请授权，单连接最多排队 64 个块请求。拨号与入站共用连接额度。下载过程中同一 TCP 连接双向传输需要两个方向的逻辑通道。无法取得上传通道时维持 choke 并继续下载。完成后有授权的上传仍可运行，其他对端也可重新连接。虚拟零占用线上下载或上传时计入共享带宽，不增加有效上传倍率。
 6. 暂停、删除、手动停止分享和设置倍率使用 `task.id()` 及现有控制器命令。恢复时由调度方重新连接。会话正常关闭只代表本次连接结束，文件是否完成通过 `handle.snapshot(task.id())` 查询。持续分享需要上层保持入站服务或调度后续连接。
 
@@ -383,8 +383,8 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 
 ### 身份和布局
 
-- [元数据入口](src/bt/meta.rs) 按 [BEP 52](https://www.bittorrent.org/beps/bep_0052.html) 对原始 `info` 字节计算 SHA-256。`info_hash_v2()` 返回完整的 32 字节标识，v1 返回 `None`。任务指纹使用 `bt2:` 与完整摘要。握手用 `info_hash()` 取前 20 字节，来源登记仍用完整摘要。
-- [文件树](src/bt/v2.rs) 按字典顺序展开，`files()` 仅返回树中真实文件，含零长条目。路径不额外拼接顶层 `name`。调用方每个文件提供一个 `Selected` 或 `Skip` 条目。相同根的文件共用经校验的元数据，各自独立选择、保存和授权。非空文件起点对齐到片边界，内核自动插入逻辑空隙，空隙不下载、不存盘、不参与进度或倍率。
+- [元数据入口](src/bt/meta.rs) 按 [BEP 52](https://www.bittorrent.org/beps/bep_0052.html) 对原始 `info` 字节计算 SHA-256。`identity().as_bytes()` 返回完整的 32 字节标识，v1 返回 `None`。任务指纹使用 `bt2:` 与完整摘要。握手用 `info_hash()` 取前 20 字节，来源登记仍用完整摘要。
+- [文件树](src/bt/file_tree.rs) 按字典顺序展开，`files()` 仅返回树中真实文件，含零长条目。路径不额外拼接顶层 `name`。调用方每个文件提供一个 `Selected` 或 `Skip` 条目。相同根的文件共用经校验的元数据，各自独立选择、保存和授权。非空文件起点对齐到片边界，内核自动插入逻辑空隙，空隙不下载、不存盘、不参与进度或倍率。
 - 片长必须为至少 16 KiB 的二次幂。种子必须有 `piece layers` 字典，每个大于一片的不同文件根都要有完整片层。拒绝缺失、多余、长度不符或不能归约到文件根的片层。除 bencode 上限外，当前实现限制每个种子最多 1,048,576 片，路径展开预算为 16 MiB，单文件最多 2³² 个叶块。
 
 ### 校验、分享和重启
@@ -396,18 +396,17 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 
 [元数据与选择测试](tests/bt/v2/metadata.rs)、[哈希消息测试](tests/bt/v2/proofs.rs) 和[互传与恢复测试](tests/bt/v2/exchange.rs) 使用独立构造的报文、两套临时任务库和真实回环 TCP。
 
-## B3 指定对端的混合种子
+## B3 单任务身份
 
-1. `Torrent::parse` 分别解析 v1 列表与 v2 文件树。[布局检查](src/bt/hybrid.rs) 按路径组件比对真实文件的顺序、名称、长度和非空文件偏移。零长文件保留索引。v1 片尾填充必须精确补齐，最后一片可省略填充。缺失任一侧必要字段、两种路径编码存在歧义或片层不完整时拒绝建档。
-2. `files()` 返回 v2 文件树中的真实条目。每项提供一个 `Selected` 或 `Skip`，无需为填充传路径。两套网络共用一个任务、一张[选片表](src/bt/pieces.rs)、一份分享计数和相同的动态限速器。填充不落盘，v1 线上发送的虚拟零消耗带宽，不计入分享倍率。
-3. `info_hash_v1()` 和 `info_hash_v2()` 分别返回原始 `info` 的 SHA-1 和完整 SHA-256。任务指纹为 `bt-hybrid:` 加完整 SHA-256。`info_hash()` 返回默认的 v1 握手地址。按 [BEP 52](https://www.bittorrent.org/beps/bep_0052.html#upgrade-path)，[task.connect](src/bt/connect.rs) 用 v1 地址发起并声明可升级，收到匹配的 v2 地址时仅升级当前连接。已知 v2 来源用 `task.connect_via(Swarm::V2, address, config, deadline)`，拒绝回落到 v1。入站先核对地址和本地元数据。只有 v2 会话交换哈希证明。
-4. [片校验](src/storage/managed.rs) 一次读取真实内容，v1 按声明补零计算 SHA-1，v2 按文件边界计算 Merkle 根。两者同时通过且断点提交成功才向两套网络发布。仅一种通过时终止当前会话并返回 `BtError::HashConflict(片号)`，不会按单版本完成该片。恢复时按任务指纹限制证据类型，重新绑定种子时核对原始片摘要、根、树高和填充长度。
+- [种子](src/bt/meta.rs)有文件列表和分片摘要时使用 SHA-1，包括混合种子。仅含文件树时使用 SHA-256。
+- [磁链](src/bt/magnet/uri.rs)优先采用有效的 `btih`，否则采用有效的 `btmh`。获取混合元数据后也保留原选择。
+- `identity().as_bytes()` 返回完整的 20 或 32 字节。Tracker、DHT 和握手仅使用 20 字节网络地址。任务查重、缓存与恢复使用完整摘要。
+- 每个任务只使用所选布局和对应的分片校验。不同身份可以独立建档，输出路径仍受独占保护。见[回环与恢复测试](tests/bt/hybrid/sessions.rs)。
 
-[布局及大文件恢复](tests/bt/hybrid/metadata.rs)、[握手与联合取数](tests/bt/hybrid/sessions.rs) 和[损坏、选片与暂停](tests/bt/hybrid/integrity.rs) 的验证条件见[上游问题与回归测试](docs/upstream-regressions.md)。该批使用完整种子和指定对端。磁力、Tracker、DHT 和独立客户端互通分别见 B5、T2。
 
 ## B4 MSE/PE 连接协商
 
-每次调用 `connect`、`connect_via` 或 `accept` 时传入 [bt::Config](src/bt/mod.rs)。通过 [encryption](src/bt/mse/mod.rs) 分别控制每条连接。MSE/PE 用于兼容现有 BT 对端的传输混淆，无法认证对端，也不提供现代传输安全保证。种子和分片校验规则不变。
+每次调用 `connect` 或 `accept` 时传入 [bt::Config](src/bt/mod.rs)。通过 [encryption](src/bt/mse/mod.rs) 分别控制每条连接。MSE/PE 用于兼容现有 BT 对端的传输混淆，无法认证对端，也不提供现代传输安全保证。种子和分片校验规则不变。
 
 | `bt::Policy` | 入站 | 出站 |
 | --- | --- | --- |
@@ -428,12 +427,12 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 ### B5.1 指定对端的磁力任务（本机已验收）
 
 1. [Magnet::parse](src/bt/magnet/uri.rs) 接受十六进制或 Base32 的 `btih`、完整 SHA-256 的 `btmh:1220…` 或两者。磁链最大 64 KiB。磁链和种子都按原顺序保留前 512 个有效且不重复的 Tracker，超出部分不影响后续参数。磁链的数字对端地址上限仍为 64 个，选文件区间最多 1024 段。展示名称、Tracker、`x.pe` 和 `so` 只作提示，不触发自动访问和文件授权。
-2. [magnet.add(&handle, directory, paused)](src/bt/magnet/mod.rs) 通过持久化控制器建档。规范化 URI 的 SHA-256 与绝对目录共同区分任务。API 7 在任务库保存磁链及本任务的 Tracker 参数。重复添加保留暂停等意图，删除后重加换实例。待解析时 `selected_size` 为 `None`，没有输出文件。
-3. [pending.fetch(address, swarm, config, deadline)](src/bt/magnet/fetch.rs) 仅向调用方明确批准的地址请求，连接沿用 B4 策略。初始版本须在链接中声明。按 [BEP 10](https://www.bittorrent.org/beps/bep_0010.html) 协商扩展，按 [BEP 9](https://www.bittorrent.org/beps/bep_0009.html) 顺序接收每块至多 16 KiB 的原始 `info`。校验全部声明的摘要，再检查混合布局并按文件根请求 [BEP 52 片层](src/bt/magnet/layers.rs)。混合资源若在 v1 连接上仍缺片层，只对同一地址另发起一次 v2 连接。拒绝、超时和校验失败都保留待解析任务。
-4. 用 `pending.magnet().selection(metadata.torrent())` 获取与 `Torrent::files()` 同序的选择建议。[BEP 53 草案](https://www.bittorrent.org/beps/bep_0053.html) 的编号从零开始，区间含两端。零长文件保留编号，混合和纯 v2 使用真实文件顺序，纯 v1 的显式填充保留位置且不选中。调用方按 K7 提供本地路径与分享授权。
+2. [magnet.add(&handle, directory, paused)](src/bt/magnet/mod.rs) 通过持久化控制器建档。应用按完整 InfoHash 查重。API 7 在任务库保存磁链及本任务的 Tracker 参数。重复添加保留暂停等意图，删除后重加换实例。待解析时 `selected_size` 为 `None`，没有输出文件。
+3. [pending.fetch(address, config, deadline)](src/bt/magnet/fetch.rs) 仅向调用方明确批准的地址请求，连接沿用 B4 策略。按 [BEP 10](https://www.bittorrent.org/beps/bep_0010.html) 协商扩展，按 [BEP 9](https://www.bittorrent.org/beps/bep_0009.html) 顺序接收每块至多 16 KiB 的原始 `info`。按来源选定的完整摘要校验。文件树按需请求 [BEP 52 片层](src/bt/magnet/layers.rs)。拒绝、超时和校验失败都保留待解析任务。
+4. 用 `pending.magnet().selection(metadata.torrent())` 获取与 `Torrent::files()` 同序的选择建议。[BEP 53 草案](https://www.bittorrent.org/beps/bep_0053.html) 的编号从零开始，区间含两端。零长文件保留编号，文件树使用真实文件顺序，文件列表 的显式填充保留位置且不选中。调用方按 K7 提供本地路径与分享授权。
 5. [pending.bind(metadata.into_torrent(), entries)](src/bt/magnet/mod.rs) 等待同一任务的解析通道退出，核对身份、实例和布局后创建文件，返回原编号的 BT 任务。后续使用 `connect` 或 `accept` 下载和分享。直接使用底层接口时，调用方需管理 `metadata.metainfo()`、原始链接与授权。API 7 由 Rust 保存校验过的交换元数据，按实例恢复磁链、文件选择及输出授权。最小种子仅含原始 `info` 和必要的片层。
 
-自动解析时，每个任务在连接和拨号预算内最多同时尝试 30 个候选，同优先级在已经到期的 IPv4、IPv6 地址间轮换。TCP 建连最多等待 5 秒，握手、µTP 和 Tracker 沿用各自原有时限。首次扩展握手同时提供有效的 `ut_metadata` 编号和 `metadata_size` 才能申请元数据许可，原生应用每任务同时最多两次元数据获取，独立内核默认按引擎计算，超限返回 `Busy`。首份通过校验的元数据会结束本轮，释放其余连接。每条连接只留一个在途请求，不拼接不同来源的前缀。重建后的种子上限为 16 MiB，按根去重后获取全部必需片层，包含尚未选中的文件。解析数据和证明走共享控制预算，不计入正文流量或分享倍率。控制消息上限须能容纳实际帧，最大扩展帧为 32774 字节，未解析布局前最大位图帧为 131077 字节。只有持有上传通道并允许上传的会话才响应元数据请求，每连接最多发送两份种子所需的块数。
+自动解析时，每个任务在连接和拨号预算内最多同时尝试 30 个候选，同优先级在已经到期的 IPv4、IPv6 地址间轮换。应用按地址维护[自适应超时](docs/connection-budget.md)，TCP 和 µTP 首次建连各等待最多 2 秒，握手单独计时。协商 `ut_metadata` 后，同一任务的 Peer [共享元数据分块](src/bt/magnet/shared.rs)，每条连接最多持有一个在途请求。尚无大小时先请求第 0 块。按报告的最大值扩展分块，最小值对应的字节收齐后校验完整 infohash。校验通过后可将符合条件的 TCP 连接交给文件会话。重建后的种子上限为 16 MiB，按根去重后获取全部必需片层，包含尚未选中的文件。解析数据和证明走共享控制预算，不计入正文流量或分享倍率。控制消息上限须能容纳实际帧，最大扩展帧为 32774 字节，未解析布局前最大位图帧为 131077 字节。只有持有上传通道并允许上传的会话才响应元数据请求，每连接最多发送两份种子所需的块数。
 
 **隐私边界**　仅凭磁力摘要无法提前获知 `private`。本批不自动使用任何发现来源。手工指定的对端在获取 `info` 时已知寻址标识，若解析发现私有标志，立即停止，不再请求片层或传输正文。已知私有资源不得交给手工对端。严格私有模式先提供可信种子，按 B5.2 筛选所属 Tracker。
 
@@ -442,8 +441,8 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 ### B5.2 HTTP、HTTPS 和 UDP Tracker（本机已验收）
 
 1. 从 [bt::tracker::Settings](src/bt/tracker/mod.rs) 设置本机 Peer ID、实际监听端口、Tracker 和 Peer 地址策略。调用 `Client::new` 使用 WebPKI 信任集，`with_trusted_roots` 接受替代的 DER 根证书。访问策略先核准原 URL，解析后再核准固定地址。Peer 策略在接收列表和新建连接前各执行一次。应用负责限制允许访问的网络范围。
-2. 已有种子用 `client.session(&task, swarm)`。外层 `announce-list` 优先于 `announce`，按 [BEP 12](https://www.bittorrent.org/beps/bep_0012.html) 分组，同层打乱顺序，优先使用当前成功站点。公开混合任务允许两种寻址版本分别建会话，同一版本只允许一个。两个版本共用网络层的单任务 20 个 Tracker 通告名额。
-3. 只有明确允许公开发现的磁力任务才用 `client.public_magnet(&pending, swarm)`。从报告中的候选调用 `peer.fetch(config, deadline)`，按 B5.1 选择并授权文件。用 `session.bind(metadata, entries)` 获得原任务和仍有效的候选，保留通告密钥及重询时间。通过 `peer.connect(config, deadline)` 下载和分享，握手使用通告时的本机 Peer ID。
+2. 已有种子用 `client.session(&task)`。外层 `announce-list` 优先于 `announce`，按 [BEP 12](https://www.bittorrent.org/beps/bep_0012.html) 分组，同层打乱顺序，优先使用当前成功站点。每个任务仅建立一个 Tracker 会话。
+3. 只有明确允许公开发现的磁力任务才用 `client.public_magnet(&pending)`。从报告中的候选调用 `peer.fetch(config, deadline)`，按 B5.1 选择并授权文件。用 `session.bind(metadata, entries)` 获得原任务和仍有效的候选，保留通告密钥及重询时间。通过 `peer.connect(config, deadline)` 下载和分享，握手使用通告时的本机 Peer ID。
 4. 调用方循环等待 [session.next(deadline)](src/bt/tracker/session.rs)，每次返回一个成功通告或本轮错误。首次发开始事件，后续按重询时间等待。任务完成、策略停传、恢复和换网会触发状态复核。公开任务的种子内置站点、磁链站点和追加站点统一按各自的到期时间排队，任一请求结束就提交结果并继续调度。开始写入正文后仍持续查询到期站点。每站仍遵守自己的重询间隔，已有授权不会延期。某个站点成功返回空列表也不会阻塞其他站点。仅私有任务保留单站授权和故障切换。获取报告后由上层决定连接哪些候选。销毁会话会撤销授权及关联连接。正常退出或删除前如需通知站点，应先等待 `session.stop(deadline)`，再释放会话。直接暂停、强制删除和关闭引擎只撤销网络操作，避免暂停期间额外发包。
 5. `left` 包含未选文件中尚未验证的真实字节，排除虚拟填充。磁力解析前使用 1 避免宣称做种。启动即完整和仅完成部分选择均不发整种完成事件。Tracker 上下行统计读取本次运行的任务正文计数，独立于持久化的分享倍率。[BT 任务恢复数据](src/bt/resume.rs)按站点保存完整 URL、来源和种子分层。同一站点下的 V1、V2 通告各自记录间隔、下次时间、失败退避和流量。恢复时从任务输入重新核对原始站点，公开任务再合并手动追加项。Tracker ID、临时连接和来源授权不持久化。
 
@@ -453,7 +452,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 | --- | --- |
 | [发现许可](src/network/discovery.rs) | 应用为每个公开任务分配最多 20 个通告槽和 30 个 Peer 会话。两者独立，v1 与 v2 在任务内共用额度。等待重询不占用套接字。强制代理且无对应驱动时在 DNS 前拒绝。 |
 | [HTTP(S)](src/http/wire.rs) | HTTP/1.1 控制请求复用头、长度和分块检查。禁止自动跳转和内容解压。拒绝覆盖内核通告参数，限制外层 URL 为 4096 字节、去重后 64 个，响应体最多 256 KiB。普通列表只收数字地址，紧凑列表支持 IPv4 和 IPv6。 |
-| [UDP](src/bt/tracker/udp.rs) | 校验源地址、事务号、动作和地址宽度。应用的连接和通告分别在 15 秒时重传一次，每阶段 20 秒，整站最多 45 秒。独立协议会话仍服从调用方截止时间。连接 ID 满一分钟刷新。按 BEP 41 分段发送路径和查询，通告超过 1200 字节拒绝。 |
+| [UDP](src/bt/tracker/udp.rs) | 校验源地址、事务号、动作和地址宽度。应用首次整站预算 4 秒，最多 30 秒。连接和通告分别在阶段预算过半时重传一次。独立协议会话仍服从调用方截止时间。连接 ID 满一分钟刷新。按 BEP 41 分段发送路径和查询，通告超过 1200 字节拒绝。 |
 | 重询及错误 | 成功重询取 interval 和 min interval 较大值，限制在 60 秒到 7 天内。应用对可重试失败至少等待 60 秒。站点间隔仅在本轮运行有效，重新启动或暂停恢复后重新评估。候选继续受来源授权及地址策略限制。 |
 
 [Tracker 回环](tests/bt/tracker.rs)、[HTTP(S) 和 UDP 报文](tests/bt/tracker/wire.rs)以及[纯 v2 磁力互通](tests/bt/v2/exchange.rs)覆盖授权、限频、撤销、切换和加密下载。上游依据见[回归记录](docs/upstream-regressions.md)。公网 Tracker、独立客户端联合发现及跨平台长时间运行留给 T2。
@@ -463,7 +462,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 按 [BEP 5](https://www.bittorrent.org/beps/bep_0005.html) 实现 Mainline DHT 的引导、查找、发布和入站应答。节点只保存来自网络的短期登记，入站查询不会读取任务库。
 
 1. 调用 [Node::bind(&handle, listen, settings)](src/bt/dht/mod.rs)。每个引擎共用一个 IPv4 UDP 端口。`listen` 可用零端口，`settings.port` 填实际提供 BT 连接的端口。另传本机 Peer ID、至多 64 个数字引导地址、DHT 节点和 BT 对端各自的地址策略。应用负责限定允许访问的网络范围。引导表为空时仍可应答，主动查找需要可用的引导地址。内核不内置公网引导站。
-2. 公开任务用 `node.session(&task, swarm)`。仅在明确允许公开查找时用 `node.public_magnet(&pending, swarm)`。混合任务可分别建立 v1 和 v2 会话。v2 只在查询和发布时使用 20 字节寻址值，元数据仍按完整 SHA-256 验证。已知私有任务禁止创建 DHT 会话，无法确认隐私时不要公开查询。
+2. 公开任务用 `node.session(&task)`。仅在明确允许公开查找时用 `node.public_magnet(&pending)`。SHA-256 任务只在查询和发布时使用 20 字节寻址值，元数据仍按完整 SHA-256 验证。已知私有任务禁止创建 DHT 会话，无法确认隐私时不要公开查询。
 3. 循环调用 [session.next(deadline)](src/bt/dht/session.rs)，一次返回候选、有效查找应答数、发布确认数及下一轮时间。与 Tracker 共用 [Peer](src/bt/discovery.rs) 的授权检查和 `fetch → bind → connect` 流程。网络换代或会话关闭撤销授权。绑定前仅查找。首个可分享分片校验并持久化后唤醒等待中的会话，重新取得令牌并按当前分享策略发布。停止分享撤销排队的发布。DHT 没有主动撤回接口，远端已缓存的地址按对方策略过期。
 4. 有发布确认时 15 分钟后重询，只有候选时 5 分钟，空结果 1 分钟。查找连续失败每次增加 15 秒，最长 5 分钟，成功后清零。等待下轮期间不占任务发现额度。每次查找最多维护一个过期桶。用 `node.contacts()` 导出至多 64 个新鲜地址作为未来引导提示，恢复时重新验证。换网、离线、关闭 P2P 或切换代理会撤销节点，恢复后重新绑定。调用 `node.shutdown().await` 等待共享端口及在途事务释放。
 
@@ -507,8 +506,8 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 ### B5.5 µTP 双向传输（本机已验收）
 
 1. 用 [UtpEndpoint::bind(&handle, local, allow)](src/bt/utp.rs) 绑定本机 UDP 地址。每引擎一个 µTP 端口，克隆句柄共享端口。与 DHT 分开绑定。端口零由系统分配，用 `local_addr()` 查询。如果要从 DHT、Tracker 或 PEX 发布地址，须配置实际可达的 BT 端口。
-2. 已授权的公开种子用 [task.connect_utp(&endpoint, address, swarm, config, deadline)](src/bt/connect.rs) 拨号，或用 `task.accept_utp(&endpoint, config, deadline)` 接入一条新连接。一次接入只按指定任务检查握手，尚未实现按种子自动分派入站连接。多个不同种子的接入调用竞争同一队列时，收到不匹配的握手会拒绝连接。
-3. 磁力任务可用 [pending.fetch_utp(&endpoint, address, swarm, config, deadline)](src/bt/magnet/fetch.rs) 请求元数据。使用发现候选时调用 [peer.fetch_utp(&endpoint, config, deadline) 或 peer.connect_utp(&endpoint, config, deadline)](src/bt/discovery.rs)。两者都会复查候选的任务、授权、时限和网络版本。私有资源只允许受信 Tracker 的出站候选。调用方显式选择 TCP 或 µTP，握手重拨保持原传输方式。
+2. 已授权的公开种子用 [task.connect_utp(&endpoint, address, config, deadline)](src/bt/connect.rs) 拨号，或用 `task.accept_utp(&endpoint, config, deadline)` 接入一条新连接。一次接入只按指定任务检查握手，尚未实现按种子自动分派入站连接。多个不同种子的接入调用竞争同一队列时，收到不匹配的握手会拒绝连接。
+3. 磁力任务可用 [pending.fetch_utp(&endpoint, address, config, deadline)](src/bt/magnet/fetch.rs) 请求元数据。使用发现候选时调用 [peer.fetch_utp(&endpoint, config, deadline) 或 peer.connect_utp(&endpoint, config, deadline)](src/bt/discovery.rs)。两者都会复查候选的任务、授权、时限和网络版本。私有资源只允许受信 Tracker 的出站候选。调用方显式选择 TCP 或 µTP，握手重拨保持原传输方式。
 4. 使用 `network.usage().utp_bound` 检查端口，`network.connections(task.id())` 查看 `Path::Utp`、方向和通道，`endpoint.retransmissions()` 查看数据和 FIN 的重传次数。`endpoint.shutdown().await` 撤销全部克隆上的操作并等到端口释放。切换网络后重新绑定，强制代理或禁用 P2P 时拒绝直连。
 
 | 边界 | 处理 |
@@ -525,7 +524,7 @@ Unix 上父目录的 `fsync` 返回 `Unsupported` 或 `EINVAL` 时记录警告�
 [联合发现会话](src/bt/discovery/session.rs)复用 Tracker、DHT、PEX 和现有 [Peer](src/bt/discovery.rs) 的 TCP、µTP 接口。应用可继续单独驱动每种机制。需要同地址去重和多来源撤销时，每个任务使用一个联合会话。
 
 1. 完整种子使用 `bt::discovery::Session::new(&task, peer_id)`。已确认允许公开发现的磁力任务使用 `Session::public_magnet(&pending, peer_id)`。初始没有启用的来源，所有机制使用相同的本机 Peer ID。
-2. 按需调用 `enable_tracker(&client, swarm)`、`enable_dht(&node, swarm)` 和 `enable_pex(settings).await`。混合任务的 Tracker 和 DHT 可以分别启用 v1 和 v2。PEX 在公开元数据绑定后开启，仅作用于随后建立的连接。私有种子仅接受单个受信 Tracker 会话。
+2. 按需调用 `enable_tracker(&client)`、`enable_dht(&node)` 和 `enable_pex(settings).await`。PEX 在公开元数据绑定后开启，仅作用于随后建立的连接。私有种子仅接受单个受信 Tracker 会话。
 3. 用 `enabled()` 查看注册项，显式调用 `next(source, deadline).await` 等待该来源的一轮结果。Tracker 和 DHT 的报告带下次重询时间，PEX 报告邻居变化。一次只驱动一个来源，等待时可取消该次调用并切换来源。调用方负责调度和退避，不会产生隐式轮询。
 4. 调用 `peers().await` 获取当前可选择的地址。用 `peer.sources()` 查看此快照中尚有效的授权。调用 `peer.fetch` 或 `peer.fetch_utp` 获取元数据后，用 `session.bind(metadata, entries).await` 一次绑定所有活动来源。保留原任务编号、通告身份、重询时间及有效候选。重新读取候选并显式调用 `peer.connect` 或 `peer.connect_utp`。
 5. `disable(source)` 立即撤销本地授权。需要通知 Tracker 时使用 `stop_tracker(swarm, deadline).await`。释放联合会话会撤销该会话的全部授权。停用任务内的 DHT 查找不影响其它任务共用的节点。

@@ -32,14 +32,91 @@ pub(super) fn connected(
     negotiated: &super::mse::Negotiated,
     utp: bool,
     metadata: bool,
-) {
+) -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let conn = NEXT.fetch_add(1, Ordering::Relaxed);
     crate::diagnostics::bt(
         task,
         "peer_connected",
         false,
         format_args!(
-            "incoming={} mode={:?} utp={utp} metadata={metadata} swarm={:?}",
-            negotiated.incoming, negotiated.mode, negotiated.swarm
+            "incoming={} mode={:?} utp={utp} metadata={metadata} conn={conn} fast={}",
+            negotiated.incoming, negotiated.mode, negotiated.fast
         ),
     );
+    conn
+}
+
+// 单次连接的首次事件。高频 HAVE、请求和回包不重复写日志。
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Step {
+    PexSkipped,
+    ExtensionSkipped,
+    PexReceived,
+    BlockSkipped,
+    FrameRecovered,
+    AllowedFast,
+    Availability,
+    Interested,
+    Unchoke,
+
+    Claim,
+    WindowWait,
+    Request,
+    Received,
+    Choke,
+    Reject,
+    Blocked,
+}
+
+#[derive(Debug)]
+pub(super) enum WireStage {
+    Init,
+    Plan,
+    Decode,
+    ExtHandshake,
+    Pex,
+    Extension,
+    UploadRequest,
+    Piece,
+    Reject,
+    Proof,
+    Control,
+    UnmatchedBlock,
+}
+
+pub(super) struct Trace {
+    pub conn: u32,
+    seen: u16,
+    pub wire: WireStage,
+}
+
+impl Trace {
+    pub fn new(conn: u32) -> Self {
+        Self {
+            conn,
+            seen: 0,
+            wire: WireStage::Init,
+        }
+    }
+    pub fn first(&mut self, step: Step) -> bool {
+        let mask = 1 << step as u16;
+        let fresh = self.seen & mask == 0;
+        self.seen |= mask;
+        fresh
+    }
+    pub fn mark(&mut self, task: crate::TaskId, step: Step, detail: std::fmt::Arguments<'_>) {
+        if self.first(step) {
+            self.emit(task, step, detail);
+        }
+    }
+    pub fn emit(&self, task: crate::TaskId, step: Step, detail: std::fmt::Arguments<'_>) {
+        crate::diagnostics::bt(
+            task,
+            "peer_step",
+            false,
+            format_args!("conn={} state={step:?} {detail}", self.conn),
+        );
+    }
 }

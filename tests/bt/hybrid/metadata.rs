@@ -12,22 +12,22 @@ fn directory_prefix_order_empty_files_and_both_tail_conventions_preserve_real_in
             }
             let info = example.info();
             let meta = example.parse().unwrap();
-            assert_eq!(meta.info_hash_v1(), Some(Sha1::digest(&info).into()));
-            assert_eq!(meta.info_hash_v2(), Some(digest(&info)));
-            assert_eq!(meta.info_hash(), meta.info_hash_v1().unwrap());
-            let files = meta.files();
+            assert_eq!(meta.identity().sha1(), Some(Sha1::digest(&info).into()));
+            assert!(meta.identity().sha256().is_none());
+            assert_eq!(meta.info_hash(), meta.identity().sha1().unwrap());
+            let files: Vec<_> = meta.files().iter().filter(|f| !f.padding).collect();
             assert_eq!(files.len(), 3);
             assert!(files.iter().all(|file| !file.padding));
-            assert_eq!(files[0].path, ["clips", "a"]);
-            assert_eq!(files[1].path, ["clips.0"]);
+            assert_eq!(files[0].path, ["archive", "clips", "a"]);
+            assert_eq!(files[1].path, ["archive", "clips.0"]);
             assert_eq!(files[1].length, 0);
-            assert_eq!(files[2].path, ["clips.zip"]);
+            assert_eq!(files[2].path, ["archive", "clips.zip"]);
         }
     }
 }
 
 #[test]
-fn layout_mismatch_rejects_instead_of_reordering_or_silently_taking_one_side() {
+fn only_selected_file_list_must_validate() {
     for variant in 0..9 {
         let mut example = Sample::new(true);
         match variant {
@@ -55,12 +55,23 @@ fn layout_mismatch_rejects_instead_of_reordering_or_silently_taking_one_side() {
                 ])
             }
         }
-        assert_eq!(example.parse().unwrap_err(), BtError::Metainfo, "{variant}");
+        if matches!(variant, 0 | 4 | 8) {
+            assert!(example.parse().is_err());
+        } else {
+            let raw = example.info();
+            assert_eq!(
+                example
+                    .parse()
+                    .unwrap_or_else(|e| panic!("variant={variant} {e:?}"))
+                    .info_hash(),
+                <[u8; 20]>::from(Sha1::digest(raw))
+            );
+        }
     }
 }
 
 #[test]
-fn single_file_layout_requires_identical_name_and_complete_piece_layers() {
+fn only_tree_selection_requires_complete_piece_layers() {
     let a = [0x41; LEAF];
     let data = [a.as_slice(), b"x"].concat();
     let pieces = [digest(&a), digest(b"x")];
@@ -83,9 +94,18 @@ fn single_file_layout_requires_identical_name_and_complete_piece_layers() {
     };
     let layers = dict(&[(&root, bytes(&pieces.concat()))]);
     assert!(Torrent::parse(&metainfo(&info(b"one"), layers.clone())).is_ok());
-    assert!(Torrent::parse(&metainfo(&info(b"two"), layers)).is_err());
-    assert!(Torrent::parse(&metainfo(&info(b"one"), dict(&[]))).is_err());
-    assert!(Torrent::parse(&metainfo(&info(b"one"), dict(&[(&root, bytes(&[0; 64]))]))).is_err());
+    let id = download_kernel::bt::InfoHash::Sha256(digest(&info(b"one")));
+    for missing in [dict(&[]), dict(&[(&root, bytes(&[0; 64]))])] {
+        let raw = metainfo(&info(b"one"), missing);
+        assert!(Torrent::parse(&raw).is_ok());
+        assert!(Torrent::selected(&raw, id).is_err());
+    }
+    assert_eq!(
+        Torrent::selected(&metainfo(&info(b"one"), layers), id)
+            .unwrap()
+            .identity(),
+        id
+    );
 }
 
 #[tokio::test]
@@ -129,7 +149,7 @@ async fn file_over_32_gib_reopens_with_one_bit_per_piece() {
         .add(&f.h, vec![f.selected("x", length)], false)
         .await
         .unwrap();
-    let (mut s, job) = open(&task, Swarm::V1, Swarm::V1).await;
+    let (mut s, job) = open(&task).await;
     let mut bits = vec![0; 1 + count / 8];
     bits[0] = 5;
     assert_eq!(read(&mut s).await, bits);
@@ -175,7 +195,7 @@ async fn file_over_32_gib_reopens_with_one_bit_per_piece() {
         (Some(length), size as u64, size as u64)
     );
     f.h.management().prepare_task(restored.id()).await.unwrap();
-    let (mut s, job) = open(&restored, Swarm::V2, Swarm::V2).await;
+    let (mut s, job) = open(&restored).await;
     assert_eq!(read(&mut s).await, bits);
     drop(s);
     job.await.unwrap().unwrap();

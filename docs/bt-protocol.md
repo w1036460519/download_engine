@@ -33,7 +33,7 @@ sequenceDiagram
         K->>P: TCP 或 µTP 建连、BT 握手
         P-->>K: 扩展能力、Bitfield 或 Have
         K->>P: Interested
-        P-->>K: Unchoke
+        P-->>K: Unchoke 或指定分片的 Allowed Fast
         loop 多个块组成一个分片
             K->>P: Request
             P-->>K: Piece（一个块）
@@ -299,7 +299,7 @@ Connect、Announce 和 Scrape 均可收到此报文。最小长度为 8 字节�
 
 ## 3. Peer 握手与正文消息
 
-[BT 握手](../src/bt/connect.rs) 固定 68 字节，依次为 `19: u8`、`BitTorrent protocol` 的 19 个 ASCII 字节、`reserved[8]` 能力位、`info_hash[20]` 网络标识、`peer_id[20]` 对端身份。`reserved` 从 0 开始计数，`reserved[5] & 0x10` 表示扩展协议能力。握手通过后才进入消息流。
+[BT 握手](../src/bt/connect.rs) 固定 68 字节，依次为 `19: u8`、`BitTorrent protocol` 的 19 个 ASCII 字节、`reserved[8]` 能力位、`info_hash[20]` 网络标识、`peer_id[20]` 对端身份。`reserved` 从 0 开始计数，`reserved[5] & 0x10` 表示 BEP 10 扩展协议能力。双方都设置 `reserved[7] & 0x04` 时独立启用 [BEP 6](https://www.bittorrent.org/beps/bep_0006.html)。握手通过后才进入消息流。
 
 [wire::Event](../src/bt/wire.rs) 解码前先读 4 字节大端无符号长度 `n`，不含长度字段本身。`n > 0` 时再读 1 字节消息 ID 和 `n - 1` 字节负载。下表数字字段采用网络字节序，分片索引从 0 开始。
 
@@ -313,11 +313,18 @@ Connect、Announce 和 Scrape 均可收到此报文。最小长度为 8 字节�
 | 6 | `Request(Block)` | `index, begin, length` | 对端请求一个块 |
 | 7 | `Piece(Block)` | `index, begin, bytes` | 块正文长 `n - 9`，正文另行读取 |
 | 8 | `Cancel(Block)` | 同 Request | 取消块请求 |
-| 16 | `Reject(Block)` | 同 Request | 对端拒绝请求，当前实现用于 V2 |
+| 13 | Suggest Piece | `index` | 识别并忽略，不更改选片顺序 |
+| 14 / 15 | `HaveAll` / `HaveNone` | 空 | 代替初始位图，表示全部拥有或暂时为空 |
+| 16 | `Reject(Block)` | 同 Request | 拒绝指定请求，适用于 Fast 和 BEP 52 |
+| 17 | `AllowedFast(u32)` | `index` | 在 Choke 状态允许请求指定分片 |
 | 20 | `Extended(u8, Vec<u8>)` | 扩展 ID 和扩展负载 | 见第 4 节 |
 | 21 | `HashRequest(Query)` | `Query` | 请求 V2 哈希节点及证明 |
 | 22 | `HashResponse(Query, Some(nodes))` | `Query` 后接若干 32 字节节点 | 返回 V2 哈希节点 |
 | 23 | `HashResponse(Query, None)` | `Query` | 拒绝 V2 哈希请求 |
+
+[Fast 授权](../src/bt/fast.rs) 只属于当前连接，最多保留 30 个不同编号。元数据到达前暂存，校验布局后过滤越界编号。复用连接时保留有效授权，重新拨号时清空。授权本身不能证明对端持有分片，领取时还要检查对端位图、本地选择和完成状态。每个 Peer 仍然一次只请求一个 Block。
+
+Fast 连接收到 Choke 后保留已发送的请求，等 Piece、Reject 或超时。收到授权片的拒绝时移除相应授权，保留对端位图。上传方向不主动授予 Allowed Fast，收到不允许的块请求时回复 Reject。取消仍在排队的上传时回复 Reject，已开始发送的 Piece 在本地授权有效时写完。
 
 ```rust
 struct Block {

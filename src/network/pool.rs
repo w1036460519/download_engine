@@ -40,8 +40,112 @@ pub(super) struct Pending {
     pub cancel: CancellationToken,
     pub done: CancellationToken,
 }
+/// 状态在同一把短锁内更新。只有已连接且空闲的会话可以被竞争回收。
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerOperation {
+    Connect,
+    Metadata,
+    Download,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    #[default]
+    Idle,
+    Running(PeerOperation),
+}
+
+#[derive(Default)]
+struct PeerState {
+    connection: ConnectionState,
+    run: RunState,
+    idle_from: Option<Instant>,
+    interested: bool,
+    delivered: bool,
+    choked: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PeerStatus(Mutex<PeerState>);
+
+impl PeerStatus {
+    pub(crate) fn connecting(&self) {
+        *self.0.lock().unwrap() = PeerState {
+            connection: ConnectionState::Connecting,
+            run: RunState::Running(PeerOperation::Connect),
+            ..Default::default()
+        };
+    }
+    pub(crate) fn disconnect(&self) {
+        *self.0.lock().unwrap() = PeerState::default();
+    }
+    pub(crate) fn connected(&self) -> bool {
+        self.0.lock().unwrap().connection == ConnectionState::Connected
+    }
+    pub(crate) fn established(&self, now: Instant) {
+        *self.0.lock().unwrap() = PeerState {
+            connection: ConnectionState::Connected,
+            run: RunState::Idle,
+            idle_from: Some(now),
+            choked: true,
+            ..Default::default()
+        };
+    }
+    pub(super) fn reclaimable(&self, now: Instant) -> Option<(Instant, bool)> {
+        let s = self.0.lock().unwrap();
+        if s.connection != ConnectionState::Connected || s.run != RunState::Idle {
+            return None;
+        }
+        let since = s.idle_from?;
+        let seconds = match (s.interested, s.choked, s.delivered) {
+            (false, _, _) => 10,
+            (true, true, true) => 120,
+            _ => 60,
+        };
+        (now.saturating_duration_since(since) >= Duration::from_secs(seconds))
+            .then_some((since, s.choked))
+    }
+    pub(crate) fn interest(&self, want: bool) {
+        let mut s = self.0.lock().unwrap();
+        if want && !s.interested && s.run == RunState::Idle {
+            s.idle_from = Some(Instant::now());
+        }
+        s.interested = want;
+    }
+    pub(crate) fn delivered(&self) {
+        self.0.lock().unwrap().delivered = true;
+    }
+    pub(crate) fn idle(&self, choked: bool) {
+        let mut s = self.0.lock().unwrap();
+        // 从操作结束或首次进入 Choke 开始保护。重复 Choke 不续期。
+        if s.run != RunState::Idle || (s.interested && choked && !s.choked) {
+            s.idle_from = Some(Instant::now());
+        }
+        s.run = RunState::Idle;
+        s.choked = choked;
+    }
+    pub(crate) fn running(&self, op: PeerOperation) {
+        let mut s = self.0.lock().unwrap();
+        s.run = RunState::Running(op);
+        s.idle_from = None;
+    }
+}
+pub(super) struct BtPeer {
+    pub identity: [u8; 20],
+    pub status: Arc<PeerStatus>,
+    pub conn: u32,
+}
 pub(super) struct Connection {
-    /// 仅在完成握手且由托管会话确认可暂停后创建。双向流共享同一暂停状态。
+    pub bt: Option<BtPeer>,
+    /// 托管连接的双向流共享同一暂停状态。
     pub pause: Option<tokio::sync::watch::Sender<bool>>,
     pub source: Source,
     pub address: SocketAddr,
@@ -134,6 +238,51 @@ impl ChannelLease {
         let (tx, rx) = tokio::sync::watch::channel(false);
         link.pause = Some(tx);
         Ok(rx)
+    }
+
+    /// 握手完成后在同一把锁内查重并登记。并发入站和出站保留较大 ID 发起的一条。
+    pub(crate) fn register_bt(
+        &self,
+        local: [u8; 20],
+        identity: [u8; 20],
+        conn: u32,
+        status: Arc<PeerStatus>,
+    ) -> Result<()> {
+        let mut s = self.slot.net.inner.lock().unwrap();
+        let id = s
+            .streams
+            .get(&self.slot.id)
+            .and_then(|u| u.connection)
+            .ok_or(NetworkError::Stale)?;
+        let link = s.live.get(&id).ok_or(NetworkError::Stale)?;
+        if self.is_cancelled() || link.source.protocol != Protocol::Bt {
+            return Err(NetworkError::Stale);
+        }
+        let task = link.source.task;
+        let incoming = link.incoming;
+        let addr = link.address;
+        let prior = s.live.iter().find_map(|(&other, c)| {
+            let b = c.bt.as_ref()?;
+            (other != id
+                && c.source.task == task
+                && (b.identity == identity
+                    || (c.address.port() == addr.port()
+                        && c.address.ip().to_canonical() == addr.ip().to_canonical())))
+            .then_some((other, c.incoming, b.identity))
+        });
+        if let Some((other, was_incoming, old)) = prior {
+            if old != identity || incoming == was_incoming || incoming != (local < identity) {
+                return Err(NetworkError::Policy);
+            }
+            s.cancel_where(|u| u.connection == Some(other));
+        }
+        status.established(Instant::now());
+        s.live.get_mut(&id).ok_or(NetworkError::Stale)?.bt = Some(BtPeer {
+            identity,
+            status,
+            conn,
+        });
+        Ok(())
     }
 
     pub(crate) fn wake_discovery(&self) {
@@ -337,6 +486,7 @@ impl Incoming {
             .and_then(|id| s.pending.get(&id))
             .map_or(direct, |p| p.path);
         let c = Connection {
+            bt: None,
             pause: None,
             source,
             address: a.address,
@@ -648,5 +798,42 @@ impl State {
             }
             self.cancel_where(|u| u.attempt == Some(id));
         }
+    }
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn pressure_uses_idle_time_availability_and_previous_delivery() {
+        let s = PeerStatus::default();
+        let ready = || s.reclaimable(Instant::now()).is_some();
+        s.established(Instant::now());
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(ready());
+        s.interest(true);
+        tokio::time::advance(Duration::from_secs(59)).await;
+        s.idle(true);
+        assert!(!ready());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(ready());
+        s.running(PeerOperation::Download);
+        tokio::time::advance(Duration::from_secs(150)).await;
+        assert!(!ready());
+        s.delivered();
+        s.idle(false);
+        tokio::time::advance(Duration::from_secs(40)).await;
+        s.idle(true);
+        tokio::time::advance(Duration::from_secs(119)).await;
+        assert!(!ready());
+        s.idle(true);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(ready());
+        s.disconnect();
+        assert!(!ready());
+        s.established(Instant::now());
+        s.interest(true);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(ready());
     }
 }

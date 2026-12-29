@@ -10,7 +10,7 @@ async fn neighbor(site: &TcpListener, hash: [u8; 20], id: [u8; 20]) -> TcpStream
         s.set_nodelay(true).unwrap();
         let mut raw = [0; 68];
         s.read_exact(&mut raw).await.unwrap();
-        assert_eq!(raw.as_slice(), extended(hash, OUR));
+        assert_eq!(raw.as_slice(), advertised(hash, OUR));
         s.write_all(&extended(hash, id)).await.unwrap();
         let hello = read(&mut s).await;
         assert_eq!(hello[..2], [20, 0]);

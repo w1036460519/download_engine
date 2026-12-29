@@ -12,7 +12,7 @@ async fn verifies_leaf_proofs_and_serves_padded_tail_after_restart() {
     assert_eq!(units.len(), 3);
     assert_eq!(
         units[2].evidence,
-        Evidence::BtV2Piece {
+        Evidence::BtMerklePiece {
             root: sample.pieces[2],
             height: 1
         }
@@ -100,7 +100,7 @@ async fn restored_v2_upload_reads_the_requested_range_without_rehashing_the_piec
         id,
         0,
         &sample.data[..SIZE],
-        Evidence::BtV2Piece {
+        Evidence::BtMerklePiece {
             root: sample.pieces[0],
             height: 1,
         },
@@ -271,7 +271,7 @@ async fn mse_rc4_preserves_v2_proofs_and_short_final_block() {
     let dest = sample.add(&b).await;
     let cfg = mse::required();
     let handshakes = crate::observe_handshakes();
-    transfer_with(&source, &dest, &b.h, cfg, cfg, None).await;
+    transfer_with(&source, &dest, &b.h, cfg, cfg).await;
     assert_eq!(fs::read(b.dir.path().join("out")).unwrap(), sample.data);
     assert_eq!(handshakes("Rc4"), (1, 1));
     a.close().await;
@@ -280,15 +280,14 @@ async fn mse_rc4_preserves_v2_proofs_and_short_final_block() {
 
 #[tokio::test]
 async fn magnet_btmh_fetches_piece_layer_then_downloads_and_seeds() {
-    use download_kernel::bt::Swarm;
     let sample = Sample::new();
     let a = Fixture::new().await;
     let source = sample.complete(&a).await;
     let b = Fixture::new().await;
-    let hash = source.torrent().info_hash_v2().unwrap();
+    let hash = source.torrent().identity().sha256().unwrap();
     let link = format!("magnet:?xt=urn:btmh:1220{}", hex::encode(hash));
     let pending = magnet::add(&b, &link, false).await;
-    let fetched = magnet::resolve(&source, &pending, Swarm::V2).await;
+    let fetched = magnet::resolve(&source, &pending).await;
     assert_eq!(fetched.metainfo(), sample.metainfo());
     assert_eq!(
         b.h.snapshot(pending.id()).await.unwrap().task.selected_size,
@@ -335,17 +334,14 @@ async fn magnet_btmh_fetches_piece_layer_then_downloads_and_seeds() {
 #[tokio::test]
 async fn tracker_btmh_reuses_announce_and_peer_across_mse_metadata_binding_and_download() {
     use crate::tracker::{announce, compact, endpoint, response, server, settings};
-    use download_kernel::bt::{
-        Swarm,
-        tracker::{Client, Event},
-    };
+    use download_kernel::bt::tracker::{Client, Event};
     let sample = Sample::new();
     let a = Fixture::new().await;
     let b = Fixture::new().await;
     let seed = sample.complete(&a).await;
     let tracker = server().await;
     let origin = server().await;
-    let hash = seed.torrent().info_hash_v2().unwrap();
+    let hash = seed.torrent().identity().sha256().unwrap();
     let link = format!(
         "magnet:?xt=urn:btmh:1220{}&tr={}",
         hex::encode(hash),
@@ -359,7 +355,7 @@ async fn tracker_btmh_reuses_announce_and_peer_across_mse_metadata_binding_and_d
     settings.peer_id = THEIR;
     let mut session = Client::new(settings)
         .unwrap()
-        .public_magnet(&pending, Swarm::V2)
+        .public_magnet(&pending)
         .unwrap();
     let (first, request) = announce(
         &tracker,
@@ -431,6 +427,6 @@ async fn tracker_btmh_reuses_announce_and_peer_across_mse_metadata_binding_and_d
 async fn dht_pure_btmh_discovers_then_fetches_full_identity_layers_and_body() {
     let a = Fixture::new().await;
     let (seed, data) = dht_seed(&a).await;
-    crate::dht::transfer(&a, &seed, &data, download_kernel::bt::Swarm::V2).await;
+    crate::dht::transfer(&a, &seed, &data).await;
     a.close().await;
 }

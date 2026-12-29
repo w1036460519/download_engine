@@ -1,9 +1,6 @@
 //! 每个 BT 任务独享的发现历史。共享元数据和下载进度由各自的存储维护。
 mod peers;
-use super::{
-    Swarm,
-    tracker::{self, MAX_TRACKERS, Reachability},
-};
+use super::tracker::{self, MAX_TRACKERS, Reachability};
 use peers::PeerEndpoint;
 pub(crate) use peers::{PeerKey, PeerPool, Retry};
 use serde::{Deserialize, Serialize};
@@ -22,11 +19,9 @@ pub(crate) fn wall_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// 一个站点在一个资源版本下的通告历史。不持久化站点编号、在途请求或连接凭据。
+/// 一个站点在当前任务中的通告历史。不持久化站点编号、在途请求或连接凭据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackerAnnounce {
-    /// Hybrid 任务的 v1 和 v2 各自通告并维护退避。
-    pub swarm: Swarm,
     /// 首轮通告调度需要区分未检查和已结算的站点。
     pub state: Reachability,
     /// 恢复用的 Unix 毫秒时间。实际排队用单调时钟，生命周期事件可提前触发。
@@ -54,9 +49,8 @@ fn history_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error
 
 impl TrackerAnnounce {
     /// 还没有通告结果或等待期限，首次获取调度许可即可请求。
-    pub(super) fn unchecked(swarm: Swarm) -> Self {
+    pub(super) fn unchecked() -> Self {
         Self {
-            swarm,
             state: Reachability::Unchecked,
             next_at_ms: None,
             consecutive_failures: 0,
@@ -116,7 +110,7 @@ impl TrackerSite {
 pub(super) struct Tracker {
     #[serde(flatten)]
     pub site: TrackerSite,
-    /// 仅包含已启用版本，按 V1、V2 排列。
+    /// 新快照只写一条通告记录，保留列表以读取旧快照。
     pub announces: Vec<TrackerAnnounce>,
 }
 
@@ -127,7 +121,7 @@ pub(super) struct BtResume {
     pub announce_after_complete: bool,
     /// 站点顺序决定运行时编号，历史记录仍按完整地址匹配。
     pub trackers: Vec<Tracker>,
-    /// 对端按地址合并，各版本独立退避。旧快照没有 Peer 历史。
+    /// 对端按地址合并，每个地址独立退避。旧快照没有 Peer 历史。
     #[serde(default)]
     pub peers: Vec<PeerEndpoint>,
 }
@@ -144,25 +138,15 @@ pub(super) struct LegacyResume {
 #[derive(Deserialize)]
 struct LegacyTracker {
     key: [u8; 32],
-    v1: Option<TrackerAnnounce>,
-    v2: Option<TrackerAnnounce>,
+    #[serde(rename = "v1")]
+    flat: Option<TrackerAnnounce>,
+    #[serde(rename = "v2")]
+    tree: Option<TrackerAnnounce>,
 }
 
 impl LegacyTracker {
     fn announces(self) -> Vec<TrackerAnnounce> {
-        [
-            self.v1.map(|a| TrackerAnnounce {
-                swarm: Swarm::V1,
-                ..a
-            }),
-            self.v2.map(|a| TrackerAnnounce {
-                swarm: Swarm::V2,
-                ..a
-            }),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
+        self.flat.or(self.tree).into_iter().collect()
     }
 }
 

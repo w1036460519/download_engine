@@ -2,6 +2,29 @@
 use super::*;
 
 impl Network {
+    // 仅在有到期候选且物理配额已满时调用。一次只释放一个双向连接。
+    pub(crate) fn yield_idle(&self, task: TaskId, limit: usize) {
+        let mut s = self.inner.lock().unwrap();
+        let used = s.live.values().filter(|c| c.source.task == task).count()
+            + s.attempts().filter(|p| p.source.task == task).count();
+        if used < limit {
+            return;
+        }
+        if let Some((choked, at, id, conn)) = s.oldest_idle(task) {
+            s.cancel_where(|u| u.connection == Some(id));
+            drop(s);
+            crate::diagnostics::bt(
+                task,
+                "peer_step",
+                false,
+                format_args!(
+                    "state=IdleEvicted conn={conn} choked={choked} idle_ms={}",
+                    at.elapsed().as_millis()
+                ),
+            );
+        }
+    }
+
     /// 调度器在全局满额时不会进入拨号路径。仅在确有候选且拨号预算可用时回收一个暂停连接。
     pub(crate) fn make_room(&self) {
         let mut state = self.inner.lock().unwrap();
@@ -15,6 +38,24 @@ impl Network {
 }
 
 impl State {
+    fn oldest_idle(&self, task: TaskId) -> Option<(bool, Instant, ConnectionId, u32)> {
+        let now = Instant::now();
+        self.live
+            .iter()
+            .filter_map(|(&id, c)| {
+                if c.source.task != task
+                    || c.source.protocol != Protocol::Bt
+                    || *c.pause.as_ref()?.borrow()
+                {
+                    return None;
+                }
+                let peer = c.bt.as_ref()?;
+                let (since, choked) = peer.status.reclaimable(now)?;
+                Some((choked, since, id, peer.conn))
+            })
+            .min_by_key(|&(choked, at, id, _)| (choked, at, id.0))
+    }
+
     /// 新请求受全局、入站或同 IP 限制时，按连接编号优先回收最早建立的暂停连接。
     /// 共享套接字的上传、下载方向须同时撤销。真正准入前仍会重新检查原有容量约束。
     pub(super) fn release_paused(
@@ -250,9 +291,63 @@ mod tests {
     use super::*;
     use crate::transfer::WindowConfig;
 
+    #[test]
+    fn pressure_prefers_idle_unchoked_before_older_choked_and_protects_running() {
+        let (net, _signals) = pressure_fixture();
+        let task = TaskId(1, 1);
+        let now = Instant::now();
+        {
+            let mut s = net.inner.lock().unwrap();
+            for (&id, c) in &mut s.live {
+                c.pause.as_ref().unwrap().send_replace(false);
+                if id.0 != 4 {
+                    c.source.task = task;
+                }
+                let status = Arc::new(PeerStatus::default());
+                let dispatched = now - Duration::from_secs(100 - id.0 * 10);
+                status.established(dispatched);
+                if id.0 == 3 {
+                    status.running(PeerOperation::Download);
+                } else {
+                    status.idle(id.0 == 1);
+                }
+                c.bt = Some(pool::BtPeer {
+                    identity: [id.0 as u8; 20],
+                    status,
+                    conn: id.0 as u32,
+                });
+            }
+            for u in s.streams.values_mut() {
+                if u.connection != Some(ConnectionId(4)) {
+                    u.source.task = task;
+                }
+            }
+        }
+        net.yield_idle(task, 4);
+        assert_eq!(net.inner.lock().unwrap().live.len(), 4);
+        net.yield_idle(task, 3);
+        net.yield_idle(task, 3);
+        let s = net.inner.lock().unwrap();
+        assert_eq!(s.live.len(), 3);
+        assert!(!s.live.contains_key(&ConnectionId(2)));
+        assert_eq!(s.oldest_idle(task).unwrap().2, ConnectionId(1));
+        s.live[&ConnectionId(1)]
+            .bt
+            .as_ref()
+            .unwrap()
+            .status
+            .established(now);
+        assert!(s.oldest_idle(task).is_none());
+    }
+
     /// 双向连接共用同一物理名额，入站和同 IP 上限各自只允许回收匹配的暂停连接。
     #[test]
     fn pressure_reclaims_both_directions_without_touching_unrelated_peers() {
+        let (net, signals) = pressure_fixture();
+        let mut s = net.inner.lock().unwrap();
+        check_paused(&mut s, signals);
+    }
+    fn pressure_fixture() -> (Network, Vec<tokio::sync::watch::Receiver<bool>>) {
         let pool = Pool::new(
             WindowConfig {
                 requests: 1,
@@ -292,6 +387,7 @@ mod tests {
                     incoming,
                     capacity: 2,
                     cancel: CancellationToken::new(),
+                    bt: None,
                     pause: Some(tx),
                 },
             );
@@ -312,6 +408,10 @@ mod tests {
                 );
             }
         }
+        drop(s);
+        (net, signals)
+    }
+    fn check_paused(s: &mut State, signals: Vec<tokio::sync::watch::Receiver<bool>>) {
         // 尚有空位时不得提前驱逐。
         s.release_paused(5, None, Some(4));
         assert_eq!(s.live.len(), 4);

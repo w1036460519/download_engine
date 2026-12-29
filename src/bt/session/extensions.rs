@@ -35,7 +35,7 @@ impl Session<'_> {
             }
             extension::PEX => {
                 if let Some(channel) = &mut self.pex {
-                    channel.receive(body, paused)?;
+                    channel.receive(body, paused, &mut self.trace)?;
                 }
             }
             extension::LOCAL => {

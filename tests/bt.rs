@@ -60,6 +60,15 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+// 其他 Peer 暂时持有剩余块时，不应重复请求或撤回兴趣。
+async fn expect_quiet(peer: &TcpStream) {
+    assert!(
+        timeout(Duration::from_millis(60), peer.peek(&mut [0; 1]))
+            .await
+            .is_err()
+    );
+}
+
 fn parts_path(f: &Fixture, index: u32) -> std::path::PathBuf {
     let mut dirs = fs::read_dir(f.dir.path().join(".parts")).unwrap();
     let task = dirs.next().unwrap().unwrap().path();
@@ -224,7 +233,7 @@ async fn same_connection_shares_verified_piece_while_downloading_then_continues_
 
 // 两个独立任务通过入站、出站会话传输，下载完成后关闭连接，避免做种等待超时。
 async fn transfer_between(seed: &Task, download: &Task, handle: &EngineHandle) {
-    transfer_with(seed, download, handle, config(), config(), None).await;
+    transfer_with(seed, download, handle, config(), config()).await;
 }
 
 async fn stop_on_completion(download: &Task, handle: &EngineHandle) {
@@ -246,7 +255,6 @@ async fn transfer_with(
     handle: &EngineHandle,
     incoming: Config,
     outgoing: Config,
-    swarm: Option<download_kernel::bt::Swarm>,
 ) {
     stop_on_completion(download, handle).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -263,10 +271,7 @@ async fn transfer_with(
                 expected_peer: Some(OUR),
                 ..outgoing
             };
-            match swarm {
-                Some(version) => download.connect_via(version, addr, cfg, deadline).await,
-                None => download.connect(addr, cfg, deadline).await,
-            }
+            download.connect(addr, cfg, deadline).await
         }
     );
     outgoing.unwrap();
@@ -286,3 +291,6 @@ fn legacy_progress(dir: &TempDir, units: &[download_kernel::storage::Unit]) {
         1
     );
 }
+
+#[path = "bt/fast.rs"]
+mod fast;

@@ -73,11 +73,22 @@ fn offered(index: u32) -> Bits {
     bits
 }
 
-fn mapping(piece: &Piece) -> Vec<(usize, u32, u32, bool)> {
-    piece
+fn mapping(res: &Reservation) -> Vec<(usize, u32, u32, bool)> {
+    let map = res.shared.map.lock().unwrap();
+    res.piece
+        .lock()
+        .unwrap()
         .segments
         .iter()
-        .map(|s| (s.file_index, s.piece_offset, s.length, s.selected))
+        .map(|s| {
+            (
+                s.file_index as usize,
+                (res.shared.meta.files[s.file_index as usize].span.start + s.offset - res.offset)
+                    as u32,
+                s.length,
+                map.files[s.file_index as usize].selected,
+            )
+        })
         .collect()
 }
 
@@ -93,45 +104,49 @@ async fn claimed_piece_maps_real_bytes_and_publishes_only_shareable_pieces() {
         (metrics.total_size, metrics.selected_size),
         (Some(11), Some(10))
     );
-    let mut cross = task.claim(&offered(1), &mut 0).unwrap();
+    let mut cross = task.claim(&offered(1), 0).unwrap();
     assert_eq!((cross.index, cross.offset, cross.length), (1, 4, 4));
     assert!(cross.is_cross_file());
+    assert_eq!(cross.piece.lock().unwrap().segments[0].offset, 4);
     assert_eq!(
         mapping(&cross),
         [(0, 0, 1, true), (2, 1, 1, false), (3, 2, 2, true)]
     );
-    assert_eq!(cross.next(16384), Some(4..5));
-    assert_eq!(cross.next(16384), Some(4..5)); // 请求尚未发出，重试规划不能跳块。
+    assert_eq!(cross.planned_range(), Some(4..5));
+    assert_eq!(cross.planned_range(), Some(4..5)); // 请求尚未发出，重试规划不能跳块。
     queue_next(&mut cross);
-    assert_eq!(cross.next(16384), Some(5..6));
-    queue_next(&mut cross);
-    assert_eq!(cross.next(16384), Some(6..8));
+    assert!(cross.planned().is_none());
+    let second = task.claim(&offered(1), 1).unwrap();
+    assert_eq!(second.planned_range(), Some(5..6));
+    let third = task.claim(&offered(1), 2).unwrap();
+    assert_eq!(third.planned_range(), Some(6..8));
+    drop((second, third));
     let changes = task.changes();
     drop(cross);
     assert!(changes.has_changed().unwrap());
-    let retry = task.claim(&offered(1), &mut 0).unwrap();
-    assert_eq!(retry.next(16384), Some(4..5));
+    let retry = task.claim(&offered(1), 0).unwrap();
+    assert_eq!(retry.planned_range(), Some(4..5));
     assert!(!retry.verified());
-    assert!(task.claim(&offered(1), &mut 0).is_none());
+    assert!(task.claim(&offered(1), 0).is_none());
     assert_eq!((task.left(), task.publication_count()), (7, 0));
 
     // 虚拟填充参与摘要，但不向对端请求，也不计入真实文件数或 Tracker 的 left。
-    let mut padded = task.claim(&offered(2), &mut 0).unwrap();
+    let mut padded = task.claim(&offered(2), 0).unwrap();
     assert!(!padded.is_cross_file());
     assert_eq!(mapping(&padded), [(3, 0, 1, true)]);
-    assert_eq!(padded.next(16384), Some(8..9));
+    assert_eq!(padded.planned_range(), Some(8..9));
     queue_next(&mut padded);
-    assert_eq!(padded.next(16384), None);
+    assert_eq!(padded.planned_range(), None);
     assert_eq!(padded.unit().unwrap().range, 8..12);
     assert!(!padded.verified());
     assert_eq!(task.left(), 6);
 
-    let tail = task.claim(&offered(3), &mut 0).unwrap();
+    let tail = task.claim(&offered(3), 0).unwrap();
     assert_eq!((tail.offset, tail.length), (12, 2));
     assert_eq!(mapping(&tail), [(5, 0, 2, true)]);
-    assert_eq!(tail.next(16384), Some(12..14));
+    assert_eq!(tail.planned_range(), Some(12..14));
     assert!(!tail.verified());
-    let first = task.claim(&offered(0), &mut 0).unwrap();
+    let first = task.claim(&offered(0), 0).unwrap();
     assert_eq!(mapping(&first), [(0, 0, 4, true)]);
     assert!(first.verified());
     assert_eq!(task.left(), 0);
@@ -149,8 +164,8 @@ async fn stale_claim_cannot_verify_or_release_the_new_claim_after_reselection() 
     let (h, worker) = open(&dir).await;
     let task = task(&h, &dir).await;
     let remote = offered(1);
-    let old = task.claim(&remote, &mut 0).unwrap();
-    assert!(!old.segments[1].selected);
+    let old = task.claim(&remote, 0).unwrap();
+    assert!(!mapping(&old)[1].3);
     let outputs = ["a", "z", "b", "c", "d"]
         .into_iter()
         .map(|name| Some(dir.path().join(name)))
@@ -166,12 +181,11 @@ async fn stale_claim_cannot_verify_or_release_the_new_claim_after_reselection() 
         .wait()
         .await
         .unwrap();
-    let current = task.claim(&remote, &mut 0).unwrap();
-    assert!(current.segments.iter().all(|segment| segment.selected));
-
+    let current = task.claim(&remote, 0).unwrap();
+    assert!(mapping(&current).iter().all(|s| s.3));
     // 旧回执和随后的 Drop 都不能改变新一轮中正被占用的同一片。
     assert!(!old.verified());
-    assert!(task.claim(&remote, &mut 0).is_none());
+    assert_eq!(task.claim(&remote, 1).unwrap().planned_range(), Some(5..6));
     assert_eq!((task.left(), task.publication_count()), (11, 0));
     assert!(!current.verified());
     assert_eq!((task.left(), task.publication_count()), (7, 1));
@@ -179,146 +193,176 @@ async fn stale_claim_cannot_verify_or_release_the_new_claim_after_reselection() 
     worker.await.unwrap();
 }
 
-#[tokio::test]
-async fn cancellation_waits_for_the_last_write_before_reissuing_the_claim() {
-    let dir = tempfile::tempdir().unwrap();
-    let (h, worker) = open(&dir).await;
-    let task = task(&h, &dir).await;
-    let remote = offered(1);
-    let mut piece = task.claim(&remote, &mut 0).unwrap();
-    Arc::get_mut(&mut piece).unwrap().written(0..1).unwrap();
-    queue_next(&mut piece);
-    let writer = piece.clone();
-    drop(piece);
-    assert!(task.claim(&remote, &mut 0).is_none());
-    drop(writer);
-    let next = task.claim(&remote, &mut 0).unwrap();
-    // 首块写完，第二块仍在途。即便后台写入结束，也不能推断已收到完整响应。
-    assert_eq!(next.next(16384), Some(5..6));
-    drop(next);
-    h.shutdown().await.unwrap();
-    worker.await.unwrap();
+impl Reservation {
+    fn planned_range(&self) -> Option<Range<u64>> {
+        self.planned().map(|b| b.range(&self.shared.meta).unwrap())
+    }
 }
-
-#[tokio::test]
-async fn piece_is_registered_once_until_verified() {
-    let dir = tempfile::tempdir().unwrap();
-    let (h, worker) = open(&dir).await;
-    let task = task(&h, &dir).await;
-    let remote = offered(1);
-    let pieces = &task.shared.pieces;
-    assert!(pieces.lock().unwrap().is_empty());
-
-    // 第一次连接尚未收到数据就中断，也要保留已注册的片。
-    let first = task.claim(&remote, &mut 0).unwrap();
-    let registered = Arc::downgrade(&pieces.lock().unwrap()[&1]);
-    drop(first);
-    let mut second = task.claim(&remote, &mut 0).unwrap();
-    assert!(Arc::ptr_eq(
-        &registered.upgrade().unwrap(),
-        OwnedMutexGuard::mutex(second.piece.as_ref().unwrap())
-    ));
-    Arc::get_mut(&mut second).unwrap().written(0..1).unwrap();
-    drop(second);
-
-    let mut third = task.claim(&remote, &mut 0).unwrap();
-    assert!(Arc::ptr_eq(
-        &registered.upgrade().unwrap(),
-        OwnedMutexGuard::mutex(third.piece.as_ref().unwrap())
-    ));
-    assert_eq!(third.next(16384), Some(5..6));
-    Arc::get_mut(&mut third).unwrap().reset();
-    drop(third);
-    // 校验失败作废块进度，但原片仍能被下一位 Peer 从头领取。
-    let retry = task.claim(&remote, &mut 0).unwrap();
-    assert_eq!(retry.next(16384), Some(4..5));
-    assert!(registered.upgrade().is_some());
-    assert!(!retry.verified());
-    assert!(pieces.lock().unwrap().is_empty());
-    assert!(registered.upgrade().is_none());
-    assert!(task.claim(&remote, &mut 0).is_none());
-    h.shutdown().await.unwrap();
-    worker.await.unwrap();
-}
-
 fn queue_next(piece: &mut Arc<Reservation>) {
-    let range = piece.next(16384).unwrap();
-    let block = Block::from_range(&piece.shared.meta, piece.index, &range);
-    Arc::get_mut(piece)
-        .unwrap()
-        .pending
-        .push((block, Instant::now(), None));
+    let r = Arc::get_mut(piece).unwrap();
+    r.sent(r.planned().unwrap(), None);
+}
+
+#[tokio::test]
+async fn concurrent_owners_release_only_their_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, worker) = open(&dir).await;
+    let t = task(&h, &dir).await;
+    let remote = offered(1);
+    t.announce(&remote, 1, None);
+    t.announce(&remote, 2, Some(1));
+    t.announce(&remote, 1, None);
+    let entry = t.shared.pieces.lock().unwrap()[&1].clone();
+    assert!(entry.lock().unwrap().blocks.is_empty());
+    assert_eq!(entry.lock().unwrap().peers, [1, 2]);
+    let a = t.claim(&remote, 1).unwrap();
+    let mut b = t.claim(&remote, 2).unwrap();
+    assert!(Arc::ptr_eq(&a.piece, &b.piece));
+    assert_eq!(a.planned_range(), Some(4..5));
+    assert_eq!(b.planned_range(), Some(5..6));
+    queue_next(&mut b);
+    assert!(
+        !Arc::get_mut(&mut b)
+            .unwrap()
+            .received(Box::new([1]))
+            .unwrap()
+    );
+    let last = t.claim(&remote, 3).unwrap();
+    assert_eq!(last.planned_range(), Some(6..8));
+    drop(a);
+    let c = t.claim(&remote, 3).unwrap();
+    assert_eq!(c.planned_range(), Some(4..5));
+    drop((b, last));
+    assert_eq!(t.claim(&remote, 4).unwrap().planned_range(), Some(6..8));
+    drop(c);
+    h.shutdown().await.unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_round_resets_all_blocks_and_delays_every_claimant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, worker) = open(&dir).await;
+    let t = task(&h, &dir).await;
+    let remote = offered(1);
+    let a = t.claim(&remote, 1).unwrap();
+    drop(a);
+    let b = t.claim(&remote, 2).unwrap();
+    b.failed_check();
+    assert!(t.delayed(1).is_some() && t.delayed(2).is_some());
+    assert!(t.claim(&remote, 1).is_none());
+    assert!(b.piece.lock().unwrap().claimed_peers.is_empty());
+    assert!(b.piece.lock().unwrap().bitmap.is_empty());
+    assert_eq!(t.claim(&remote, 3).unwrap().planned_range(), Some(4..5));
+    h.shutdown().await.unwrap();
+    worker.await.unwrap();
 }
 
 #[test]
-fn out_of_order_intervals_and_pending_never_overlap() {
-    let mut p = Piece::new(0, 0);
-    p.segments.push(PieceSegment {
-        file_index: 0,
-        piece_offset: 0,
-        length: 64,
-        selected: true,
-    });
-    p.reset();
-    p.begin();
-    for begin in [0, 16, 32] {
-        assert_eq!(p.next_range(16, false), Some(begin..begin + 16));
-        p.pending.push((
-            Block {
-                index: 0,
-                begin,
-                length: 16,
-            },
-            Instant::now(),
-            None,
-        ));
+fn out_of_order_bitmap_has_one_final_owner() {
+    for size in [1, 63, 64, 65, 129] {
+        let mut p = Piece::new(vec![FileRange {
+            file_index: 0,
+            offset: 0,
+            length: size,
+        }]);
+        p.init(1, false, |_| 0);
+        let mut blocks = (0..size)
+            .map(|id| p.take(0, id).unwrap())
+            .collect::<Vec<_>>();
+        assert!(p.take(0, 555).is_none());
+        while let Some(b) = blocks.pop() {
+            assert_eq!(p.accept(b, Box::new([0])).unwrap(), blocks.is_empty());
+            assert!(p.accept(b, Box::new([0])).is_err());
+        }
+        assert_eq!(p.state, State::Verifying);
     }
-    p.pending.remove(1);
-    p.written(16..32).unwrap();
-    assert_eq!(p.missing, [0..16, 32..64]);
-    assert!(p.written(16..32).is_err());
-    assert_eq!(p.next_range(16, false), Some(48..64));
-    p.pending.clear();
-    p.begin();
-    assert_eq!(p.next_range(16, false), Some(0..16));
-    p.written(0..16).unwrap();
-    p.written(32..64).unwrap();
-    assert!(p.missing.is_empty());
-    assert!(p.retry_inherited());
-    assert_eq!(p.next_range(16, false), Some(16..32));
-    assert!(!p.retry_inherited());
 }
-
 #[tokio::test(start_paused = true)]
-async fn only_written_data_extends_the_piece_deadline() {
-    let mut piece = Piece::new(0, 0);
-    piece.missing.push(0..32);
-    let idle = Duration::from_secs(180);
+async fn one_inflight_request_owns_one_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, worker) = open(&dir).await;
+    let t = task(&h, &dir).await;
+    let mut reservation = t.claim(&offered(1), 0).unwrap();
+    let piece = Arc::get_mut(&mut reservation).unwrap();
+    let idle = Duration::from_secs(30);
     assert_eq!(piece.stall_deadline(idle), None);
     tokio::time::advance(Duration::from_secs(5)).await;
     let first = Instant::now();
-    let block = Block {
-        index: 0,
-        begin: 0,
-        length: 16,
-    };
-    piece.record_request(block, None);
-    tokio::time::advance(Duration::from_secs(20)).await;
-    piece.record_request(Block { begin: 16, ..block }, None);
+    let block = piece.planned().unwrap();
+    piece.sent(block, None);
+    assert_eq!(piece.planned(), None);
     assert_eq!(
         piece.stall_deadline(idle),
         Some(first + Duration::from_secs(30))
     );
-    piece.remove_request(1);
-    piece.written(16..32).unwrap();
     assert_eq!(
-        piece.stall_deadline(idle),
-        Some(first + Duration::from_secs(50))
+        piece.stall_deadline(Duration::from_secs(60)),
+        Some(first + Duration::from_secs(60))
     );
-    assert_eq!(
-        piece.stall_deadline(Duration::from_secs(5)),
-        Some(first + Duration::from_secs(25))
-    );
-    piece.remove_request(0);
+    piece.received(Box::new([0])).unwrap();
     assert_eq!(piece.stall_deadline(idle), None);
+    h.shutdown().await.unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_writes_retry_without_another_claim_and_fatal_errors_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, worker) = open(&dir).await;
+    let t = task(&h, &dir).await;
+    let lease = h.download_ready(t.id()).await.unwrap();
+    let piece = t.claim(&offered(1), 1).unwrap();
+    let mut results = [Err(Error::Busy), Err(Error::TimedOut), Ok(())].into_iter();
+    let before = Instant::now();
+    piece
+        .schedule_write(&lease, || std::future::ready(results.next().unwrap()))
+        .await
+        .unwrap();
+    assert!(before.elapsed() >= Duration::from_secs(2));
+    assert_eq!(piece.piece.lock().unwrap().claimed_peers, [1]);
+    assert_eq!(
+        piece
+            .schedule_write(&lease, || std::future::ready(Err(Error::FileChanged)))
+            .await,
+        Err(BtError::Kernel(Error::FileChanged))
+    );
+    drop(lease);
+    drop(piece);
+    h.shutdown().await.unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn resource_recheck_depends_only_on_missing_pieces() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, worker) = open(&dir).await;
+    let t = task(&h, &dir).await;
+    t.shared.map.lock().unwrap().verify(0);
+    for remote in [Bits::new(4), offered(0)] {
+        let before = Instant::now();
+        let mut wait = None;
+        assert!(!t.interested(&remote, &mut wait));
+        let (until, generation) = wait.unwrap();
+        assert!(until >= before + Duration::from_secs(50));
+        assert!(until <= Instant::now() + Duration::from_secs(70));
+        assert!(!t.interested(&remote, &mut wait));
+        assert_eq!(wait.unwrap().0, until);
+        // 模拟定时到期和文件改选。两者均须能越过旧的等待状态。
+        wait = Some((before, generation));
+        assert!(t.interested(&offered(3), &mut wait));
+        assert!(wait.is_none());
+        wait = Some((until, generation.wrapping_sub(1)));
+        assert!(t.interested(&offered(3), &mut wait));
+        assert!(wait.is_none());
+    }
+    let remote = offered(3);
+    let held = t.claim(&remote, 1).unwrap();
+    let mut wait = None;
+    assert!(t.interested(&remote, &mut wait));
+    assert!(t.claim(&remote, 2).is_none());
+    drop(held);
+    assert!(t.claim(&remote, 2).is_some());
+    h.shutdown().await.unwrap();
+    worker.await.unwrap();
 }

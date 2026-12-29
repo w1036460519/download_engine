@@ -259,7 +259,7 @@ impl Network {
         if kind == DiscoveryKind::Ed2kQueue && s.ed2k_paused {
             return Err(NetworkError::Policy);
         }
-        // 两个 Swarm 共用同一任务的 Tracker 通告槽。
+        // 按任务分配 Tracker 通告槽。
         // DHT 和 ED2K 的逻辑轮次使用槽 0，仍按原有上限准入。
         let slot = if let DiscoveryKind::Tracker(limit) = kind {
             // 缩容时原有许可继续有效。必须统计所有槽，不能只检查低编号槽是否空闲。

@@ -4,7 +4,7 @@ use crate::encoding::{bytes, dict, int};
 use download_kernel::{
     Error, Limit,
     bt::{
-        Peer, Swarm,
+        Peer,
         pex::{Session, Settings},
     },
 };
@@ -66,14 +66,9 @@ pub(super) async fn introduce(task: &Task, address: SocketAddr) -> (TcpStream, J
 }
 
 async fn dial(task: &Task, id: [u8; 20], enabled: bool) -> (TcpStream, Job) {
-    dial_with(task, id, enabled, Swarm::V1).await
+    dial_with(task, id, enabled).await
 }
-async fn dial_with(
-    task: &Task,
-    id: [u8; 20],
-    enabled: bool,
-    reply_swarm: Swarm,
-) -> (TcpStream, Job) {
+async fn dial_with(task: &Task, id: [u8; 20], enabled: bool) -> (TcpStream, Job) {
     let l = tracker::server().await;
     let addr = l.local_addr().unwrap();
     let t = task.clone();
@@ -86,18 +81,8 @@ async fn dial_with(
         .unwrap()
         .unwrap();
     let hash = task.torrent().info_hash();
-    let mut expected = extended(hash, OUR);
-    if task.torrent().info_hash_v2().is_some() {
-        expected[27] |= 0x10;
-    }
-    assert_eq!(hello.as_slice(), expected);
-    let reply_hash = match reply_swarm {
-        Swarm::V1 => hash,
-        Swarm::V2 => task.torrent().info_hash_v2().unwrap()[..20]
-            .try_into()
-            .unwrap(),
-    };
-    s.write_all(&extended(reply_hash, id)).await.unwrap();
+    assert_eq!(hello.as_slice(), advertised(hash, OUR));
+    s.write_all(&extended(hash, id)).await.unwrap();
     let reply = read(&mut s).await;
     assert_eq!(reply[..2], [20, 0]);
     assert_eq!(reply.windows(11).any(|w| w == b"6:ut_pexi2e"), enabled);
@@ -270,7 +255,6 @@ async fn inbound_filters_dual_stack_flags_and_hot_policy_then_revokes_on_disable
         peers.iter().map(Peer::address).collect::<Vec<_>>(),
         vec![v4, v6]
     );
-    assert_eq!(peers[0].swarm(), Swarm::V1);
     assert_eq!(f.h.active().await.unwrap().downloads, 0);
     assert_eq!(f.h.snapshot(task.id()).await.unwrap().task.shareable, 0);
     allowed.store(false, Ordering::Release);
@@ -396,29 +380,73 @@ async fn dropped_referral_cannot_close_a_separately_handshaken_download() {
 }
 
 #[tokio::test]
-async fn malformed_and_flooded_updates_close_only_the_responsible_connection() {
+async fn malformed_pex_does_not_interrupt_an_inflight_piece_or_import_partial_updates() {
+    let f = Fixture::new().await;
+    let task = f.task(b"data", 4).await;
+    let session = Session::new(&task, settings()).await.unwrap();
+    let (mut socket, job) = dial(&task, THEIR, true).await;
+    send(&mut socket, &negotiate(9)).await;
+    send(&mut socket, &[5, 0x80]).await;
+    assert_eq!(read(&mut socket).await, [2]);
+    // 正文会话中迟到的元数据或坏扩展不能打断后续 PEX 和块请求。
+    send(&mut socket, &ext(1, b"bad".to_vec())).await;
+    send(&mut socket, &ext(1, b"d8:msg_typei2e5:piecei0ee".to_vec())).await;
+    let addr = ([127, 0, 0, 1], 6111).into();
+    let added = bytes(&tracker::compact(addr));
+    for invalid in [
+        dict(&[(b"added", bytes(&[0; 5]))]),
+        dict(&[(b"added", added.clone()), (b"added.f", bytes(&[1, 2]))]),
+    ] {
+        send(&mut socket, &ext(2, invalid)).await;
+        barrier(&mut socket).await;
+        assert!(session.peers().unwrap().is_empty());
+        jump(61).await;
+    }
+    send(&mut socket, &update(2, b"added", addr)).await;
+    barrier(&mut socket).await;
+    assert_eq!(session.peers().unwrap().len(), 1);
+    jump(61).await;
+    send(&mut socket, &[1]).await;
+    assert_eq!(read(&mut socket).await, request(6, 0, 0, 4));
+    send(
+        &mut socket,
+        &ext(
+            2,
+            dict(&[
+                (
+                    b"added",
+                    bytes(&tracker::compact(([127, 0, 0, 1], 6112).into())),
+                ),
+                (b"dropped", bytes(&[0; 5])),
+            ]),
+        ),
+    )
+    .await;
+    barrier(&mut socket).await;
+    assert_eq!(session.peers().unwrap().len(), 1);
+    send(&mut socket, &piece(0, 0, b"data")).await;
+    assert_eq!(read(&mut socket).await, [4, 0, 0, 0, 0]);
+    assert_eq!(read(&mut socket).await, [3]);
+    drop(socket);
+    timeout(TIME, job).await.unwrap().unwrap().unwrap();
+    assert_eq!(fs::read(f.dir.path().join("out")).unwrap(), b"data");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn conflicting_extension_ids_and_floods_close_only_the_responsible_connection() {
     let f = Fixture::new().await;
     let task = f.task(b"data", 4).await;
     let session = Session::new(&task, settings()).await.unwrap();
     let (mut good, ok) = dial(&task, THEIR, true).await;
     send(&mut good, &negotiate(9)).await;
-    let bad = [
-        negotiate(15),
-        ext(2, dict(&[(b"added", bytes(&[0; 5]))])),
-        ext(
-            2,
-            dict(&[(b"added", bytes(&[0; 6])), (b"added.f", bytes(&[1, 2]))]),
-        ),
-    ];
-    for (index, msg) in bad.into_iter().enumerate() {
-        let (mut s, job) = dial(&task, [index as u8 + 5; 20], true).await;
-        send(&mut s, &negotiate(9)).await;
-        send(&mut s, &msg).await;
-        assert_eq!(
-            timeout(TIME, job).await.unwrap().unwrap(),
-            Err(BtError::Wire)
-        );
-    }
+    let (mut conflict, job) = dial(&task, [5; 20], true).await;
+    send(&mut conflict, &negotiate(9)).await;
+    send(&mut conflict, &negotiate(15)).await;
+    assert_eq!(
+        timeout(TIME, job).await.unwrap().unwrap(),
+        Err(BtError::Wire)
+    );
     let (mut s, job) = dial(&task, [3; 20], true).await;
     for i in 0..4 {
         send(&mut s, &negotiate(9)).await;

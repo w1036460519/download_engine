@@ -164,7 +164,7 @@ async fn stopping_sharing_cancels_queued_announce_before_udp_send() {
     let s = UdpSocket::bind(local()).await.unwrap();
     let client = node(&f, vec![addr(&s)], 6010).await;
     s.connect(client.local_addr()).await.unwrap();
-    let mut session = client.session(&seed, Swarm::V1).unwrap();
+    let mut session = client.session(&seed).unwrap();
     let work = tokio::spawn(async move { session.next(Instant::now() + TIME).await });
     let find = read(&s).await;
     assert_eq!(take(&find, b"1:q9:", 9), b"find_node");
@@ -211,7 +211,7 @@ async fn wrong_source_transaction_and_identity_cannot_admit_filtered_or_self_ref
     let client = Node::bind(&f.h, local(), cfg).await.unwrap();
     s.connect(client.local_addr()).await.unwrap();
     other.connect(client.local_addr()).await.unwrap();
-    let mut session = client.session(&task, Swarm::V1).unwrap();
+    let mut session = client.session(&task).unwrap();
     let work = tokio::spawn(async move { session.next(Instant::now() + TIME).await });
     let find = read(&s).await;
     let ours = take(&find, b"2:id20:", 20);
@@ -255,7 +255,7 @@ async fn two_timeouts_during_local_receive_throttling_do_not_evict_a_verified_no
     let s = UdpSocket::bind(local()).await.unwrap();
     let client = node(&f, vec![addr(&s)], 6010).await;
     s.connect(client.local_addr()).await.unwrap();
-    let mut session = client.session(&task, Swarm::V1).unwrap();
+    let mut session = client.session(&task).unwrap();
     let first = tokio::spawn(async move {
         let result = session.next(Instant::now() + TIME).await;
         assert_eq!(result.err(), Some(Failure::NoRoute));

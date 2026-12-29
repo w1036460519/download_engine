@@ -137,6 +137,13 @@ impl Service {
             // 目录有变，或者手动导入种子补全尚未拿到文件清单的磁链。
             replace = Some(id);
         }
+        let info_hash = match &source {
+            Source::PublicMagnet { uri, .. } => Some(uri.parsed.identity()),
+            Source::ImportedTorrent(_) => {
+                Some(torrent.as_ref().ok_or(Error::InvalidInput)?.identity())
+            }
+            _ => None,
+        };
         let record = Record {
             created: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -147,6 +154,7 @@ impl Service {
             announce_after_complete: announce,
         };
         let input = TaskInput {
+            info_hash,
             data: serde_json::to_vec(&record).map_err(|_| Error::InvalidInput)?,
             policy,
         };

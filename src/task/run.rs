@@ -83,6 +83,13 @@ impl Run {
         self
     }
 
+    /// 已收齐的 BT 正文不再依赖连接。继续受原任务运行代次和暂停令牌约束。
+    pub(crate) fn detach_bt_writer(&mut self) {
+        debug_assert!(self.downloading() && self.protocol() == Protocol::Bt);
+        self.channel = None;
+        self.peer = None;
+    }
+
     pub(crate) fn bind_channel(
         &mut self,
         channel: crate::network::ChannelLease,

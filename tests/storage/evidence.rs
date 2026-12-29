@@ -51,12 +51,12 @@ async fn v2_identity_cannot_downgrade_to_single_hash_or_oversize_a_merkle_proof(
         h.verify_unit(&d, piece.clone()).await,
         Err(Error::NotVerified)
     );
-    piece.evidence = Evidence::BtV2 { root };
+    piece.evidence = Evidence::BtMerkle { root };
     assert_eq!(
         h.verify_unit(&d, piece.clone()).await,
         Err(Error::NotVerified)
     );
-    piece.evidence = Evidence::BtV2Piece {
+    piece.evidence = Evidence::BtMerklePiece {
         root,
         height: u32::MAX,
     };
@@ -65,7 +65,7 @@ async fn v2_identity_cannot_downgrade_to_single_hash_or_oversize_a_merkle_proof(
         Err(Error::InvalidInput)
     );
     assert!(h.units(id).await.unwrap().is_empty());
-    piece.evidence = Evidence::BtV2Piece { root, height: 0 };
+    piece.evidence = Evidence::BtMerklePiece { root, height: 0 };
     h.verify_unit(&d, piece).await.unwrap();
     assert_eq!(h.snapshot(id).await.unwrap().task.shareable, 8);
     drop(d);
@@ -79,7 +79,7 @@ async fn hybrid_excessive_padding_is_rejected_before_publishing_either_hash() {
     let key = format!("bt-hybrid:{}", "02".repeat(32));
     let (id, d) = prepared(&f, &h, &key).await;
     let mut unit = v1(0, b"abcdefgh");
-    let Evidence::BtV1 { piece } = unit.evidence else {
+    let Evidence::BtSha1 { piece } = unit.evidence else {
         unreachable!()
     };
     for (padding, result) in [
@@ -110,7 +110,7 @@ async fn v2_and_hybrid_restore_committed_pieces_without_rechecking_them_on_uploa
         let (id, d) = prepared(&f, &h, &key).await;
         let mut unit = v1(0, b"abcdefgh");
         unit.evidence = if prefix == "bt2" {
-            Evidence::BtV2Piece {
+            Evidence::BtMerklePiece {
                 root: Sha256::digest(b"abcdefgh").into(),
                 height: 0,
             }
@@ -149,7 +149,7 @@ async fn duplicate_piece_is_idempotent_but_overlap_and_switching_proof_family_ar
         Err(Error::Conflict)
     );
     let mut tail = v1(4, b"efgh");
-    tail.evidence = Evidence::BtV2Piece {
+    tail.evidence = Evidence::BtMerklePiece {
         root: Sha256::digest(b"efgh").into(),
         height: 0,
     };

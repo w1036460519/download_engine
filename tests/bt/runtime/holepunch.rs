@@ -61,7 +61,7 @@ async fn hub(listener: &TcpListener, hash: [u8; 20], id: [u8; 20]) -> TcpStream 
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(&hello[..], extended(hash, id));
+    assert_eq!(&hello[..], advertised(hash, id));
     conn.write_all(&extended(hash, [3; 20])).await.unwrap();
     let frame = read(&mut conn).await;
     assert!(!frame.windows(4).any(|w| w == b"1:pi"));

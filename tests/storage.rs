@@ -110,7 +110,7 @@ async fn write(h: &EngineHandle, d: &Lease, start: u64, data: &[u8]) -> Result<(
 fn v1(start: u64, data: &[u8]) -> Unit {
     Unit {
         range: start..start + data.len() as u64,
-        evidence: Evidence::BtV1 {
+        evidence: Evidence::BtSha1 {
             piece: sha1::Sha1::digest(data).into(),
         },
     }
@@ -415,7 +415,7 @@ async fn bad_piece_retries_and_sealed_units_cannot_be_overwritten() {
     );
     write(&h, &d, 0, b"abcdef").await.unwrap();
     let mut bad = v1(0, b"abcdef");
-    bad.evidence = Evidence::BtV1 { piece: [0; 20] };
+    bad.evidence = Evidence::BtSha1 { piece: [0; 20] };
     assert_eq!(h.verify_unit(&d, bad).await, Err(Error::NotVerified));
     assert!(h.units(id).await.unwrap().is_empty());
     write(&h, &d, 0, b"abc").await.unwrap();

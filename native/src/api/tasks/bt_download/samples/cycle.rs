@@ -69,7 +69,7 @@ pub(super) async fn restore(app: &Runtime, source: BtSource, cfg: Arc<BtConfig>)
                 .cached_metadata(&magnet)
                 .await?
                 .ok_or("缺少已绑定元数据")?;
-            let torrent = Torrent::parse(&bytes)?;
+            let torrent = Torrent::selected(&bytes, magnet.identity())?;
             let entries = files(&torrent, Some(&magnet), &directory)?;
             BtSource::BoundMagnet {
                 magnet,

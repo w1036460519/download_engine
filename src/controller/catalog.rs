@@ -4,7 +4,7 @@ use crate::{
     Error, TaskId,
     bt::{
         Magnet, Torrent,
-        catalog::{Exchange, Hashes, valid_digest},
+        catalog::{Exchange, valid_digest},
     },
 };
 use std::sync::Arc;
@@ -87,9 +87,10 @@ impl EngineHandle {
     pub(crate) async fn remember_metadata(
         &self,
         id: TaskId,
+        identity: crate::bt::InfoHash,
         bytes: Arc<[u8]>,
     ) -> Result<(), Error> {
-        self.management.remember_metadata(id, bytes).await
+        self.management.remember_metadata(id, identity, bytes).await
     }
 }
 
@@ -107,16 +108,17 @@ impl Management {
 
     /// 只返回最小交换内容，不携带其他任务的 Tracker。调用者仍须核对所有声明及私有标识。
     pub async fn cached_metadata(&self, magnet: &Magnet) -> Result<Option<Arc<[u8]>>, Error> {
-        let hashes = Hashes::from(magnet);
+        let hashes = magnet.identity();
         self.call(|tx| Message::CachedMetadata(hashes, tx)).await
     }
 
     pub(crate) async fn remember_metadata(
         &self,
         id: TaskId,
+        identity: crate::bt::InfoHash,
         bytes: Arc<[u8]>,
     ) -> Result<(), Error> {
-        self.call(|tx| Message::RememberMetadata(id, bytes, tx))
+        self.call(|tx| Message::RememberMetadata(id, identity, bytes, tx))
             .await
     }
 
@@ -149,14 +151,12 @@ impl Management {
         self.call(|tx| Message::FindImport(request, tx)).await
     }
 
-    /// 仅查当前库中有宿主输入、已关联元数据的 BT 任务。混合种子的任一哈希均可命中。
+    /// 用完整身份查找已建档任务，包括尚未取得元数据的磁链。
     pub async fn find_bt_hash(
         &self,
-        v1: Option<[u8; 20]>,
-        v2: Option<[u8; 32]>,
+        identity: crate::bt::InfoHash,
     ) -> Result<Option<TaskId>, Error> {
-        self.call(|tx| Message::FindBtHash(Hashes { v1, v2 }, tx))
-            .await
+        self.call(|tx| Message::FindBtHash(identity, tx)).await
     }
 
     pub async fn restore_import(&self, id: TaskId, request: String) -> Result<Torrent, Error> {

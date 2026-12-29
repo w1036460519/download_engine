@@ -37,11 +37,11 @@ impl Channel {
         let Some(from) = book.live.get(&self.id).copied() else {
             return;
         };
-        let key = (from.swarm, addr);
+        let key = addr;
         if !reachable(from.remote, addr)
             || from.remote.is_ipv4() != addr.is_ipv4()
             || from.is_local(addr, settings)
-            || book.connected(from.swarm, addr)
+            || book.connected(addr)
         {
             return;
         }
@@ -175,15 +175,8 @@ impl Contact {
 impl Book {
     /// 同一 NAT 下不同客户端可能同时声明相同的 p。先匹配端点，再判定是否支持打洞。
     /// 同等可信的不同身份无法区分，不能按散列表顺序选择一个，也不能降级到其他身份。
-    pub(super) fn relay_contact(
-        &self,
-        swarm: Swarm,
-        addr: SocketAddr,
-    ) -> Option<(ConnectionId, Contact)> {
-        let mut candidates = self
-            .live
-            .iter()
-            .filter(|(_, c)| c.swarm == swarm && c.observed() == Some(addr));
+    pub(super) fn relay_contact(&self, addr: SocketAddr) -> Option<(ConnectionId, Contact)> {
+        let mut candidates = self.live.iter().filter(|(_, c)| c.observed() == Some(addr));
         let (&id, &target) = candidates
             .clone()
             .max_by_key(|(id, c)| (c.endpoint_rank(), self.punch.supports(id)))?;
@@ -217,12 +210,12 @@ impl Book {
         // 反向送给 C 的 A 地址也必须归属明确。
         if let Some(origin) = a.observed()
             && self
-                .relay_contact(a.swarm, origin)
+                .relay_contact(origin)
                 .is_none_or(|(_, peer)| peer.identity != a.identity)
         {
             return Err(2);
         }
-        let (id, c) = self.relay_contact(a.swarm, addr).ok_or(2u32)?;
+        let (id, c) = self.relay_contact(addr).ok_or(2u32)?;
         if c.identity == a.identity {
             return Err(2);
         }

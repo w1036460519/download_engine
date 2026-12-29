@@ -1,5 +1,5 @@
 //! 复用真实通告判定可用性。对外仅发布脱敏状态，恢复快照由任务管理器保存。
-use super::{Client, Failure, MAX_TRACKERS, Registration, Swarm, TrackerAnnounce, wire};
+use super::{Client, Failure, MAX_TRACKERS, Registration, TrackerAnnounce, wire};
 pub(super) use crate::bt::resume::wall_ms;
 use crate::bt::resume::{BtResume, PeerPool, SavedResume, Tracker, TrackerSite, TrackerSource};
 use crate::{EngineHandle, Error, TaskId, backoff::TRACKER};
@@ -63,13 +63,13 @@ pub struct UpdateResult {
     pub blocked: usize,
     /// 已通过校验，但因任务地址数达到上限而未加入的条数。
     pub exceeded: usize,
-    /// 更新后的去重地址总数，两个寻址版本共用一份。
+    /// 更新后的去重地址总数，每个地址只计一次。
     pub total: usize,
     /// 更新后生效的完成后通告开关，未指定时沿用原值。
     pub announce_after_complete: bool,
 }
 
-/// 各寻址版本共用的任务配置。只在列表末尾追加地址，避免已有站点编号变化。
+/// 任务配置。只在列表末尾追加地址，避免已有站点编号变化。
 #[derive(Clone)]
 pub(super) struct Options {
     /// 按站点编号排列，原始地址在前，手动追加的地址在后。
@@ -85,30 +85,16 @@ impl Options {
     }
 }
 
-/// 同一 URL 在不同寻址版本下分别调度，站点编号从 1 开始。
+/// 每个站点仅维护一个通告时钟。
 #[derive(Default)]
 struct Schedules {
-    // 空列表也要保留任务的寻址版本，不能从已有站点的记录反推。
-    enabled: [bool; 2],
-    rows: BTreeMap<(Swarm, usize), Arc<Mutex<TrackerAnnounce>>>,
+    rows: BTreeMap<usize, Arc<Mutex<TrackerAnnounce>>>,
 }
-
 impl Schedules {
-    fn enable(&mut self, swarms: [bool; 2], count: usize) {
-        for (slot, swarm) in [Swarm::V1, Swarm::V2].into_iter().enumerate() {
-            if swarms[slot] && !self.enabled[slot] {
-                self.enabled[slot] = true;
-                for index in 1..=count {
-                    self.get_or_create(swarm, index);
-                }
-            }
-        }
-    }
-
-    fn get_or_create(&mut self, swarm: Swarm, index: usize) -> &Arc<Mutex<TrackerAnnounce>> {
+    fn get_or_create(&mut self, index: usize) -> &Arc<Mutex<TrackerAnnounce>> {
         self.rows
-            .entry((swarm, index))
-            .or_insert_with(|| Arc::new(Mutex::new(TrackerAnnounce::unchecked(swarm))))
+            .entry(index)
+            .or_insert_with(|| Arc::new(Mutex::new(TrackerAnnounce::unchecked())))
     }
 }
 
@@ -121,7 +107,7 @@ pub(crate) struct Plan {
     // 宿主只保存站点配置与候选 Peer，每轮运行重新评估站点间隔。
     volatile_schedules: bool,
     /// 与 Tracker 一起读写同一任务的恢复快照，离线追加站点也不能覆盖 Peer 历史。
-    pub(crate) peers: Mutex<PeerPool>,
+    pub(crate) peers: std::sync::Arc<Mutex<PeerPool>>,
     /// 私有任务仅接受授权种子中的站点，拒绝外部追加地址。
     pub(super) private: bool,
     /// 追加站点时使用此客户端的访问策略。没有客户端时拒绝新增地址。
@@ -177,7 +163,6 @@ impl Plan {
         client: Option<Client>,
         initial: Vec<TrackerSite>,
         announce: Option<bool>,
-        swarms: [bool; 2],
     ) -> Result<Arc<Self>, Error> {
         let bytes = h.task_resume(id, None).await?;
         let saved = bytes
@@ -214,21 +199,18 @@ impl Plan {
         let trackers = if let Some(saved) = saved {
             // 私有任务只能使用本次受信站点签发的候选，不保留对端地址。
             if !private {
-                *plan.peers.get_mut().unwrap() = PeerPool::restore(saved.peers, swarms);
+                *plan.peers.lock().unwrap() = PeerPool::restore(saved.peers);
             }
             saved.trackers
         } else {
             Vec::new()
         };
         plan.volatile_schedules = h.network().task_scoped();
-        plan.restore(
-            if plan.volatile_schedules {
-                Vec::new()
-            } else {
-                trackers
-            },
-            swarms,
-        );
+        plan.restore(if plan.volatile_schedules {
+            Vec::new()
+        } else {
+            trackers
+        });
         // 比较原始快照，仍允许写回失效地址清理和新退避期限。
         *plan.persisted.get_mut() = bytes.map(|raw| Sha256::digest(raw).into());
         let plan = Arc::new(plan);
@@ -237,24 +219,21 @@ impl Plan {
     }
 
     /// 按站点地址和寻址版本恢复通告历史，任务列表重新排序不影响匹配。
-    fn restore(&self, sites: Vec<Tracker>, swarms: [bool; 2]) {
+    fn restore(&self, sites: Vec<Tracker>) {
         let mut history: HashMap<_, _> = sites
             .into_iter()
             .take(MAX_TRACKERS)
             .map(|site| (site.site.url, site.announces))
             .collect();
         let mut schedules = self.schedules.lock().unwrap();
-        schedules.enabled = swarms;
+
         let now = wall_ms();
         for (i, site) in self.options.borrow().sites.iter().enumerate() {
             let index = i + 1;
             let previous = history.remove(&site.url).unwrap_or_default();
-            for (slot, swarm) in [Swarm::V1, Swarm::V2].into_iter().enumerate() {
-                if !swarms[slot] {
-                    continue;
-                }
-                let schedule = schedules.get_or_create(swarm, index);
-                if let Some(mut status) = previous.iter().copied().find(|a| a.swarm == swarm) {
+            {
+                let schedule = schedules.get_or_create(index);
+                if let Some(mut status) = previous.into_iter().next() {
                     // 系统时钟回拨也不能延长失败退避。成功通告仍遵守服务端给定的时间。
                     if status.consecutive_failures > 0
                         && let Some(at) = &mut status.next_at_ms
@@ -268,23 +247,8 @@ impl Plan {
         }
     }
 
-    /// 磁链可能只携带一个哈希。绑定完成后按已验证的种子补齐另一种寻址版本。
-    pub(crate) fn promote(&self, swarms: [bool; 2]) {
-        let mut schedules = self.schedules.lock().unwrap();
-        let count = self.options.borrow().sites.len();
-        let prior = schedules.enabled;
-        schedules.enable(swarms, count);
-        if schedules.enabled != prior {
-            self.changed();
-        }
-    }
-
-    pub(super) fn schedule(&self, swarm: Swarm, index: usize) -> Arc<Mutex<TrackerAnnounce>> {
-        self.schedules
-            .lock()
-            .unwrap()
-            .get_or_create(swarm, index)
-            .clone()
+    pub(super) fn schedule(&self, index: usize) -> Arc<Mutex<TrackerAnnounce>> {
+        self.schedules.lock().unwrap().get_or_create(index).clone()
     }
 
     #[cfg(test)]
@@ -304,9 +268,12 @@ impl Plan {
     }
 
     pub(crate) fn reset_schedules(&self) {
+        for peer in self.peers.lock().unwrap().retry.values_mut() {
+            peer.timeout = Default::default();
+        }
         for row in self.schedules.lock().unwrap().rows.values() {
             let mut schedule = row.lock().unwrap();
-            *schedule = TrackerAnnounce::unchecked(schedule.swarm);
+            *schedule = TrackerAnnounce::unchecked();
         }
     }
 
@@ -330,7 +297,7 @@ impl Plan {
     /// 按当前站点列表生成快照，新增但尚未通告的站点也保留位置。
     fn resume(&self, options: &Options) -> BtResume {
         let schedules = self.schedules.lock().unwrap();
-        let installed = self.options.borrow().sites.len();
+
         let mut trackers = Vec::with_capacity(options.sites.len());
         for (i, site) in options.sites.iter().enumerate() {
             if self.volatile_schedules {
@@ -340,15 +307,13 @@ impl Plan {
                 });
                 continue;
             }
-            let mut announces = Vec::new();
-            for (slot, swarm) in [Swarm::V1, Swarm::V2].into_iter().enumerate() {
-                if let Some(row) = schedules.rows.get(&(swarm, i + 1)) {
-                    announces.push(*row.lock().unwrap());
-                } else if i >= installed && schedules.enabled[slot] {
-                    // 追加配置先落库再发布，此时新站点还没有调度记录。
-                    announces.push(TrackerAnnounce::unchecked(swarm));
-                }
-            }
+            let announces = vec![
+                schedules
+                    .rows
+                    .get(&(i + 1))
+                    .map(|row| *row.lock().unwrap())
+                    .unwrap_or_else(TrackerAnnounce::unchecked),
+            ];
             trackers.push(Tracker {
                 site: site.clone(),
                 announces,
@@ -448,16 +413,11 @@ impl Plan {
         if result.added > 0 || result.announce_after_complete != options.announce {
             options.announce = result.announce_after_complete;
             self.save(h, id, &options, &mut persisted).await?;
-            // 发布配置前一次性补齐新增行。与磁链绑定共用同一把锁，避免漏掉 Hybrid 的另一行。
             {
                 let mut schedules = self.schedules.lock().unwrap();
                 let first = result.total - result.added + 1;
-                for (slot, swarm) in [Swarm::V1, Swarm::V2].into_iter().enumerate() {
-                    if schedules.enabled[slot] {
-                        for index in first..=result.total {
-                            schedules.get_or_create(swarm, index);
-                        }
-                    }
+                for index in first..=result.total {
+                    schedules.get_or_create(index);
                 }
                 self.options.send_replace(options);
             }
@@ -545,15 +505,15 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_waits_for_both_swarms_and_reopens_for_new_sites() {
+    fn maintenance_waits_for_all_sites_and_reopens_for_new_sites() {
         let p = plan(&[]);
-        let a = p.schedule(Swarm::V1, 1);
-        let b = p.schedule(Swarm::V2, 1);
+        let a = p.schedule(1);
+        let b = p.schedule(2);
         a.lock().unwrap().state = Reachability::Available;
         assert_eq!(p.tracker_limit(), 20);
         b.lock().unwrap().state = Reachability::Timeout;
         assert_eq!(p.tracker_limit(), 1);
-        p.schedule(Swarm::V1, 2);
+        p.schedule(3);
         assert_eq!(p.tracker_limit(), 20);
     }
 
@@ -587,10 +547,7 @@ mod tests {
         let id = magnet.add(&h, dir.path(), true).await.unwrap().id();
         assert_eq!(saved_announce(&h, id).await.unwrap(), None);
         let old = plan(&[A, B]);
-        old.schedule(Swarm::V1, 2)
-            .lock()
-            .unwrap()
-            .consecutive_failures = 4;
+        old.schedule(2).lock().unwrap().consecutive_failures = 4;
         let saved = old.resume(&Options {
             sites: vec![
                 TrackerSite::manual(Url::parse(A).unwrap()),
@@ -680,7 +637,6 @@ mod tests {
             None,
             vec![TrackerSite::magnet(Url::parse(A).unwrap())],
             None,
-            [true, false],
         )
         .await
         .unwrap();
@@ -701,14 +657,8 @@ mod tests {
         assert!(!json.contains("in_flight") && !json.contains("index"));
         let record: serde_json::Value = serde_json::from_slice(&data).unwrap();
         let fields = record["trackers"][0]["announces"][0].as_object().unwrap();
-        assert_eq!(fields.len(), 5);
-        for key in [
-            "state",
-            "attempted",
-            "swarm",
-            "consecutive_failures",
-            "next_at_ms",
-        ] {
+        assert_eq!(fields.len(), 4);
+        for key in ["state", "attempted", "consecutive_failures", "next_at_ms"] {
             assert!(fields.contains_key(key));
         }
         assert_eq!(h.network().usage().recent_dials, 0);
@@ -717,117 +667,27 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_history_follows_full_url_across_reordering_and_replacement() {
-        let old = plan(&[A, B]);
-        {
-            let schedule = old.schedule(Swarm::V1, 1);
-            let mut schedule = schedule.lock().unwrap();
-            schedule.consecutive_failures = 7;
-        }
-        old.schedule(Swarm::V2, 1)
-            .lock()
-            .unwrap()
-            .consecutive_failures = 11;
-        old.schedule(Swarm::V1, 2)
-            .lock()
-            .unwrap()
-            .consecutive_failures = 25;
-
-        let saved = serde_json::to_value(old.resume(&old.options.borrow())).unwrap();
-        assert!(saved.get("keys").is_none());
-        let resume: BtResume = serde_json::from_value(saved).unwrap();
-        assert_eq!(resume.trackers.len(), 2);
-        assert_eq!(resume.trackers[1].announces.len(), 1);
-
-        let current = plan(&[C, A]);
-        current.restore(resume.trackers, [true, true]);
-        for (swarm, peers) in [(Swarm::V1, 7), (Swarm::V2, 11)] {
-            assert_eq!(
-                current
-                    .schedule(swarm, 1)
-                    .lock()
-                    .unwrap()
-                    .consecutive_failures,
-                0
-            );
-            let status = *current.schedule(swarm, 2).lock().unwrap();
-            assert_eq!((status.swarm, status.consecutive_failures), (swarm, peers));
-        }
-    }
-
-    #[test]
-    fn restore_only_shortens_failure_deadlines_and_keeps_success_deadlines() {
+    fn history_follows_url_and_bounds_failure_deadline() {
         let old = plan(&[A, B, C]);
         let start = wall_ms();
-        let long = start + 3_600_000;
-        let early = start + 10_000;
-        for (index, swarm, failures, at) in [
-            (1, Swarm::V1, 5, Some(long)),
-            (1, Swarm::V2, 0, Some(long)),
-            (2, Swarm::V1, 1, Some(early)),
-            (2, Swarm::V2, u8::MAX, Some(long)),
-            (3, Swarm::V1, 3, Some(1)),
-            (3, Swarm::V2, 3, None),
-        ] {
-            let schedule = old.schedule(swarm, index);
-            let mut schedule = schedule.lock().unwrap();
-            schedule.consecutive_failures = failures;
-            schedule.next_at_ms = at;
+        for (i, n) in [(1, 5), (2, 0), (3, 1)] {
+            let row = old.schedule(i);
+            let mut row = row.lock().unwrap();
+            row.consecutive_failures = n;
+            row.next_at_ms = Some(start + 3_600_000);
         }
-        let current = plan(&[A, B, C]);
-        let bytes = serde_json::to_vec(&old.resume(&old.options.borrow())).unwrap();
-        let saved: BtResume = serde_json::from_slice(&bytes).unwrap();
-        current.restore(saved.trackers, [true, true]);
-        let end = wall_ms();
-        let status = |swarm, index| *current.schedule(swarm, index).lock().unwrap();
-        for (swarm, index, failures, delay) in [
-            (Swarm::V1, 1, 5, 150_000),
-            (Swarm::V2, 2, u8::MAX, 1_800_000),
-        ] {
-            let s = status(swarm, index);
-            assert_eq!(s.consecutive_failures, failures);
-            assert!((start + delay..=end + delay).contains(&s.next_at_ms.unwrap()));
-        }
-        let success = status(Swarm::V2, 1);
-        assert_eq!(success.next_at_ms, Some(long));
-        assert_eq!(status(Swarm::V1, 2).next_at_ms, Some(early));
-        assert_eq!(status(Swarm::V1, 3).next_at_ms, Some(1));
-        assert_eq!(status(Swarm::V2, 3).next_at_ms, None);
+        let current = plan(&[B, A, C]);
+        current.restore(old.resume(&old.options.borrow()).trackers);
+        let rows = current.snapshot();
+        assert_eq!(rows[0].next_at_ms, Some(start + 3_600_000));
+        assert_eq!(rows[1].consecutive_failures, 5);
+        assert!((start + 150000..=wall_ms() + 150000).contains(&rows[1].next_at_ms.unwrap()));
+        assert_eq!(rows[2].consecutive_failures, 1);
     }
-
-    #[test]
-    fn verified_hybrid_promotes_the_missing_swarm_without_resetting_history() {
-        let plan = plan(&[A]);
-        plan.restore(vec![], [true, false]);
-        plan.schedule(Swarm::V1, 1)
-            .lock()
-            .unwrap()
-            .consecutive_failures = 3;
-        plan.promote([true, true]);
-        plan.promote([true, true]);
-        let statuses = plan.snapshot();
-        assert_eq!(statuses.len(), 2);
-        assert_eq!(
-            (statuses[0].swarm, statuses[0].consecutive_failures),
-            (Swarm::V1, 3)
-        );
-        assert_eq!(
-            (statuses[1].swarm, statuses[1].consecutive_failures),
-            (Swarm::V2, 0)
-        );
-    }
-
     #[test]
     fn grouped_resume_preserves_policy_and_only_restores_enabled_swarm() {
         let old = plan(&[]);
-        old.schedule(Swarm::V1, 1)
-            .lock()
-            .unwrap()
-            .consecutive_failures = 5;
-        old.schedule(Swarm::V2, 1)
-            .lock()
-            .unwrap()
-            .consecutive_failures = 9;
+        old.schedule(1).lock().unwrap().consecutive_failures = 9;
         let saved = old.resume(&Options {
             sites: vec![TrackerSite::manual(Url::parse(A).unwrap())],
             announce: false,
@@ -837,13 +697,10 @@ mod tests {
         assert!(!resume.announce_after_complete);
         assert_eq!(resume.trackers[0].site.url.as_str(), A);
         let current = plan(&[A]);
-        current.restore(resume.trackers, [false, true]);
+        current.restore(resume.trackers);
         let statuses = current.snapshot();
         assert_eq!(statuses.len(), 1);
-        assert_eq!(
-            (statuses[0].swarm, statuses[0].consecutive_failures),
-            (Swarm::V2, 9)
-        );
+        assert_eq!(statuses[0].consecutive_failures, 9);
     }
 
     #[test]
@@ -861,13 +718,13 @@ mod tests {
         for i in 0..4096 {
             let id = TaskId(1, i);
             registry.install(id, plan.clone());
-            registry.register((id, Some(Swarm::V1))).unwrap();
+            registry.register(id).unwrap();
         }
         assert_eq!(Arc::strong_count(&plan), 4097);
         for i in 0..4096 {
             let id = TaskId(1, i);
             registry.forget(id);
-            registry.remove((id, Some(Swarm::V1)));
+            registry.remove(id);
         }
         let records = registry.0.lock().unwrap();
         assert_eq!(Arc::strong_count(&plan), 1);

@@ -12,8 +12,7 @@ async fn introduce_v2(task: &Task, address: SocketAddr) -> (TcpStream, Job) {
             expected_peer: Some([3; 20]),
             ..config()
         };
-        t.connect_via(Swarm::V2, remote, cfg, Instant::now() + TIME)
-            .await
+        t.connect(remote, cfg, Instant::now() + TIME).await
     });
     let (mut s, _) = timeout(TIME, listener.accept()).await.unwrap().unwrap();
     let mut hello = [0; 68];
@@ -21,10 +20,10 @@ async fn introduce_v2(task: &Task, address: SocketAddr) -> (TcpStream, Job) {
         .await
         .unwrap()
         .unwrap();
-    let hash = task.torrent().info_hash_v2().unwrap()[..20]
+    let hash = task.torrent().identity().sha256().unwrap()[..20]
         .try_into()
         .unwrap();
-    assert_eq!(hello.as_slice(), extended(hash, THEIR));
+    assert_eq!(hello.as_slice(), advertised(hash, THEIR));
     s.write_all(&extended(hash, [3; 20])).await.unwrap();
     assert!(read(&mut s).await.windows(11).any(|w| w == b"6:ut_pexi2e"));
     assert_eq!(read(&mut s).await, [5, 0]);
@@ -34,8 +33,8 @@ async fn introduce_v2(task: &Task, address: SocketAddr) -> (TcpStream, Job) {
 
 #[tokio::test]
 async fn pure_v2_magnet_promotes_both_sessions_and_either_can_supply_the_file_alone() {
-    let tracker_source = Source::Tracker(Swarm::V2);
-    let dht_source = Source::Dht(Swarm::V2);
+    let tracker_source = Source::Tracker;
+    let dht_source = Source::Dht;
     for disabled in [tracker_source, dht_source] {
         let (a, b, c) = (
             Fixture::new().await,
@@ -43,12 +42,12 @@ async fn pure_v2_magnet_promotes_both_sessions_and_either_can_supply_the_file_al
             Fixture::new().await,
         );
         let (seed, data) = v2::dht_seed(&a).await;
-        let hash = seed.torrent().info_hash_v2().unwrap();
+        let hash = seed.torrent().identity().sha256().unwrap();
         let server = utp::bind(&a).await;
         let port = utp::bind(&b).await;
         let relay = dht::node(&c, vec![], 6100).await;
         let publisher = dht::node(&a, vec![relay.local_addr()], server.local_addr().port()).await;
-        let mut publication = publisher.session(&seed, Swarm::V2).unwrap();
+        let mut publication = publisher.session(&seed).unwrap();
         let deadline = Instant::now() + TIME;
         assert_eq!(publication.next(deadline).await.unwrap().announced, 1);
         let lookup = dht::node(&b, vec![publisher.local_addr()], port.local_addr().port()).await;
@@ -72,9 +71,9 @@ async fn pure_v2_magnet_promotes_both_sessions_and_either_can_supply_the_file_al
             ..tracker::settings()
         })
         .unwrap();
-        s.enable_tracker(&tracker, Swarm::V2).unwrap();
-        s.enable_dht(&lookup, Swarm::V2).unwrap();
-        publish(&mut s, &site, Swarm::V2, server.local_addr()).await;
+        s.enable_tracker(&tracker).unwrap();
+        s.enable_dht(&lookup).unwrap();
+        publish(&mut s, &site, server.local_addr()).await;
         assert!(matches!(
             s.next(dht_source, deadline).await,
             Ok(Report::Dht { announced: 0, .. })
@@ -99,7 +98,7 @@ async fn pure_v2_magnet_promotes_both_sessions_and_either_can_supply_the_file_al
             .await
             .unwrap();
         assert_eq!(task.id(), pending.id());
-        assert_eq!(task.torrent().info_hash_v2(), Some(hash));
+        assert_eq!(task.torrent().identity().sha256(), Some(hash));
         assert_eq!(p.connect(cfg, deadline).await, Err(BtError::Unsupported));
         let before_pex = single_peer(&s).await;
         assert_eq!(before_pex.sources(), [tracker_source, dht_source]);
@@ -168,7 +167,7 @@ async fn pure_v2_magnet_promotes_both_sessions_and_either_can_supply_the_file_al
 }
 
 #[tokio::test]
-async fn hybrid_versions_remain_independent_even_at_identical_socket_addresses() {
+async fn dual_topic_accepts_only_one_discovery_address() {
     let f = Fixture::new().await;
     let site = tracker::server().await;
     let target = tracker::server().await;
@@ -184,20 +183,14 @@ async fn hybrid_versions_remain_independent_even_at_identical_socket_addresses()
     let mut settings = tracker::settings();
     settings.peer_id = THEIR;
     assert_eq!(
-        s.enable_tracker(&Client::new(settings).unwrap(), Swarm::V1),
+        s.enable_tracker(&Client::new(settings).unwrap()),
         Err(Failure::Peer(BtError::Handshake))
     );
-    for swarm in [Swarm::V1, Swarm::V2] {
-        s.enable_tracker(&client(), swarm).unwrap();
-        publish(&mut s, &site, swarm, target.local_addr().unwrap()).await;
-    }
-    let both = s.peers().await.unwrap();
-    assert_eq!(both.len(), 2);
-    assert_eq!(both[0].swarm(), Swarm::V1);
-    assert_eq!(both[1].swarm(), Swarm::V2);
-    assert_eq!(both[0].address(), both[1].address());
+    s.enable_tracker(&client()).unwrap();
+    assert!(s.enable_tracker(&client()).is_err());
+    publish(&mut s, &site, target.local_addr().unwrap()).await;
+    let peer = single_peer(&s).await;
     assert!(s.disable(TRACKER));
-    assert!(both[0].sources().is_empty());
-    assert_eq!(single_peer(&s).await.swarm(), Swarm::V2);
+    assert!(peer.sources().is_empty());
     f.close().await;
 }

@@ -160,6 +160,20 @@ impl EngineHandle {
         .await
     }
 
+    pub(crate) async fn save_bt(
+        &self,
+        lease: &Lease,
+        blocks: std::sync::Arc<crate::storage::VerifiedBlocks>,
+    ) -> Result<(), Error> {
+        let mut writers = lease.writers().await?;
+        let unit = blocks.unit().clone();
+        self.disk_job(lease, DiskJob::WriteChunk, move |disk| {
+            blocks.save(disk, &mut writers)
+        })
+        .await?;
+        self.call(|tx| Message::Unit(lease.clone(), Box::new(unit), tx))
+            .await
+    }
     pub(crate) async fn sealed_unit(
         &self,
         lease: &Lease,

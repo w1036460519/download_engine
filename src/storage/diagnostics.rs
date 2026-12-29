@@ -11,6 +11,7 @@ use std::{
 };
 
 thread_local! {
+    static BT_SAVE: Cell<bool> = const { Cell::new(false) };
     static TASK: Cell<Option<i64>> = const { Cell::new(None) };
     static LOG: RefCell<Option<StorageLog>> = const { RefCell::new(None) };
 }
@@ -137,6 +138,30 @@ pub(super) fn sqlite(error: &rusqlite::ffi::Error) {
     .emit();
 }
 
+/// 仅批量 BT 写盘能用已校验的内存数据重新执行；其他调用保留原有错误码。
+pub(super) fn bt_save<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BT_SAVE.set(self.0)
+        }
+    }
+    let _reset = Reset(BT_SAVE.replace(true));
+    f()
+}
+fn storage_error(kind: ErrorKind) -> Error {
+    if BT_SAVE.get() {
+        match kind {
+            ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::ResourceBusy => {
+                return Error::Busy;
+            }
+            ErrorKind::TimedOut => return Error::TimedOut,
+            _ => {}
+        }
+    }
+    Error::Storage
+}
+
 /// 在错误映射到内核公共错误码前保留操作、系统错误码和失败的请求范围。
 pub trait StorageResult<T> {
     fn storage(self, op: &'static str, path: &Path) -> Result<T, Error>;
@@ -147,7 +172,7 @@ impl<T> StorageResult<T> for io::Result<T> {
     fn storage(self, op: &'static str, path: &Path) -> Result<T, Error> {
         self.map_err(|e| {
             report(op, path, &e, None, false);
-            Error::Storage
+            storage_error(e.kind())
         })
     }
 
@@ -157,7 +182,7 @@ impl<T> StorageResult<T> for io::Result<T> {
             if e.kind() == ErrorKind::UnexpectedEof {
                 Error::FileChanged
             } else {
-                Error::Storage
+                storage_error(e.kind())
             }
         })
     }
@@ -245,4 +270,25 @@ mod tests {
         assert_eq!(events[0].kind, "DiskFull");
         assert_eq!(events[0].code, Some(rusqlite::ffi::SQLITE_FULL));
     }
+}
+
+#[test]
+fn temporary_bt_errors_are_scoped_to_the_save_job() {
+    assert_eq!(
+        bt_save(|| storage_error(ErrorKind::WouldBlock)),
+        Error::Busy
+    );
+    assert_eq!(
+        bt_save(|| storage_error(ErrorKind::TimedOut)),
+        Error::TimedOut
+    );
+    assert_eq!(
+        bt_save(|| storage_error(ErrorKind::StorageFull)),
+        Error::Storage
+    );
+    assert_eq!(
+        bt_save(|| storage_error(ErrorKind::PermissionDenied)),
+        Error::Storage
+    );
+    assert_eq!(storage_error(ErrorKind::WouldBlock), Error::Storage);
 }

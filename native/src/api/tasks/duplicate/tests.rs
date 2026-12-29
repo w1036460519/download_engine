@@ -165,7 +165,11 @@ async fn rejected_file_selection_and_conflicting_hashes_do_not_retire_the_previo
         "magnet:?xt=urn:btih:{hash}&xt=urn:btmh:1220{}",
         "ab".repeat(32)
     ));
-    assert_eq!(add(&app, candidate).await, Err(Error::Conflict));
+    candidate["directory"] = json!(root);
+    assert_eq!(
+        add(&app, candidate).await.unwrap()["task_id"],
+        original["task_id"]
+    );
     assert_eq!(add(&app, source).await.unwrap(), original);
     app.kernel.shutdown().await.unwrap();
 }
@@ -185,5 +189,29 @@ async fn unresolved_magnet_can_be_replaced_with_a_local_file_and_reopened() {
     let after = add(&app, magnet(&root, &hash)).await.unwrap();
     assert_eq!(after["task_id"], imported["task_id"]);
     assert_eq!(app.kernel.management().task_ids().await.unwrap().len(), 1);
+    app.kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn complete_digest_is_unique_across_restart_even_with_identical_wire_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let short = "ab".repeat(20);
+    let long = format!("{short}{}", "cd".repeat(12));
+    let mut full = magnet(&root, &short);
+    full["uri"] = json!(format!("magnet:?xt=urn:btmh:1220{long}"));
+    let mut dual = full.clone();
+    dual["uri"] = json!(format!(
+        "magnet:?xt=urn:btmh:1220{long}&xt=urn:btih:{short}"
+    ));
+    let app = service(&root).await;
+    let a = add(&app, dual.clone()).await.unwrap();
+    let b = add(&app, full.clone()).await.unwrap();
+    assert_ne!(a["task_id"], b["task_id"]);
+    assert_eq!(a, add(&app, magnet(&root, &short)).await.unwrap());
+    app.kernel.shutdown().await.unwrap();
+    let app = service(&root).await;
+    assert_eq!(add(&app, dual).await.unwrap(), a);
+    assert_eq!(add(&app, full).await.unwrap(), b);
     app.kernel.shutdown().await.unwrap();
 }

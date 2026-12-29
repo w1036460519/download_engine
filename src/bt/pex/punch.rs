@@ -6,7 +6,7 @@ mod tests;
 mod wire;
 use super::{Core, book::Book, channel::Channel, reachable};
 use crate::{
-    bt::{Result, Swarm, Task, bt_log, session::Gate},
+    bt::{Result, Task, bt_log, session::Gate},
     network::{ConnectionId, direct::Writer},
 };
 use std::{
@@ -39,7 +39,7 @@ type Reply = std::result::Result<(), u32>;
 pub(super) struct State {
     lanes: HashMap<ConnectionId, Lane>,
     waiting: HashMap<Key, Waiting>,
-    offers: HashMap<(Swarm, SocketAddr), Arc<Invitation>>,
+    offers: HashMap<SocketAddr, Arc<Invitation>>,
 }
 
 /// 仅包含发给这个已握手邻居的有界控制队列。不能因此延长套接字寿命。
@@ -164,13 +164,10 @@ impl State {
         false
     }
 
-    pub(super) fn invitations(&mut self) -> Vec<(Swarm, SocketAddr, Arc<Invitation>)> {
+    pub(super) fn invitations(&mut self) -> Vec<(SocketAddr, Arc<Invitation>)> {
         let now = Instant::now();
         self.offers.retain(|_, v| v.available(now));
-        self.offers
-            .iter()
-            .map(|(&(s, a), v)| (s, a, v.clone()))
-            .collect()
+        self.offers.iter().map(|(&a, v)| (a, v.clone())).collect()
     }
 }
 
@@ -294,30 +291,22 @@ impl Drop for Pending {
 }
 
 impl Book {
-    fn connected(&self, swarm: Swarm, address: SocketAddr) -> bool {
-        self.live.values().any(|peer| {
-            peer.swarm == swarm && (peer.remote == address || peer.endpoint() == Some(address))
-        })
+    fn connected(&self, address: SocketAddr) -> bool {
+        self.live
+            .values()
+            .any(|peer| peer.remote == address || peer.endpoint() == Some(address))
     }
 
-    fn reporter(
-        &self,
-        swarm: Swarm,
-        address: SocketAddr,
-        advertised: bool,
-    ) -> Option<ConnectionId> {
+    fn reporter(&self, address: SocketAddr, advertised: bool) -> Option<ConnectionId> {
         self.leads
-            .get(&(swarm, address))?
+            .get(&address)?
             .reporters
             .iter()
             .copied()
             .filter(|id| {
                 self.punch.lanes.get(id).is_some_and(|lane| {
                     lane.enabled() && !lane.tx.is_closed() && lane.tx.capacity() > 0
-                }) && self
-                    .live
-                    .get(id)
-                    .is_some_and(|c| c.swarm == swarm && c.extension.is_some())
+                }) && self.live.get(id).is_some_and(|c| c.extension.is_some())
             })
             .min_by_key(|id| {
                 // 同一目标可能由多方引荐。优先选已观察到我方 UDP 地址的 µTP 邻居，
@@ -344,7 +333,7 @@ impl Book {
 /// A 只向亲自引荐过这个端点的 B 申请。同一地址的其他发现来源不能代替该授权。
 pub(in crate::bt) async fn request(
     task: &Task,
-    swarm: Swarm,
+
     address: SocketAddr,
     deadline: Instant,
     activity: Option<&crate::bt::discovery::Activity>,
@@ -356,10 +345,10 @@ pub(in crate::bt) async fn request(
     }
     let (wait, rx, offer, via_utp) = {
         let mut book = core.book.lock().unwrap();
-        if book.connected(swarm, address) || book.punch.waiting.len() >= MAX_PENDING {
+        if book.connected(address) || book.punch.waiting.len() >= MAX_PENDING {
             return None;
         }
-        let via = book.reporter(swarm, address, core.settings.port.is_some())?;
+        let via = book.reporter(address, core.settings.port.is_some())?;
         let key = (via, address);
         if book.punch.waiting.contains_key(&key) {
             return None;
@@ -418,10 +407,10 @@ pub(in crate::bt) async fn request(
     drop(wait);
     let book = core.book.lock().unwrap();
     let authorized = book.punch.supports(&offer.via)
-        && !book.connected(swarm, address)
+        && !book.connected(address)
         && book
             .leads
-            .get(&(swarm, address))
+            .get(&address)
             .is_some_and(|lead| lead.reporters.contains(&offer.via));
     match result {
         Ok(Ok(Ok(()))) if authorized && offer.available(Instant::now()) => {

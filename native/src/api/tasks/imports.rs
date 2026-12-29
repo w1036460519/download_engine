@@ -143,10 +143,13 @@ impl Service {
             .cached_metadata(magnet)
             .await?
             .ok_or(Error::Missing)?;
-        let torrent = tokio::task::spawn_blocking(move || Torrent::parse(&bytes))
-            .await
-            .map_err(|_| Error::Closed)?
-            .map_err(bt_error)?;
+        let torrent = {
+            let identity = magnet.identity();
+            tokio::task::spawn_blocking(move || Torrent::selected(&bytes, identity))
+        }
+        .await
+        .map_err(|_| Error::Closed)?
+        .map_err(bt_error)?;
         magnet.verify(&torrent).map_err(bt_error)?;
         if torrent.is_private() || !torrent.trackers().is_empty() {
             return Err(Error::Blocked);
@@ -279,10 +282,13 @@ async fn prepare_files(
     if cached != bytes {
         return Err(Error::InvalidStore);
     }
-    let meta = tokio::task::spawn_blocking(move || Torrent::parse(&bytes))
-        .await
-        .map_err(|_| Error::Closed)?
-        .map_err(bt_error)?;
+    let meta = {
+        let identity = magnet.identity();
+        tokio::task::spawn_blocking(move || Torrent::selected(&bytes, identity))
+    }
+    .await
+    .map_err(|_| Error::Closed)?
+    .map_err(bt_error)?;
     let selected = magnet.selection(&meta).map_err(bt_error)?;
     let flags = meta
         .files()

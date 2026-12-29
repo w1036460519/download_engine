@@ -5,7 +5,7 @@ use super::{
     File, Result, Torrent,
     bencode::Value,
     merkle::{Hash, Layers, padding},
-    meta::{Hashes, attributes, path_component},
+    meta::{PieceIntegrity, attributes, path_component},
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
@@ -198,11 +198,7 @@ impl Layout {
     }
 }
 
-pub(super) fn inspect(
-    info: &Value<'_>,
-    size: u32,
-    private: bool,
-) -> Result<(Layout, Option<Torrent>)> {
+pub(super) fn inspect(info: &Value<'_>, size: u32) -> Result<Layout> {
     if !size.is_power_of_two() || size < BLOCK as u32 || attributes(info)? {
         return Err(Metainfo);
     }
@@ -219,13 +215,7 @@ pub(super) fn inspect(
         roots: BTreeMap::new(),
     };
     layout.walk(info.field(b"file tree")?, &mut Vec::new())?;
-    let multi = info.get(b"files").is_some();
-    if !multi && info.get(b"pieces").is_none() && info.get(b"length").is_none() {
-        return Ok((layout, None));
-    }
-    let legacy = Torrent::parse_v1(info, size, private)?;
-    super::hybrid::validate(&legacy, &layout.files, layout.end, layout.pieces, multi)?;
-    Ok((layout, Some(legacy)))
+    Ok(layout)
 }
 
 pub(super) fn parse(
@@ -234,32 +224,20 @@ pub(super) fn parse(
     size: u32,
     private: bool,
 ) -> Result<Torrent> {
-    let (layout, legacy) = inspect(info, size, private)?;
-    let v2 = layout.index(root.field(b"piece layers")?)?;
-    if let Some(legacy) = legacy {
-        let Hashes::V1(v1) = legacy.hashes else {
-            return Err(Metainfo);
-        };
-        return Ok(Torrent {
-            files: layout.files,
-            hashes: Hashes::Hybrid { v1, v2 },
-            ..legacy
-        });
-    }
-    let swarm: Hash = Sha256::digest(info.raw).into();
-    let mut hash = [0; 20];
-    hash.copy_from_slice(&swarm[..20]);
+    let layout = inspect(info, size)?;
+    let file_tree = layout.index(root.field(b"piece layers")?)?;
+    let content_digest: Hash = Sha256::digest(info.raw).into();
     Ok(Torrent {
         import: None,
         tiered: false,
         trackers: Vec::new(),
         info: info.raw.into(),
-        hash,
-        swarm,
+        identity: super::InfoHash::Sha256(content_digest),
+        content_digest,
         files: layout.files,
         length: layout.end,
         size,
-        hashes: Hashes::V2(v2),
+        hashes: PieceIntegrity::Merkle(file_tree),
         private,
     })
 }

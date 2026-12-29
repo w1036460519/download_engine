@@ -704,14 +704,16 @@ impl Worker {
                     .await;
                 let _ = reply.send(result);
             }
-            Message::RememberMetadata(id, bytes, reply) => {
+            Message::RememberMetadata(id, identity, bytes, reply) => {
                 let result = async {
                     let task = self.engine.snapshot(id)?;
                     if task.protocol != crate::Protocol::Bt || task.deleting {
                         return Err(Error::Conflict);
                     }
-                    self.database(Change::Stable, move |db| db.remember_metadata(bytes))
-                        .await
+                    self.database(Change::Stable, move |db| {
+                        db.remember_selected(bytes, identity)
+                    })
+                    .await
                 }
                 .await;
                 let _ = reply.send(result);

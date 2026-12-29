@@ -1,33 +1,7 @@
 //! 任务号标识一次建档。BT 内容以完整 infohash 判重，不能用带目录的来源摘要代替。
-use super::{Error, Magnet, Protocol, Record, Service, Source, TaskContext, TaskId, bt_error};
+use super::{Error, Record, Service, Source, TaskContext, TaskId, bt_error};
 use download_kernel::controller::Command;
 use std::path::Path;
-
-#[derive(Clone, Copy)]
-struct Hashes {
-    v1: Option<[u8; 20]>,
-    v2: Option<[u8; 32]>,
-}
-
-impl Hashes {
-    fn magnet(magnet: &Magnet) -> Self {
-        Self {
-            v1: magnet.info_hash_v1(),
-            v2: magnet.info_hash_v2(),
-        }
-    }
-
-    // 未解析磁链可能只声明一种版本。两个版本都声明了却互相矛盾时禁止覆盖。
-    fn matches(self, other: Self) -> Result<bool, Error> {
-        let v1 = self.v1.zip(other.v1).map(|(a, b)| a == b);
-        let v2 = self.v2.zip(other.v2).map(|(a, b)| a == b);
-        match (v1, v2) {
-            (Some(true), Some(false)) | (Some(false), Some(true)) => Err(Error::Conflict),
-            (Some(true), _) | (_, Some(true)) => Ok(true),
-            _ => Ok(false),
-        }
-    }
-}
 
 impl TaskContext {
     pub(super) fn directory(&self) -> Option<&Path> {
@@ -56,49 +30,23 @@ impl Service {
         source: &TaskContext,
         preview: Option<&download_kernel::bt::Torrent>,
     ) -> Result<Option<(TaskId, TaskContext)>, Error> {
-        let hashes = match source {
-            Source::PublicMagnet { uri, .. } => Hashes::magnet(&uri.parsed),
+        let identity = match source {
+            Source::PublicMagnet { uri, .. } => uri.parsed.identity(),
             Source::ImportedTorrent(r) => {
                 let torrent = preview
                     .as_ref()
                     .filter(|t| t.preview_fingerprint() == Some(&r.fingerprint))
                     .ok_or(Error::Conflict)?;
-                Hashes {
-                    v1: torrent.info_hash_v1(),
-                    v2: torrent.info_hash_v2(),
-                }
+                torrent.identity()
             }
             _ => return Ok(None),
         };
         let m = self.kernel.management();
         let mut existing = None;
-        if let Some(id) = m.find_bt_hash(hashes.v1, hashes.v2).await? {
+        if let Some(id) = m.find_bt_hash(identity).await? {
             let previous = self.saved_context(id).await?;
             if previous.directory().is_none() {
                 return Err(Error::InvalidStore);
-            }
-            existing = Some((id, previous));
-        }
-        let bound = existing.is_some();
-
-        // 未绑定磁链尚未关联 task_metadata。只读取本机这些任务的来源，不加载所有种子。
-        for (id, view) in m.list().await? {
-            if view.task.protocol != Protocol::Bt || view.task.selected_size.is_some() {
-                continue;
-            }
-            let Some(input) = m.task_input(id).await? else {
-                continue;
-            };
-            let record: Record = serde_json::from_slice(&input).map_err(|_| Error::InvalidStore)?;
-            let previous = TaskContext::from_source(record.source)?;
-            let Source::PublicMagnet { uri, .. } = &previous else {
-                continue;
-            };
-            if !hashes.matches(Hashes::magnet(&uri.parsed))? {
-                continue;
-            }
-            if existing.is_some() {
-                return Err(Error::Conflict);
             }
             existing = Some((id, previous));
         }
@@ -113,7 +61,7 @@ impl Service {
                     Ok(meta) => {
                         uri.parsed.selection(&meta).map_err(bt_error)?;
                     }
-                    Err(Error::Missing) if !bound => {}
+                    Err(Error::Missing) if m.snapshot(*id).await?.task.selected_size.is_none() => {}
                     Err(error) => return Err(error),
                 }
             }

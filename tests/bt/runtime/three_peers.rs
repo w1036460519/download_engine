@@ -161,7 +161,7 @@ async fn three_peers(path: Path) {
         .unwrap()
         .unwrap();
     let hash = tracker::torrent(&[endpoint(&tc)], false).info_hash();
-    assert_eq!(hello.as_slice(), extended(hash, THEIR));
+    assert_eq!(hello.as_slice(), crate::peer::advertised(hash, THEIR));
     seeder.write_all(&handshake(hash, [4; 20])).await.unwrap();
     connected(&c, 2).await;
 

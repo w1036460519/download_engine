@@ -117,7 +117,7 @@ async fn exercise(change: Change) -> Result<()> {
             .exchange(&hello, true, [Some(hash), None], Encryption::default())
             .await?;
         assert_eq!(got, hello);
-        let negotiated = channel.finish(Swarm::V1);
+        let negotiated = channel.finish();
         assert_eq!(negotiated.mode, Mode::Header);
         let (mut input, _) = negotiated.split(socket.into_split().0);
         let mut first = [0; 5];

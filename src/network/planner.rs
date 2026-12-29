@@ -5,7 +5,7 @@ use tokio::time::timeout_at;
 
 enum Mode {
     Shared,
-    Exclusive,
+    Exclusive(Option<Duration>),
     CallbackAttempt,
 }
 
@@ -78,6 +78,15 @@ impl ChannelLease {
         transport: Arc<dyn Transport>,
         provider: Option<Arc<dyn RendezvousProvider>>,
     ) -> Result<ConnectionId> {
+        self.connect_with_budget(transport, provider, None).await
+    }
+    // 仅由内部独占协议传入建连及握手总预算，不扩大调用方或来源授权期限。
+    pub(super) async fn connect_with_budget(
+        &self,
+        transport: Arc<dyn Transport>,
+        provider: Option<Arc<dyn RendezvousProvider>>,
+        budget: Option<Duration>,
+    ) -> Result<ConnectionId> {
         let net = &self.slot.net;
         let exclusive = transport.exclusive();
         let timeout = net.inner.lock().unwrap().limits()?.timeout;
@@ -91,7 +100,7 @@ impl ChannelLease {
                 self,
                 provider.is_some(),
                 if exclusive {
-                    Mode::Exclusive
+                    Mode::Exclusive(budget)
                 } else {
                     Mode::Shared
                 },
@@ -299,7 +308,15 @@ impl State {
                 return Err(NetworkError::Capacity);
             }
         }
-        let deadline = deadline.min(now + limits.attempt_timeout).min(spec.expires);
+        let attempt = match mode {
+            Mode::Exclusive(Some(limit))
+                if src.protocol == Protocol::Bt && self.quotas.is_some() =>
+            {
+                limit
+            }
+            _ => limits.attempt_timeout,
+        };
+        let deadline = deadline.min(now + attempt).min(spec.expires);
         let grant = grant.cloned();
         if self.total() >= capacity {
             let ip = route
@@ -528,6 +545,7 @@ impl Attempt {
                 let elapsed = pending.started.elapsed();
                 let addr = plan.proxy.map_or(plan.route.address, |p| p.address);
                 let connection = Connection {
+                    bt: None,
                     pause: None,
                     source,
                     address: addr,

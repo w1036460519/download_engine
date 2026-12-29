@@ -25,6 +25,9 @@ pub(crate) trait Protocol: Send + Sync + 'static {
     type Data: Send;
     type Socket: Send;
     fn path(&self) -> Path;
+    fn attempt_budget(&self) -> Option<Duration> {
+        None
+    }
     /// Hybrid 任务的两种出站寻址版本分别计入候选额度。
     fn registration(&self) -> super::Registration {
         super::Registration::Standard
@@ -105,7 +108,9 @@ impl<P: Protocol> Connector<P> {
         let until = deadline.min(Instant::now() + Duration::from_millis(1100));
         let mut delay = Duration::from_millis(25);
         let result = loop {
-            let attempt = main.connect(self.clone(), None).await;
+            let attempt = main
+                .connect_with_budget(self.clone(), None, self.protocol.attempt_budget())
+                .await;
             if !matches!(attempt, Err(NetworkError::Capacity))
                 || !self.protocol.coordinated()
                 || !matches!(*self.phase.lock().unwrap(), Phase::Pending)

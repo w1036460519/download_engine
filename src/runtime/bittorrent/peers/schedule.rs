@@ -59,7 +59,7 @@ impl Schedule {
     }
 
     pub(super) fn insert(&mut self, entry: Entry) {
-        self.queues[entry.priority as usize][usize::from(entry.key.1.is_ipv6())].insert(entry);
+        self.queues[entry.priority as usize][usize::from(entry.key.is_ipv6())].insert(entry);
     }
 
     /// 只检查各队首。全部未到期时按最早截止时间唤醒，不能因等待协调而阻塞其他地址。
@@ -79,14 +79,14 @@ impl Schedule {
     }
 
     pub(super) fn discard(&mut self, entry: Entry) {
-        self.queues[entry.priority as usize][usize::from(entry.key.1.is_ipv6())].remove(&entry);
+        self.queues[entry.priority as usize][usize::from(entry.key.is_ipv6())].remove(&entry);
     }
 
     /// 只有提交拨号后才计入本轮。查询容量和丢弃过期候选都不占用机会。
     pub(super) fn dispatch(&mut self, entry: Entry, now: Instant) {
         self.discard(entry);
         let i = entry.priority as usize;
-        self.prefer[i] = Some(usize::from(entry.key.1.is_ipv4()));
+        self.prefer[i] = Some(usize::from(entry.key.is_ipv4()));
         if !self.queues.iter().enumerate().any(|(j, q)| {
             j != i
                 && q.iter()
@@ -106,12 +106,12 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::{Priority::*, *};
-    use crate::bt::Swarm;
+
     use std::time::Duration;
 
     fn entry(port: u16, at: Instant, priority: Priority) -> Entry {
         Entry {
-            key: (Swarm::V1, ([127, 0, 0, 1], port).into()),
+            key: ([127, 0, 0, 1], port).into(),
             at,
             priority,
         }
@@ -130,9 +130,9 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_secs(3);
         let mut v6 = entry(4, now, Ordinary);
-        v6.key.1 = "[::1]:4".parse().unwrap();
+        v6.key = "[::1]:4".parse().unwrap();
         let mut delayed = v6;
-        delayed.key.1.set_port(5);
+        delayed.key.set_port(5);
         delayed.at = later;
         for item in [
             entry(1, now, Ordinary),
@@ -143,10 +143,10 @@ mod tests {
         ] {
             q.insert(item);
         }
-        assert_eq!(take(&mut q, now).key.1.port(), 1);
+        assert_eq!(take(&mut q, now).key.port(), 1);
         assert_eq!(take(&mut q, now), v6);
-        assert_eq!(take(&mut q, now).key.1.port(), 2);
-        assert_eq!(take(&mut q, now).key.1.port(), 3);
+        assert_eq!(take(&mut q, now).key.port(), 2);
+        assert_eq!(take(&mut q, now).key.port(), 3);
         assert_eq!(q.first(now), Some(delayed));
         assert_eq!(take(&mut q, later), delayed);
     }
@@ -231,19 +231,18 @@ mod tests {
         let mut queue = Schedule::default();
         let start = Instant::now();
         let now = start + Duration::from_secs(2);
-        let mut other_swarm = entry(1, start, Ordinary);
-        other_swarm.key.0 = Swarm::V2;
+        let retained = entry(3, start, Ordinary);
         queue.refresh(
             [
                 entry(1, start, Ordinary),
                 entry(2, start, Ordinary),
-                other_swarm,
+                retained,
             ]
             .into_iter(),
         );
-        queue.refresh([entry(1, now, Ordinary), other_swarm].into_iter());
+        queue.refresh([entry(1, now, Ordinary), retained].into_iter());
         assert_eq!(take(&mut queue, now), entry(1, start, Ordinary));
-        assert_eq!(take(&mut queue, now), other_swarm);
+        assert_eq!(take(&mut queue, now), retained);
         assert_eq!(queue.first(now), None);
     }
 }

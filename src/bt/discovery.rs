@@ -1,6 +1,6 @@
 //! 磁链显式地址、Tracker、DHT 和 PEX 共用候选的实例、网络版本、有效期和撤销检查。
 mod session;
-use super::{BtError, Config, MagnetTask, Metadata, Swarm, Task, UtpEndpoint, connect::Route};
+use super::{BtError, Config, MagnetTask, Metadata, Task, UtpEndpoint, connect::Route};
 use crate::{EngineHandle, TaskId, controller::SourcePhase};
 use futures_util::future::join_all;
 pub(crate) use session::{ExplicitPeers, Live};
@@ -16,25 +16,25 @@ use tokio_util::sync::CancellationToken;
 /// 发现的对端进入候选集和建立实际连接前都要检查的地址策略。
 pub type PeerPolicy = crate::network::utp::AddressPolicy;
 
-/// 来源的独立开关。混合种子分别管理两套寻址版本，PEX 的引荐跟随握手版本。
+/// 来源的独立开关。所有来源共用任务选定的身份。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Source {
     /// 公开磁链的 x.pe，静态地址没有轮询周期，须通过宿主的 Peer 地址策略。
-    Explicit(Swarm),
-    Tracker(Swarm),
-    Dht(Swarm),
+    Explicit,
+    Tracker,
+    Dht,
     Pex,
 }
 
 #[derive(Clone)]
 pub(super) struct Grant {
     pub invitation: Option<Arc<super::pex::Invitation>>, // BEP 55 一次性连接通知，不能作为普通直连授权
-    pub source: Source,             // 单个会话的授权，不在不同任务和版本之间合并
-    pub remote: Option<[u8; 20]>,   // Tracker 普通列表中的预期握手标识
-    pub until: Option<Instant>,     // 只限制新拨号，显式地址随会话撤销
-    pub session: CancellationToken, // 关闭发现会话同时撤销关联连接
+    pub source: Source,                                  // 单个会话的授权，不在不同任务之间合并
+    pub remote: Option<[u8; 20]>,                        // Tracker 普通列表中的预期握手标识
+    pub until: Option<Instant>,                          // 只限制新拨号，显式地址随会话撤销
+    pub session: CancellationToken,                      // 关闭发现会话同时撤销关联连接
     pub referral: Option<CancellationToken>, // PEX 最后一个引荐方离开时撤销尚未完成的握手
-    pub allow: PeerPolicy,          // 实际拨号前复查对应来源的地址策略
+    pub allow: PeerPolicy,                   // 实际拨号前复查对应来源的地址策略
 }
 
 impl Grant {
@@ -60,8 +60,8 @@ impl Grant {
     }
 }
 
-// 同一任务、网络、阶段和寻址版本下，同一地址只能有一个候选在拨号或服务。
-type Key = (u64, bool, Swarm, SocketAddr);
+// 同一任务、网络和阶段下，同一地址只能有一个候选在拨号或服务。
+type Key = (u64, bool, SocketAddr);
 type Active = Arc<Mutex<HashSet<Key>>>;
 struct Reservation<'a>(&'a Active, Key);
 impl Drop for Reservation<'_> {
@@ -73,8 +73,8 @@ impl Drop for Reservation<'_> {
 /// 绑定任务和网络的候选快照。每条来源独立检查权限和时限，拨号后不自动扩大授权范围。
 #[derive(Clone)]
 pub struct Peer {
-    owner: Owner,        // 只允许访问原任务实例
-    swarm: Swarm,        // 不能把 v1 和 v2 的相同地址视为同一授权
+    owner: Owner, // 只允许访问原任务实例
+
     address: SocketAddr, // 仅合并完全相同的数字地址和端口
     epoch: u64,          // 旧网络上的候选禁止复用
     local: [u8; 20],     // 本机身份必须与发现时相同
@@ -87,10 +87,14 @@ pub struct Peer {
 /// 连接退出时，握手结果决定能否提前接受协调邀请，整片验证结果决定是否重置失败次数。
 #[derive(Default)]
 pub(crate) struct Activity {
+    pub timeout: std::sync::Mutex<super::adaptive::AdaptiveTimeout>,
+    pub metadata: Option<Arc<super::MetadataPool>>,
     /// 同一轮只允许尝试一次协调连接。失败后仍要遵守普通直连的退避。
     pub coordinated: std::sync::atomic::AtomicBool,
     pub(super) introduction: std::sync::Mutex<Option<crate::network::Introduction>>,
-    pub connected: std::sync::atomic::AtomicBool,
+    pub state: Arc<crate::network::PeerStatus>,
+    /// 唯一消费者为此地址的会话。只合并重新评估的机会，不承载消息和块数据。
+    pub wakeup: tokio::sync::Notify,
     pub verified: std::sync::atomic::AtomicBool,
 }
 
@@ -116,6 +120,9 @@ pub(super) struct Origin<'a> {
 }
 
 impl Origin<'_> {
+    pub(super) fn has_pex(&self) -> bool {
+        self.grants.iter().any(|g| g.source == Source::Pex)
+    }
     pub(super) fn sources(&self) -> Vec<Source> {
         self.grants.iter().map(|g| g.source).collect()
     }
@@ -146,17 +153,12 @@ impl Owner {
         Self::Magnet(Arc::new(task.clone()))
     }
 
-    pub(super) fn swarm_hash(&self, swarm: Swarm) -> Option<[u8; 20]> {
-        let (v1, v2) = match self {
-            Self::Task(t) => (t.torrent().info_hash_v1(), t.torrent().info_hash_v2()),
-            Self::Magnet(m) => (m.magnet().info_hash_v1(), m.magnet().info_hash_v2()),
-        };
-        match swarm {
-            Swarm::V1 => v1,
-            Swarm::V2 => v2.map(|h| h[..20].try_into().unwrap()),
+    pub(super) fn identity(&self) -> super::InfoHash {
+        match self {
+            Self::Task(t) => t.torrent().identity(),
+            Self::Magnet(t) => t.magnet().identity(),
         }
     }
-
     // 绑定时只提升仍在原网络、原授权期内的候选，两种发现方式遵循相同约束。
     pub(super) async fn bind(
         &mut self,
@@ -218,6 +220,13 @@ impl Owner {
 }
 
 impl Peer {
+    pub(crate) fn piece_delay(&self) -> Option<Instant> {
+        match &self.owner {
+            Owner::Task(t) => t.delayed_address(self.address),
+            Owner::Magnet(_) => None,
+        }
+    }
+
     pub(crate) fn current(&self) -> bool {
         let now = Instant::now();
         self.grants.iter().any(|g| g.available(now))
@@ -226,7 +235,7 @@ impl Peer {
     pub(crate) fn has_explicit(&self) -> bool {
         self.grants
             .iter()
-            .any(|g| matches!(g.source, Source::Explicit(_)) && g.available(Instant::now()))
+            .any(|g| matches!(g.source, Source::Explicit) && g.available(Instant::now()))
     }
 
     pub(crate) fn invited(&self) -> bool {
@@ -236,11 +245,6 @@ impl Peer {
             .any(|g| g.invitation.is_some() && g.available(now))
     }
 
-    /// 获取候选所属的寻址版本。混合任务按该版本发起握手。
-    pub fn swarm(&self) -> Swarm {
-        self.swarm
-    }
-
     /// 仅用于显示及地址筛选，私有对端的授权随此对象携带。
     pub fn address(&self) -> SocketAddr {
         self.address
@@ -248,7 +252,6 @@ impl Peer {
 
     pub(super) fn new(
         owner: Owner,
-        swarm: Swarm,
         address: SocketAddr,
         epoch: u64,
         local: [u8; 20],
@@ -256,7 +259,6 @@ impl Peer {
     ) -> Self {
         Self {
             owner,
-            swarm,
             address: match address {
                 SocketAddr::V6(v6) if v6.ip().to_ipv4_mapped().is_some() => {
                     SocketAddr::new(address.ip().to_canonical(), address.port())
@@ -275,7 +277,6 @@ impl Peer {
         (
             self.epoch,
             matches!(self.owner, Owner::Magnet(_)),
-            self.swarm,
             self.address,
         )
     }
@@ -302,7 +303,7 @@ impl Peer {
 
     fn authorize_route(
         &self,
-        mut config: Config,
+        config: Config,
         invited: bool,
     ) -> super::Result<(Config, Origin<'_>)> {
         if self.epoch != self.owner.handle().network().epoch() {
@@ -325,7 +326,7 @@ impl Peer {
             {
                 return Err(BtError::Handshake);
             }
-            config.expected_peer = config.expected_peer.or(g.remote);
+            // 未显式固定身份时，Tracker ID 仅用于过滤自身，不作为握手身份约束。
             grants.push(g);
         }
         if grants.is_empty() {
@@ -375,6 +376,22 @@ impl Peer {
         self.connect_with(Some(endpoint), config, deadline).await
     }
 
+    pub(crate) async fn resume_tcp(
+        &self,
+        handoff: Box<super::Handoff>,
+        config: Config,
+        deadline: Instant,
+    ) -> super::Result<()> {
+        let Owner::Task(task) = &self.owner else {
+            return Err(BtError::Unsupported);
+        };
+        if self.address != handoff.address {
+            return Err(BtError::Cancelled);
+        }
+        let (config, origin) = self.authorize(config)?;
+        handoff.resume(task, config, origin, deadline).await
+    }
+
     async fn connect_with(
         &self,
         utp: Option<&UtpEndpoint>,
@@ -386,7 +403,6 @@ impl Peer {
         };
         let (config, origin) = self.authorize(config)?;
         task.drive(
-            self.swarm,
             Route::Dial(self.address, utp),
             config,
             deadline,
@@ -402,21 +418,11 @@ impl Peer {
         };
         if !self.current()
             || self.epoch != task.h.network().epoch()
-            || self
-                .activity
-                .as_ref()
-                .is_some_and(|a| a.connected.load(std::sync::atomic::Ordering::Relaxed))
+            || self.activity.as_ref().is_some_and(|a| a.state.connected())
         {
             return None;
         }
-        super::pex::request(
-            task,
-            self.swarm,
-            self.address,
-            deadline,
-            self.activity.as_deref(),
-        )
-        .await
+        super::pex::request(task, self.address, deadline, self.activity.as_deref()).await
     }
 
     /// 打洞只允许一次握手。收到 CONNECT 的 C 使用一次性邀请，A 使用原候选和 B 的答复。
@@ -453,18 +459,13 @@ impl Peer {
         let round = ticket.round;
         let result = task
             .drive(
-                self.swarm,
                 Route::Punch(self.address, endpoint, ticket),
                 config,
                 deadline,
                 Some(origin),
             )
             .await;
-        if !self
-            .activity
-            .as_ref()
-            .is_some_and(|a| a.connected.load(std::sync::atomic::Ordering::Relaxed))
-        {
+        if !self.activity.as_ref().is_some_and(|a| a.state.connected()) {
             if matches!(
                 result,
                 Err(BtError::Network(crate::network::NetworkError::Capacity))
@@ -512,13 +513,12 @@ impl Peer {
         let result = tokio::select! {
             biased;
             _=origin.closed()=>Err(BtError::Cancelled),
-            result=task.fetch_at(self.address,self.swarm,config,deadline,self.epoch,utp)=>result,
+            result=task.fetch_at(self.address,config,deadline,self.epoch,utp,self.activity.as_ref())=>result,
         };
         if result.is_ok() {
             super::bt_log!(
-                "metadata.delivered task={} swarm={:?} explicit={}",
+                "metadata.delivered task={} explicit={}",
                 task.id().1,
-                self.swarm,
                 self.has_explicit()
             );
         }

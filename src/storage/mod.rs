@@ -19,7 +19,7 @@ pub use diagnostics::{StorageEvent, StorageLog, StorageResult};
 pub(crate) use layout::Manifest;
 pub use layout::{Entry, Layout, OutputKind, numbered_output};
 pub use managed::Unit;
-pub(crate) use managed::{Managed, StreamEnd, TaskWriters};
+pub(crate) use managed::{Managed, StreamEnd, TaskWriters, VerifiedBlocks};
 pub(crate) use progress::RestoredUnits;
 
 use crate::{

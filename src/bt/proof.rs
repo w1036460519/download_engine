@@ -3,8 +3,8 @@ use super::{
     BLOCK,
     BtError::{Proof, Wire},
     Result, Torrent,
+    file_tree::Tree,
     merkle::{Hash, parent, reduce},
-    v2::Tree,
     wire::{Block, frame},
 };
 
@@ -102,7 +102,7 @@ pub(super) struct Check {
 
 impl Check {
     pub fn needed(&self, meta: &Torrent, block: Block) -> Result<Option<Query>> {
-        let Some(index) = meta.v2() else {
+        let Some(index) = meta.file_tree() else {
             return Ok(None);
         };
         let file = index.file(block.index)?;

@@ -1,7 +1,7 @@
 //! 只使用临时任务库、解析器和真实调度数据结构，不创建远端或拨号。
 use super::*;
 use crate::{
-    bt::{Metadata, Swarm, discovery::Source},
+    bt::{Metadata, discovery::Source},
     controller::{Config, Slots},
     transfer::{DiskId, WindowConfig},
 };
@@ -34,7 +34,7 @@ async fn open(dir: &tempfile::TempDir) -> (EngineHandle, tokio::task::JoinHandle
 }
 
 fn magnet() -> Magnet {
-    let hash = Torrent::parse(META).unwrap().info_hash_v1().unwrap();
+    let hash = Torrent::parse(META).unwrap().identity().sha1().unwrap();
     Magnet::parse(&format!(
         "magnet:?xt=urn:btih:{}&x.pe=192.0.2.5:1&x.pe=192.0.2.5:1&x.pe=192.0.2.6:2&x.pe=192.0.2.7:3&x.pe=192.0.2.8:4",
         hex::encode(hash)
@@ -99,10 +99,12 @@ async fn cached_metadata_supports_explicit_layout_while_paused_offline_or_withou
     let dir = tempfile::tempdir().unwrap();
     let (h, worker) = open(&dir).await;
     let id = magnet().add(&h, dir.path(), true).await.unwrap().id();
-    h.remember_metadata(id, META.into()).await.unwrap();
+    h.remember_metadata(id, magnet().identity(), META.into())
+        .await
+        .unwrap();
     let mut registry = Registry::default();
     let config = Arc::new(config(Arc::new(AtomicBool::new(true))));
-    let hash = hex::encode(magnet().info_hash_v1().unwrap());
+    let hash = hex::encode(magnet().identity().sha1().unwrap());
     for (i, state) in [BtState::Paused, BtState::Offline, BtState::AwaitingLayout]
         .into_iter()
         .enumerate()
@@ -166,17 +168,17 @@ async fn invalid_cache_never_grants_locations_and_known_private_content_cannot_g
     let mut external = b"d8:announce25:https://site.example/test".to_vec();
     external.extend_from_slice(&META[1..]);
     let private = b"d4:infod6:lengthi4e4:name1:x12:piece lengthi4e6:pieces20:123456789012345678907:privatei1eee";
-    let private_hash = Torrent::parse(private).unwrap().info_hash_v1().unwrap();
+    let private_hash = Torrent::parse(private).unwrap().identity().sha1().unwrap();
     let cases = [
         ([2; 20], b"broken".as_slice()),
         ([3; 20], META),
-        (magnet().info_hash_v1().unwrap(), external.as_slice()),
+        (magnet().identity().sha1().unwrap(), external.as_slice()),
         (private_hash, private.as_slice()),
     ];
     let db = rusqlite::Connection::open(dir.path().join("kernel.db")).unwrap();
     for (hash, bytes) in cases {
         db.execute(
-            "INSERT INTO task_metadata(v1,exchange,fingerprint) VALUES(?1,?2,hex(?1))",
+            "INSERT INTO task_metadata(info_hash,exchange,fingerprint) VALUES(?1,?2,hex(?1))",
             rusqlite::params![hash, bytes],
         )
         .unwrap();
@@ -230,10 +232,9 @@ async fn explicit_only_hybrid_uses_declared_swarms_and_requires_address_authoriz
     let mut session = discovery::Session::public_magnet(&pending, LOCAL);
     let live = session.live(explicit.as_ref()).unwrap();
     let peers = live.peers(h.network().epoch(), 8);
-    assert_eq!(peers.len(), 2);
-    assert_eq!(peers[0].address(), peers[1].address());
-    assert_eq!(peers[0].sources(), [Source::Explicit(Swarm::V1)]);
-    assert_eq!(peers[1].sources(), [Source::Explicit(Swarm::V2)]);
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].sources(), [Source::Explicit]);
+
     assert_eq!(h.network().usage().recent_dials, 0);
     h.shutdown().await.unwrap();
     worker.await.unwrap();
@@ -262,7 +263,7 @@ async fn explicit_peers_share_limits_and_survive_layout_binding_but_not_revocati
         peers.iter().map(|p| p.address().port()).collect::<Vec<_>>(),
         [1, 2]
     );
-    assert_eq!(peers[0].sources(), [Source::Explicit(Swarm::V1)]);
+    assert_eq!(peers[0].sources(), [Source::Explicit]);
     allowed.store(false, Ordering::Relaxed);
     assert!(peers[0].sources().is_empty());
     assert!(live.peers(epoch, 8).is_empty());
@@ -328,7 +329,6 @@ async fn task_resume_skips_identical_writes_and_retries_failed_changes() {
                 url::Url::parse("https://tracker.example/announce").unwrap(),
             )],
             None,
-            [true, false],
         )
         .await
         .unwrap()

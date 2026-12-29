@@ -207,7 +207,7 @@ impl Sites {
             .unwrap()
             .unwrap();
         let hash = self.torrent(true).info_hash();
-        assert_eq!(hello.as_slice(), bt::extended(hash, OUR));
+        assert_eq!(hello.as_slice(), bt::advertised(hash, OUR));
         s.write_all(&bt::handshake(hash, bt::THEIR)).await.unwrap();
         bt::start(&mut s, 0x80, 0).await;
         assert_eq!(bt::read(&mut s).await, bt::request(6, 0, 0, BLOCK as u32));

@@ -100,12 +100,16 @@ async fn out_of_order_cross_file_blocks_are_projected_only_after_the_missing_hea
     let (mut s, job) = outbound(&t).await;
     start(&mut s, 0x80, 0).await;
     assert_eq!(read(&mut s).await, request(6, 0, 0, 2));
-    assert_eq!(read(&mut s).await, request(6, 0, 2, 2));
-    send(&mut s, &piece(0, 2, b"ab")).await;
-    // 首块缺失时已经补发第三个请求，未选文件的数据也应落到片内的正确位置。
-    assert_eq!(read(&mut s).await, request(6, 0, 4, 2));
-    assert_eq!(&fs::read(parts_path(&f, 0)).unwrap()[2..4], b"ab");
-    send(&mut s, &piece(0, 4, b"UV")).await;
+    let (mut other, second) = outbound(&t).await;
+    start(&mut other, 0x80, 0).await;
+    assert_eq!(read(&mut other).await, request(6, 0, 2, 2));
+    send(&mut other, &piece(0, 2, b"ab")).await;
+    assert_eq!(read(&mut other).await, request(6, 0, 4, 2));
+    assert!(!f.dir.path().join(".parts").exists());
+    send(&mut other, &piece(0, 4, b"UV")).await;
+    expect_quiet(&other).await;
+    drop(other);
+    second.await.unwrap().unwrap();
     timeout(TIME, async {
         while f.h.window_usage().bytes != 2 {
             tokio::task::yield_now().await;
@@ -113,7 +117,7 @@ async fn out_of_order_cross_file_blocks_are_projected_only_after_the_missing_hea
     })
     .await
     .unwrap();
-    assert_eq!(&fs::read(parts_path(&f, 0)).unwrap()[2..], b"abUV");
+    assert!(!f.dir.path().join(".parts").exists());
     assert!(fs::read(f.dir.path().join("c")).unwrap().is_empty());
     assert!(f.h.units(t.id()).await.unwrap().is_empty());
     send(&mut s, &piece(0, 0, b"XY")).await;
@@ -190,7 +194,7 @@ async fn private_boundary_bytes_are_hashed_but_entire_piece_is_hidden() {
         4,
     );
     let mut torrent = Torrent::preview(&data).unwrap();
-    let hash = hex::encode(torrent.info_hash_v1().unwrap());
+    let hash = hex::encode(torrent.identity().sha1().unwrap());
     torrent.confirm_preview("11".repeat(32)).unwrap();
     assert_eq!(torrent.files()[1].path, ["x", "b"]);
     let t = torrent
@@ -241,7 +245,7 @@ async fn new_layout_reuses_only_verified_crossings_and_records_them_on_restart()
         .dir
         .path()
         .join(".parts")
-        .join(hex::encode(before.info_hash_v1().unwrap()));
+        .join(hex::encode(before.identity().sha1().unwrap()));
     let old = before
         .add(
             &f.h,
@@ -255,7 +259,7 @@ async fn new_layout_reuses_only_verified_crossings_and_records_them_on_restart()
             old.id(),
             start,
             bytes,
-            download_kernel::storage::Evidence::BtV1 {
+            download_kernel::storage::Evidence::BtSha1 {
                 piece: Sha1::digest(bytes).into(),
             },
         )
@@ -336,7 +340,7 @@ async fn two_targets_of_one_torrent_use_isolated_private_pieces() {
             task.id(),
             0,
             b"XYab",
-            download_kernel::storage::Evidence::BtV1 {
+            download_kernel::storage::Evidence::BtSha1 {
                 piece: Sha1::digest(b"XYab").into(),
             },
         )

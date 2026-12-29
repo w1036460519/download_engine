@@ -157,24 +157,23 @@ fn v2_sample(data: &[u8]) -> Vec<u8> {
 #[tokio::test]
 #[ignore = "依赖 macOS arm64 参考客户端和 C++ 工具链，按 README 单独执行"]
 async fn magnet_fetch_then_transfer_against_libtorrent() {
-    use download_kernel::bt::Swarm;
     let build = tempfile::tempdir().unwrap();
     let binary = compile(build.path());
     let data = content();
-    for initial in [Swarm::V1, Swarm::V2] {
+    for initial in [false, true] {
         eprintln!("磁力互通 {initial:?}");
         let f = Fixture::new().await;
         let dir = tempfile::tempdir().unwrap();
         let meta = match initial {
-            Swarm::V1 => single(&data, BLOCK),
-            Swarm::V2 => v2_sample(&data),
+            false => single(&data, BLOCK),
+            true => v2_sample(&data),
         };
         fs::write(dir.path().join("test.torrent"), &meta).unwrap();
         fs::write(dir.path().join("x"), &data).unwrap();
         let t = Torrent::parse(&meta).unwrap();
         let xt = match initial {
-            Swarm::V1 => format!("btih:{}", hex::encode(t.info_hash_v1().unwrap())),
-            Swarm::V2 => format!("btmh:1220{}", hex::encode(t.info_hash_v2().unwrap())),
+            false => format!("btih:{}", hex::encode(t.identity().sha1().unwrap())),
+            true => format!("btmh:1220{}", hex::encode(t.identity().sha256().unwrap())),
         };
         let pending = magnet::add(&f, &format!("magnet:?xt=urn:{xt}"), false).await;
         let (mut client, port) = launch(&binary, dir.path(), 2, 0).await;
@@ -185,7 +184,7 @@ async fn magnet_fetch_then_transfer_against_libtorrent() {
         };
         let handshakes = crate::observe_handshakes();
         let fetched = pending
-            .fetch(address, initial, cfg, Instant::now() + TIME)
+            .fetch(address, cfg, Instant::now() + TIME)
             .await
             .unwrap();
         assert_eq!(fetched.metainfo(), meta);
@@ -220,18 +219,17 @@ async fn magnet_fetch_then_transfer_against_libtorrent() {
 #[tokio::test]
 #[ignore = "依赖 macOS arm64 参考客户端和 C++ 工具链，按 README 单独执行"]
 async fn libtorrent_dht_stores_announced_source_for_another_client() {
-    use download_kernel::bt::Swarm;
     use std::net::{Ipv4Addr, SocketAddrV4};
     let dir = tempfile::tempdir().unwrap();
     let binary = compile(dir.path());
-    for swarm in [Swarm::V1, Swarm::V2] {
+    for swarm in [false, true] {
         let f = Fixture::new().await;
         let (source, data) = match swarm {
-            Swarm::V1 => {
+            false => {
                 let data = content();
                 (seed(&f, &data).await, data)
             }
-            Swarm::V2 => crate::v2::dht_seed(&f).await,
+            true => crate::v2::dht_seed(&f).await,
         };
         // 每种寻址方式都从无路由、无登记的新进程开始。
         let (mut router, port) = launch_mode(&binary, dir.path(), "dht", 0).await;
@@ -239,7 +237,6 @@ async fn libtorrent_dht_stores_announced_source_for_another_client() {
             &f,
             &source,
             &data,
-            swarm,
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         )
         .await;
@@ -452,14 +449,8 @@ async fn libtorrent_utp_only_both_directions_with_mse() {
         let result = if incoming {
             task.accept_utp(&ep, cfg, deadline).await
         } else {
-            task.connect_utp(
-                &ep,
-                ([127, 0, 0, 1], port).into(),
-                download_kernel::bt::Swarm::V1,
-                cfg,
-                deadline,
-            )
-            .await
+            task.connect_utp(&ep, ([127, 0, 0, 1], port).into(), cfg, deadline)
+                .await
         };
         assert_eq!(
             result,
@@ -497,7 +488,7 @@ async fn libtorrent_pure_v2_utp_download_then_seed_on_shared_listener() {
     let mut rt = app::open(&dir).await;
     let site = tracker::server().await;
     let torrent = tracker::metainfo_with_trackers(&[tracker::endpoint(&site)], false, meta);
-    assert!(torrent.info_hash_v1().is_none());
+    assert!(torrent.identity().sha1().is_none());
     let cfg = Arc::new(BtConfig {
         connection: Config {
             expected_peer: None,

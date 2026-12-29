@@ -54,7 +54,6 @@ impl Channel {
         }
         let id = link.main.connection()?;
         let contact = Contact {
-            swarm: info.swarm,
             remote: socket.peer_addr().ok()?,
             local: socket.local_addr().ok()?,
             identity: info.peer_id,
@@ -113,7 +112,12 @@ impl Channel {
         self.core.changed.send_replace(());
     }
 
-    pub(in crate::bt) fn receive(&mut self, body: &[u8], paused: bool) -> Result<()> {
+    pub(in crate::bt) fn receive(
+        &mut self,
+        body: &[u8],
+        paused: bool,
+        trace: &mut crate::bt::diagnostics::Trace,
+    ) -> Result<()> {
         if self.core.stop.is_cancelled() {
             return Ok(());
         }
@@ -136,11 +140,24 @@ impl Channel {
                 return Ok(());
             }
         }
-        let mut delta = wire::parse(body, self.last.is_none())?;
+        let initial = self.last.is_none();
         if !early {
             self.last = Some(now);
             self.strikes = 0;
         }
+        // 外层帧已经完整读完。坏批次仍占用接收窗口，但不更新引荐表，也不打断正文。
+        let mut delta = match wire::parse(body, initial) {
+            Ok(delta) => delta,
+            Err(BtError::Wire) => {
+                trace.mark(
+                    self.core.task,
+                    crate::bt::diagnostics::Step::PexSkipped,
+                    format_args!("bytes={}", body.len()),
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let limit = if paused {
             // 混合增删批次只应用 dropped，不能在恢复后拨打暂停期间新增的节点。
             if delta.dropped.is_empty() {
@@ -165,13 +182,23 @@ impl Channel {
             delta.added.len(),
             delta.dropped.len()
         );
+        trace.emit(
+            self.core.task,
+            crate::bt::diagnostics::Step::PexReceived,
+            format_args!(
+                "added={} dropped={}",
+                delta.added.len(),
+                delta.dropped.len()
+            ),
+        );
         self.core.book.lock().unwrap().apply(self.id, delta, limit);
         self.core.changed.send_replace(());
         Ok(())
     }
 
-    pub(in crate::bt) fn sender(&self) -> Sender {
+    pub(in crate::bt) fn sender(&self, conn: u32) -> Sender {
         Sender {
+            conn,
             core: self.core.clone(),
             id: self.id,
         }
@@ -179,6 +206,7 @@ impl Channel {
 }
 
 pub(in crate::bt) struct Sender {
+    conn: u32,
     core: Arc<Core>,  // 只读连接快照，不持有 TCP 会话
     id: ConnectionId, // 当前接收者
 }
@@ -265,7 +293,20 @@ impl Sender {
                 )
                 .await;
             match result {
-                Ok(true) => sent = batch.next,
+                Ok(true) => {
+                    crate::diagnostics::bt(
+                        self.core.task,
+                        "peer_step",
+                        false,
+                        format_args!(
+                            "state=PexSent conn={} added={} dropped={}",
+                            self.conn,
+                            batch.next.difference(&sent).count(),
+                            sent.difference(&batch.next).count()
+                        ),
+                    );
+                    sent = batch.next;
+                }
                 Ok(false) if self.core.stop.is_cancelled() => break,
                 Ok(false) => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}

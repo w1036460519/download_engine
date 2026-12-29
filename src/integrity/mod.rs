@@ -16,14 +16,17 @@ pub enum Evidence {
         representation: String,
         strong_etag: String,
     },
-    BtV1 {
+    #[serde(alias = "BtV1")]
+    BtSha1 {
         piece: [u8; 20],
     },
-    BtV2 {
+    #[serde(alias = "BtV2")]
+    BtMerkle {
         root: [u8; 32],
     },
     // 管理文件按片复核。尾片的实际字节数无法单独确定其在文件树中的高度。
-    BtV2Piece {
+    #[serde(alias = "BtV2Piece")]
+    BtMerklePiece {
         root: [u8; 32], // 已验证片层中的目标摘要
         height: u32,    // 片根距 16 KiB 叶块的层数
     },
@@ -68,9 +71,9 @@ impl Evidence {
                 }
                 Ok(Protocol::Http)
             }
-            Evidence::BtV1 { .. }
-            | Evidence::BtV2 { .. }
-            | Evidence::BtV2Piece { .. }
+            Evidence::BtSha1 { .. }
+            | Evidence::BtMerkle { .. }
+            | Evidence::BtMerklePiece { .. }
             | Evidence::BtHybridPiece { .. }
             | Evidence::BtHybrid { .. } => Ok(Protocol::Bt),
             Evidence::Ed2k { .. } => Ok(Protocol::Ed2k),
@@ -89,14 +92,14 @@ pub(crate) fn magnet_key(key: &TaskKey) -> bool {
 // 按任务指纹指定断点必须具备的证据，恢复时不能由断点自行声明可降级的版本。
 #[derive(Clone, Copy)]
 pub(crate) enum ProofKind {
-    V1,
-    V2,
+    Sha1,
+    Merkle,
     Hybrid,
 }
 
 impl ProofKind {
-    pub(crate) const V1_KEY: &'static str = "bt1";
-    pub(crate) const V2_KEY: &'static str = "bt2";
+    pub(crate) const SHA1_KEY: &'static str = "bt1";
+    pub(crate) const MERKLE_KEY: &'static str = "bt2";
     pub(crate) const HYBRID_KEY: &'static str = "bt-hybrid";
 
     pub(crate) fn required(key: &TaskKey) -> Option<Self> {
@@ -112,8 +115,8 @@ impl ProofKind {
             return None;
         }
         match version {
-            Self::V1_KEY => Some(Self::V1),
-            Self::V2_KEY => Some(Self::V2),
+            Self::SHA1_KEY => Some(Self::Sha1),
+            Self::MERKLE_KEY => Some(Self::Merkle),
             Self::HYBRID_KEY => Some(Self::Hybrid),
             _ => None,
         }
@@ -122,8 +125,8 @@ impl ProofKind {
     pub(crate) fn accepts(self, proof: &Evidence) -> bool {
         matches!(
             (self, proof),
-            (Self::V1, Evidence::BtV1 { .. })
-                | (Self::V2, Evidence::BtV2Piece { .. })
+            (Self::Sha1, Evidence::BtSha1 { .. })
+                | (Self::Merkle, Evidence::BtMerklePiece { .. })
                 | (Self::Hybrid, Evidence::BtHybridPiece { .. })
         )
     }

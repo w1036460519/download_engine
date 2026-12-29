@@ -1,7 +1,8 @@
-//! BT v1、纯 v2 和混合种子下载及分享。任务持有单一布局和分片状态，各连接独立协商协议。
+//! 任务在解析入口选定唯一 InfoHash，发现、下载和恢复共用该身份。
 mod bencode;
 mod connect;
 pub(crate) use connect::accept_shared;
+pub(crate) mod adaptive;
 pub mod dht;
 pub(crate) mod diagnostics;
 pub(crate) use diagnostics::bt_log;
@@ -9,10 +10,14 @@ pub mod discovery;
 pub use crate::network::utp::Endpoint as UtpEndpoint;
 pub use discovery::{Peer, PeerPolicy};
 mod extension;
-mod hybrid;
+mod fast;
+mod identity;
+pub use identity::InfoHash;
 mod magnet;
 use crate::integrity::{BLOCK, MAX_PADDING, merkle};
+pub(crate) use magnet::MetadataPool;
 pub(crate) mod catalog;
+mod file_tree;
 mod meta;
 mod mse;
 pub mod pex;
@@ -21,10 +26,10 @@ mod proof;
 mod proof_upload;
 pub(crate) mod resume;
 mod session;
+pub(crate) use connect::Handoff;
 pub mod tracker;
 mod upload;
 mod utp;
-mod v2;
 mod wire;
 
 pub use magnet::{Magnet, MagnetTask, Metadata};
@@ -35,15 +40,6 @@ pub use pieces::Task;
 
 use crate::{Error, network::NetworkError, transfer::DiskId};
 use std::{io, time::Duration};
-
-/// 指定拨号时使用的寻址版本。混合种子的 v1 握手允许对端按 BEP 52 升级。
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub enum Swarm {
-    V1, // 发送原始 info 字典的 SHA-1
-    V2, // 发送完整 SHA-256 的前 20 字节
-}
 
 /// 连接参数由上层提供。只在调用方明确选择的地址间通信。
 #[derive(Clone, Copy)]
@@ -71,8 +67,8 @@ pub enum BtError {
     HandshakeInterrupted,  // 等待初始握手应答时连接关闭或超时
     Wire,                  // 无效消息、块范围或响应次序
     Integrity(u32),        // 整片哈希不匹配，参数是片号
-    HashConflict(u32),     // 混合种子的两套校验只有一种通过
-    Proof,                 // v2 对端提供的哈希证明未通过校验
+    HashConflict(u32),     // 历史校验证据冲突
+    Proof,                 // file_tree 对端提供的哈希证明未通过校验
     Cancelled,             // 通道或任务被撤销
     Timeout,               // 截止时间或空闲超时
     Kernel(Error),         // 任务、存储或窗口错误
@@ -96,8 +92,8 @@ impl std::fmt::Display for BtError {
             Self::HandshakeInterrupted => f.write_str("BT 握手应答中断"),
             Self::Wire => f.write_str("无效的 BT 消息"),
             Self::Integrity(index) => write!(f, "第 {index} 片校验失败"),
-            Self::HashConflict(index) => write!(f, "第 {index} 片的 v1 与 v2 校验结果不一致"),
-            Self::Proof => f.write_str("BT v2 哈希证明无效"),
+            Self::HashConflict(index) => write!(f, "第 {index} 片的历史校验证据不一致"),
+            Self::Proof => f.write_str("BT 文件树哈希证明无效"),
             Self::Cancelled => f.write_str("BT 连接已撤销"),
             Self::Timeout => f.write_str("BT 请求超时"),
             Self::Kernel(e) => e.fmt(f),

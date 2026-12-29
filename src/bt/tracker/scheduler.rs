@@ -7,6 +7,7 @@ use url::{Host, Url};
 
 /// 一次站点请求所需的独立快照。到期排序和结果合并由 session.rs 中的 Session 负责。
 pub(super) struct Request {
+    pub adaptive: Option<crate::bt::adaptive::AdaptiveTimeout>,
     /// 对外站点编号，从 1 开始。日志使用此编号以隐藏 URL 中的访问参数。
     pub index: usize,
     /// 共享会话的任务引用，用于获取网络、带宽预算和日志标识。
@@ -22,11 +23,16 @@ pub(super) struct Request {
 impl Request {
     /// 持有网络许可直到请求结束。暂停、删除或换网撤销许可时，立即放弃本轮交换。
     pub async fn run(self, lease: Discovery, message: Announce) -> Result<Response> {
-        let udp = self.owner.handle().network().task_scoped() && self.url.scheme() == "udp";
+        use crate::bt::adaptive::Operation;
+        let udp = self.url.scheme() == "udp";
         // 站点的所有地址共享总截止，DNS 和两个数据报阶段均包含在内。
-        let end = udp.then(|| tokio::time::Instant::now() + lease.limits.timeout);
+        let end = self.adaptive.map(|t| {
+            tokio::time::Instant::now()
+                + t.budget(if udp { Operation::Udp } else { Operation::Http })
+                    .min(lease.limits.timeout)
+        });
         // 撤销与回复同时就绪时优先处理撤销，避免接纳旧网络的候选。
-        let exchange = self.contact(&lease, &message, end);
+        let exchange = self.contact(&lease, &message, end.filter(|_| udp));
         tokio::select! {
             biased;
             _ = lease.cancel.cancelled() => Err(Failure::Cancelled),
@@ -67,9 +73,14 @@ impl Request {
         };
         let port = url.port_or_known_default().ok_or(Failure::Untrusted)?;
         let budget = self.owner.handle().bandwidth();
-        let timeout = lease.limits.attempt_timeout;
+        use crate::bt::adaptive::Operation;
+        let timeout = self
+            .adaptive
+            .map_or(lease.limits.attempt_timeout, |t| t.budget(Operation::Http));
+        let dns = self.adaptive.map_or(timeout, |t| t.budget(Operation::Dns));
+        let stage = self.adaptive.map(|t| t.budget(Operation::Udp) / 2);
         // DNS 查询和每个目标地址的交换分别计时，外层会话还可提前取消。
-        let addresses = tokio::time::timeout(timeout, lookup_host((host.as_str(), port)))
+        let addresses = tokio::time::timeout(dns, lookup_host((host.as_str(), port)))
             .await
             .map_err(|_| Failure::Timeout)??;
         let mut error = Failure::Untrusted;
@@ -77,9 +88,7 @@ impl Request {
             if !policy(url, Some(addr)) {
                 continue;
             }
-            if udp_end.is_some_and(|end| {
-                end.saturating_duration_since(tokio::time::Instant::now()) < udp::STAGE_TIMEOUT
-            }) {
+            if udp_end.is_some_and(|end| end <= tokio::time::Instant::now()) {
                 return Err(Failure::Timeout);
             }
             // 前面的容量检查只用于提前退出。这里才为当前地址申请拨号额度。
@@ -94,7 +103,7 @@ impl Request {
 
             let exchange = async {
                 if url.scheme() == "udp" {
-                    return udp::send(url, addr, message, &budget, &lease.cancel, udp_end)
+                    return udp::send(url, addr, message, &budget, &lease.cancel, udp_end, stage)
                         .await
                         .map(Response::Accepted);
                 }

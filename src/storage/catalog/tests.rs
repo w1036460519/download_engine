@@ -15,7 +15,7 @@ const V1: &[u8] =
     b"d4:infod6:lengthi4e4:name1:x12:piece lengthi4e6:pieces20:12345678901234567890ee";
 
 // 两片单文件，末片仅一个字节。独立生成合法片层和整个 info 字典的完整哈希。
-fn modern(hybrid: bool) -> (Vec<u8>, Hashes) {
+fn modern(hybrid: bool) -> (Vec<u8>, InfoHash) {
     let first = [7u8; 16384];
     let last = [3u8];
     let mut layers = Sha256::digest(first).to_vec();
@@ -34,9 +34,10 @@ fn modern(hybrid: bool) -> (Vec<u8>, Hashes) {
         info.extend_from_slice(&Sha1::digest(last));
     }
     info.push(b'e');
-    let hashes = Hashes {
-        v1: hybrid.then(|| Sha1::digest(&info).into()),
-        v2: Some(Sha256::digest(&info).into()),
+    let hashes = if hybrid {
+        InfoHash::Sha1(Sha1::digest(&info).into())
+    } else {
+        InfoHash::Sha256(Sha256::digest(&info).into())
     };
     let mut bytes = b"d4:info".to_vec();
     bytes.extend(info);
@@ -82,10 +83,7 @@ fn counts(db: &Database) -> (i64, i64, i64) {
 fn exchange_preserves_exact_info_and_required_piece_layers_only() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = Database::open(&database_path(&dir)).unwrap();
-    let legacy = Hashes {
-        v1: Some(Sha1::digest(&V1[7..V1.len() - 1]).into()),
-        v2: None,
-    };
+    let legacy = Torrent::parse(V1).unwrap().identity();
     for (expected, hashes) in [(V1.to_vec(), legacy), modern(false), modern(true)] {
         let raw = with_sources(
             &expected,
@@ -94,25 +92,20 @@ fn exchange_preserves_exact_info_and_required_piece_layers_only() {
         assert_eq!(Torrent::preview(&raw).unwrap().trackers().len(), 1);
         db.remember_metadata(raw.into()).unwrap();
         let stored = db.cached_metadata(hashes).unwrap().unwrap();
-        assert_eq!(&*stored, expected);
         let parsed = Torrent::parse(&stored).unwrap();
+        assert_eq!(parsed.identity(), hashes);
         assert!(parsed.trackers().is_empty());
-        assert_eq!(parsed.info_hash_v1(), hashes.v1);
-        assert_eq!(parsed.info_hash_v2(), hashes.v2);
-        if let Some(mut v2) = hashes.v2 {
-            // 前 20 个字节相同不足以命中 v2。
-            v2[31] ^= 1;
+        if let Some(mut full) = hashes.sha256() {
+            assert_eq!(&*stored, expected);
+            full[31] ^= 1;
             assert!(
-                db.cached_metadata(Hashes {
-                    v1: None,
-                    v2: Some(v2)
-                })
-                .unwrap()
-                .is_none()
+                db.cached_metadata(InfoHash::Sha256(full))
+                    .unwrap()
+                    .is_none()
             );
         }
     }
-    assert_eq!(counts(&db), (3, 0, 0));
+
     let mut malformed = V1[..V1.len() - 1].to_vec();
     malformed.extend_from_slice(b"12:piece layersdee");
     assert_eq!(
@@ -126,57 +119,34 @@ fn exchange_preserves_exact_info_and_required_piece_layers_only() {
 }
 
 #[test]
-fn hybrid_lookup_by_either_hash_never_joins_foreign_aliases_or_overwrites_first_exchange() {
+fn independent_identities_share_raw_info_without_alias_lookup() {
     let dir = tempfile::tempdir().unwrap();
-    let mut db = Database::open(&database_path(&dir)).unwrap();
-    let (bytes, hybrid) = modern(true);
-    let (other, pure) = modern(false);
-    db.remember_metadata(bytes.clone().into()).unwrap();
-    db.remember_metadata(other.clone().into()).unwrap();
-    for key in [
-        hybrid,
-        Hashes { v2: None, ..hybrid },
-        Hashes { v1: None, ..hybrid },
-    ] {
-        assert_eq!(
-            db.cached_metadata(key).unwrap().as_deref(),
-            Some(bytes.as_slice())
-        );
-    }
-    let mixed = Hashes {
-        v1: hybrid.v1,
-        v2: pure.v2,
-    };
-    assert_eq!(db.cached_metadata(mixed), Err(Error::Conflict));
-    for hashes in [
-        mixed,
-        Hashes { v1: None, ..hybrid },
-        Hashes { v2: None, ..hybrid },
-    ] {
-        let conflict = Exchange {
-            hashes,
-            bytes: V1.into(),
-        };
-        assert_eq!(store(&db.conn, &conflict), Err(Error::Conflict));
-    }
-    // 在存储边界提交相同身份、不同字节，确认命中时不会覆盖首份数据。
-    store(
-        &db.conn,
-        &Exchange {
-            hashes: hybrid,
-            bytes: V1.into(),
-        },
-    )
-    .unwrap();
-    assert_eq!(counts(&db), (2, 0, 0));
-    assert_eq!(
-        db.cached_metadata(hybrid).unwrap().as_deref(),
-        Some(bytes.as_slice())
+    let path = database_path(&dir);
+    let mut db = Database::open(&path).unwrap();
+    let (raw, short) = modern(true);
+    let full = InfoHash::Sha256(
+        hex::decode(
+            Torrent::parse(&raw)
+                .unwrap()
+                .fingerprint()
+                .split_once(':')
+                .unwrap()
+                .1,
+        )
+        .unwrap()
+        .try_into()
+        .unwrap(),
     );
-    assert_eq!(
-        db.cached_metadata(pure).unwrap().as_deref(),
-        Some(other.as_slice())
-    );
+    db.remember_metadata(raw.clone().into()).unwrap();
+    assert!(db.cached_metadata(full).unwrap().is_none());
+    db.remember_selected(raw.into(), full).unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    for hash in [short, full] {
+        let blob = db.cached_metadata(hash).unwrap().unwrap();
+        assert_eq!(Torrent::selected(&blob, hash).unwrap().identity(), hash);
+        assert!(Torrent::selected(V1, hash).is_err());
+    }
 }
 
 fn preview(bytes: &[u8], tiers: &[&[&str]]) -> (Torrent, String) {
@@ -199,7 +169,7 @@ fn failed_import_drops_pending_sources_without_publishing_or_erasing_shared_meta
     let dir = tempfile::tempdir().unwrap();
     let path = database_path(&dir);
     let mut db = Database::open(&path).unwrap();
-    let hashes = Torrent::parse(V1).unwrap().catalog_hashes();
+    let hashes = Torrent::parse(V1).unwrap().identity();
     for existing in [false, true] {
         if existing {
             db.remember_metadata(V1.into()).unwrap();
@@ -222,6 +192,7 @@ fn failed_import_drops_pending_sources_without_publishing_or_erasing_shared_meta
                     &cmd,
                     Some(*torrent.into_import().unwrap()),
                     Some(TaskInput {
+                        info_hash: None,
                         data: request.as_bytes().to_vec(),
                         policy: None,
                     }),
@@ -323,8 +294,8 @@ async fn tracker_tiers_belong_to_each_import_across_restart_and_removal() {
         Err(Error::Missing)
     ));
     let magnet = Magnet::parse(&format!(
-        "magnet:?xt=urn:btmh:1220{}",
-        hex::encode(hashes.v2.unwrap())
+        "magnet:?xt=urn:btih:{}",
+        hex::encode(hashes.as_bytes())
     ))
     .unwrap();
     for (i, (id, request, tiers)) in tasks.into_iter().enumerate() {
@@ -362,7 +333,14 @@ async fn tracker_tiers_belong_to_each_import_across_restart_and_removal() {
                 .await
                 .unwrap()
                 .as_deref(),
-            Some(bytes.as_slice())
+            Some(
+                &*Torrent::parse(&bytes)
+                    .unwrap()
+                    .into_import()
+                    .unwrap()
+                    .exchange
+                    .bytes
+            )
         );
     }
     h.shutdown().await.unwrap();
@@ -371,7 +349,14 @@ async fn tracker_tiers_belong_to_each_import_across_restart_and_removal() {
     assert_eq!(counts(&db), (1, 0, 0));
     assert_eq!(
         db.cached_metadata(hashes).unwrap().as_deref(),
-        Some(bytes.as_slice())
+        Some(
+            &*Torrent::parse(&bytes)
+                .unwrap()
+                .into_import()
+                .unwrap()
+                .exchange
+                .bytes
+        )
     );
 }
 
@@ -395,6 +380,7 @@ async fn restart_discards_unfinished_add_and_new_add_commits_source_import_and_p
             &command,
             Some(*torrent.into_import().unwrap()),
             Some(TaskInput {
+                info_hash: None,
                 data: source.to_vec(),
                 policy: Some(policy),
             }),
@@ -416,6 +402,7 @@ async fn restart_discards_unfinished_add_and_new_add_commits_source_import_and_p
             output(file.clone(), 4),
             true,
             Some(TaskInput {
+                info_hash: None,
                 data: source.to_vec(),
                 policy: Some(policy),
             }),
@@ -448,7 +435,7 @@ async fn restart_discards_unfinished_add_and_new_add_commits_source_import_and_p
     assert!(!db.conn.table_exists(None, "operations").unwrap());
     assert_eq!(counts(&db), (1, 1, 0));
     let stored = Database::bt_torrent(&db.conn, id).unwrap().unwrap();
-    assert!(stored.catalog_hashes() == Torrent::parse(V1).unwrap().catalog_hashes());
+    assert!(stored.identity() == Torrent::parse(V1).unwrap().identity());
     drop(db);
     let (h, worker) = open(&path).await;
     let manager = h.management();
@@ -478,6 +465,7 @@ async fn repeated_add_keeps_first_private_input_after_receipt_eviction() {
     let policy = crate::SharePolicy::StopOnCompletion;
     for i in 0..12 {
         let input = TaskInput {
+            info_hash: None,
             data: vec![i],
             policy: Some(if i == 0 {
                 policy
@@ -533,12 +521,21 @@ fn invalid_input_or_unwritable_source_never_commits_a_partial_add() {
     };
     for data in [Vec::new(), vec![0; 4 * 1024 * 1024 + 1]] {
         assert_eq!(
-            db.accept(&command, None, Some(TaskInput { data, policy: None })),
+            db.accept(
+                &command,
+                None,
+                Some(TaskInput {
+                    info_hash: None,
+                    data,
+                    policy: None
+                })
+            ),
             Err(Error::InvalidInput)
         );
     }
     db.conn.execute_batch("CREATE TRIGGER deny_input BEFORE UPDATE OF input ON tasks BEGIN SELECT RAISE(ABORT,'disk full'); END;").unwrap();
     let input = TaskInput {
+        info_hash: None,
         data: vec![1],
         policy: None,
     };

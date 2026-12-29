@@ -10,7 +10,7 @@ mod tests;
 mod wire;
 pub use session::{Report, Session};
 
-use super::{MagnetTask, PeerPolicy, Swarm, Task, discovery::Owner};
+use super::{MagnetTask, PeerPolicy, Task, discovery::Owner};
 use crate::{
     Bandwidth, EngineHandle,
     network::{DhtLease, Network, NetworkError},
@@ -68,7 +68,7 @@ pub enum Failure {
     Private,               // 禁止在 DHT 发现或发布私有任务
     Unsupported,           // 任务不含请求的寻址版本
     Invalid,               // 引导参数、引擎归属或本机标识无效
-    Busy,                  // 同一任务和寻址版本已有查找会话
+    Busy,                  // 同一任务已有查找会话
     Closed,                // 端口、任务或会话已结束
     NoRoute,               // 引导失败或没有节点响应查找
     Rejected,              // 对端明确拒绝或返回不适用于本次操作的内容
@@ -113,11 +113,11 @@ struct Core {
     budget: Bandwidth,
     local: Contact,
     settings: Settings,
-    table: Mutex<Table>,                              // 临界区内不进行异步操作
-    pending: Mutex<HashMap<Tid, rpc::Pending>>,       // 所有任务的有界在途事务
-    ingress: rpc::Ingress,                            // 标记接收循环因本地限速停顿的区间
-    sessions: Mutex<HashSet<(crate::TaskId, Swarm)>>, // 同一资源只驱动一轮查找
-    finished: Finished,                               // 最后一个在途引用退出后通知关闭方
+    table: Mutex<Table>,                        // 临界区内不进行异步操作
+    pending: Mutex<HashMap<Tid, rpc::Pending>>, // 所有任务的有界在途事务
+    ingress: rpc::Ingress,                      // 标记接收循环因本地限速停顿的区间
+    sessions: Mutex<HashSet<crate::TaskId>>,    // 同一资源只驱动一轮查找
+    finished: Finished,                         // 最后一个在途引用退出后通知关闭方
 }
 
 struct Finished(CancellationToken);
@@ -220,14 +220,14 @@ impl Node {
         Ok(list)
     }
 
-    /// 为已绑定的公开任务创建指定寻址版本的查找会话。私有任务在任何查找前拒绝。
-    pub fn session(&self, task: &Task, swarm: Swarm) -> Result<Session> {
-        Session::new(self.clone(), Owner::task(task), swarm)
+    /// 为已绑定的公开任务创建查找会话。私有任务在任何查找前拒绝。
+    pub fn session(&self, task: &Task) -> Result<Session> {
+        Session::new(self.clone(), Owner::task(task))
     }
 
     /// 只有确认可公开发现的磁力任务才能使用此入口。未验证元数据时只查找，不发布。
-    pub fn public_magnet(&self, pending: &MagnetTask, swarm: Swarm) -> Result<Session> {
-        Session::new(self.clone(), Owner::magnet(pending), swarm)
+    pub fn public_magnet(&self, pending: &MagnetTask) -> Result<Session> {
+        Session::new(self.clone(), Owner::magnet(pending))
     }
 
     /// 撤销该端口的全部会话并等待监听器和在途查询释放。保留任务与已落盘内容。

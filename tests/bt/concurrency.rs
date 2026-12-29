@@ -89,13 +89,14 @@ async fn two_peers_claim_distinct_pieces_both_continue_uploading_after_completio
     assert_eq!(read(&mut b).await, request(6, 1, 0, 4));
     send(&mut a, &piece(0, 0, b"abcd")).await;
     assert_eq!(read(&mut a).await, [4, 0, 0, 0, 0]);
-    assert_eq!(read(&mut a).await, [3]);
+    expect_quiet(&a).await;
     assert_eq!(read(&mut b).await, [4, 0, 0, 0, 0]);
     assert_eq!(f.h.network().usage().streams, 4);
     send(&mut b, &piece(1, 0, b"efgh")).await;
     assert_eq!(read(&mut b).await, [4, 0, 0, 0, 1]);
     assert_eq!(read(&mut b).await, [3]);
     assert_eq!(read(&mut a).await, [4, 0, 0, 0, 1]);
+    assert_eq!(read(&mut a).await, [3]);
     for peer in [&mut a, &mut b] {
         send(peer, &[2]).await;
         assert_eq!(read(peer).await, [1]);

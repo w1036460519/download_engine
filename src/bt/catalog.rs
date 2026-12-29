@@ -1,26 +1,11 @@
 //! 数据库共享原始 info 和必要的片层。外层 Tracker 只与导入它的任务关联。
-use super::{Magnet, Torrent, bencode, tracker};
+use super::{InfoHash, Torrent, bencode, tracker};
 use crate::Error;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Hashes {
-    pub v1: Option<[u8; 20]>,
-    pub v2: Option<[u8; 32]>,
-}
-
-impl From<&Magnet> for Hashes {
-    fn from(value: &Magnet) -> Self {
-        Self {
-            v1: value.info_hash_v1(),
-            v2: value.info_hash_v2(),
-        }
-    }
-}
-
 pub(crate) struct Exchange {
-    pub hashes: Hashes,
+    pub identity: InfoHash,
     pub bytes: Arc<[u8]>,
 }
 
@@ -44,10 +29,23 @@ impl Torrent {
 
     pub(super) fn parse_input(bytes: &[u8], preview: bool) -> super::Result<Self> {
         let root = bencode::decode(bytes)?;
-        let mut torrent = Self::from_root(&root)?;
+        Self::build(root, bytes, preview, None)
+    }
+    pub fn selected(bytes: &[u8], identity: super::InfoHash) -> super::Result<Self> {
+        Self::build(bencode::decode(bytes)?, bytes, false, Some(identity))
+    }
+    fn build(
+        root: bencode::Value<'_>,
+        bytes: &[u8],
+        preview: bool,
+        selected: Option<super::InfoHash>,
+    ) -> super::Result<Self> {
+        let mut torrent = Self::from_root(&root, selected)?;
         let mut raw = b"d4:info".to_vec();
         raw.extend_from_slice(&torrent.info);
-        if let Some(layers) = root.get(b"piece layers") {
+        if torrent.file_tree().is_some()
+            && let Some(layers) = root.get(b"piece layers")
+        {
             raw.extend_from_slice(b"12:piece layers");
             raw.extend_from_slice(layers.raw);
         }
@@ -69,7 +67,7 @@ impl Torrent {
         };
         torrent.import = Some(Box::new(Import {
             exchange: Exchange {
-                hashes: torrent.catalog_hashes(),
+                identity: torrent.identity(),
                 bytes: raw.into(),
             },
             preview,
@@ -98,16 +96,10 @@ impl Torrent {
         Ok(())
     }
 
-    pub(crate) fn catalog_hashes(&self) -> Hashes {
-        Hashes {
-            v1: self.info_hash_v1(),
-            v2: self.info_hash_v2(),
-        }
-    }
-
     pub(crate) fn from_catalog(exchange: Exchange, trackers: &[u8]) -> Result<Self, Error> {
-        let mut torrent = Self::decode_stored(&exchange.bytes).map_err(|_| Error::InvalidStore)?;
-        if torrent.catalog_hashes() != exchange.hashes || !torrent.trackers.is_empty() {
+        let mut torrent =
+            Self::selected(&exchange.bytes, exchange.identity).map_err(|_| Error::InvalidStore)?;
+        if !torrent.trackers.is_empty() {
             return Err(Error::InvalidStore);
         }
         let (tiered, tiers): (bool, Vec<Vec<String>>) =

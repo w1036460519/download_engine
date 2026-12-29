@@ -1,6 +1,6 @@
 //! 每个发现来源至多一个等待。其它来源到达、Peer 退出或管理查询不会重发在途通告。
 use super::{Active, Driver, Failure, Peer, Report, Session, Source};
-use crate::bt::{Magnet, PeerPolicy, Result, Swarm, bt_log, dht, discovery::Grant, tracker};
+use crate::bt::{Magnet, PeerPolicy, Result, bt_log, dht, discovery::Grant, tracker};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 use tokio::time::{Instant, sleep};
@@ -82,7 +82,7 @@ pub(crate) struct Live<'a> {
 /// 来自原始磁链的静态提示，独立于共享元数据。绑定成 Hybrid 后也不能扩大磁链声明的寻址范围。
 pub(crate) struct ExplicitPeers {
     addresses: Box<[SocketAddr]>,
-    swarms: [Option<Swarm>; 2],
+
     allow: PeerPolicy,
 }
 
@@ -90,10 +90,7 @@ impl ExplicitPeers {
     pub(crate) fn new(magnet: &Magnet, allow: PeerPolicy) -> Self {
         Self {
             addresses: magnet.peers().into(),
-            swarms: [
-                magnet.info_hash_v1().map(|_| Swarm::V1),
-                magnet.info_hash_v2().map(|_| Swarm::V2),
-            ],
+
             allow,
         }
     }
@@ -119,8 +116,8 @@ impl Session {
             self.explicit = Some(network.bt_grant());
         }
         let (epoch, session) = self.explicit.as_ref().unwrap();
-        for swarm in hints.swarms.into_iter().flatten() {
-            let source = Source::Explicit(swarm);
+        {
+            let source = Source::Explicit;
             let mut peers = Vec::new();
             for &address in &hints.addresses {
                 if !(hints.allow)(address) {
@@ -128,7 +125,6 @@ impl Session {
                 }
                 peers.push(Peer::new(
                     self.owner.clone(),
-                    swarm,
                     address,
                     *epoch,
                     self.local,
@@ -144,7 +140,7 @@ impl Session {
                 ));
             }
             bt_log!(
-                "magnet.peers task={} swarm={swarm:?} hints={} authorized={}",
+                "magnet.peers task={} hints={} authorized={}",
                 self.owner.id().1,
                 hints.addresses.len(),
                 peers.len()
@@ -178,7 +174,7 @@ impl Live<'_> {
     }
 
     pub(crate) fn has_tracker(&self) -> bool {
-        self.batches.keys().any(|s| matches!(s, Source::Tracker(_)))
+        self.batches.keys().any(|s| matches!(s, Source::Tracker))
     }
 
     pub(crate) fn peers(&self, epoch: u64, limit: usize) -> Vec<Peer> {

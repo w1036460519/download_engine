@@ -14,7 +14,7 @@ mod tracker_resume;
 mod transfer;
 use download_kernel::{
     Error, Limit, Protocol, SharePolicy,
-    bt::{Magnet, Swarm, tracker::Client},
+    bt::{Magnet, tracker::Client},
     runtime::{BtConfig, BtDht, BtSource, BtState, BtTask, Runtime},
 };
 use std::sync::Arc;
@@ -91,7 +91,7 @@ async fn offline_dispatch_rechecks_direction_when_a_seed_file_disappears() {
         id,
         0,
         b"data",
-        download_kernel::storage::Evidence::BtV1 {
+        download_kernel::storage::Evidence::BtSha1 {
             piece: Sha1::digest(b"data").into(),
         },
     )
@@ -184,7 +184,7 @@ async fn socket(listener: &TcpListener, hash: [u8; 20]) -> TcpStream {
         let (mut s, _) = listener.accept().await.unwrap();
         let mut buf = [0; 68];
         s.read_exact(&mut buf).await.unwrap();
-        assert_eq!(buf.as_slice(), extended(hash, OUR));
+        assert_eq!(buf.as_slice(), advertised(hash, OUR));
         s.write_all(&handshake(hash, THEIR)).await.unwrap();
         s
     })
@@ -468,6 +468,32 @@ async fn pasted_magnet_downloads_from_next_tracker_after_empty_announce() {
     for op in ["metadata", "layout", "peer_connected", "peer_verified"] {
         assert!(rows.iter().any(|e| e["op"] == op), "{op}: {events}");
     }
+    let conn = rows.iter().find(|e| e["op"] == "peer_verified").unwrap()["detail"]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .find(|x| x.starts_with("conn="))
+        .unwrap();
+    for stage in [
+        "Availability",
+        "Interested",
+        "Unchoke",
+        "Claim",
+        "Request",
+        "Received",
+    ] {
+        let state = format!("state={stage}");
+        let n = rows
+            .iter()
+            .filter(|e| {
+                let fields = e["detail"].as_str().unwrap();
+                e["op"] == "peer_step"
+                    && fields.split_whitespace().any(|x| x == conn)
+                    && fields.split_whitespace().any(|x| x == state)
+            })
+            .count();
+        assert_eq!(n, 1, "{stage}: {events}");
+    }
     for state in ["Empty", "Available"] {
         assert!(
             rows.iter()
@@ -680,7 +706,7 @@ async fn pure_v2_dht_only_magnet_requires_mse_and_downloads_verified_layers() {
     let listener = server().await;
     let port = listener.local_addr().unwrap().port();
     let publisher = dht::node(&f, vec![relay.local_addr()], port).await;
-    let mut upload = publisher.session(&seed, Swarm::V2).unwrap();
+    let mut upload = publisher.session(&seed).unwrap();
     assert_eq!(
         upload.next(Instant::now() + TIME).await.unwrap().announced,
         1
@@ -703,7 +729,7 @@ async fn pure_v2_dht_only_magnet_requires_mse_and_downloads_verified_layers() {
     });
     let uri = format!(
         "magnet:?xt=urn:btmh:1220{}",
-        hex::encode(seed.torrent().info_hash_v2().unwrap())
+        hex::encode(seed.torrent().identity().sha256().unwrap())
     );
     let mut task = app
         .add_bt(
@@ -730,7 +756,10 @@ async fn pure_v2_dht_only_magnet_requires_mse_and_downloads_verified_layers() {
     };
     let ((), ()) = tokio::join!(serve(), wait(&mut task, BtState::AwaitingLayout));
     let torrent = Torrent::parse(&task.metainfo().unwrap()).unwrap();
-    assert_eq!(torrent.info_hash_v2(), seed.torrent().info_hash_v2());
+    assert_eq!(
+        torrent.identity().sha256(),
+        seed.torrent().identity().sha256()
+    );
     task.bind_files(files(&dir, data.len() as u64))
         .await
         .unwrap();
@@ -822,4 +851,175 @@ async fn shared_listener_refuses_private_torrent_even_with_matching_hash_and_con
     assert!(timeout(TIME, stream.read_u8()).await.unwrap().is_err());
     let (result, ()) = tokio::join!(app.shutdown(), stopped(&site));
     result.unwrap();
+}
+
+#[tokio::test]
+async fn metadata_tcp_peer_keeps_its_bitfield_and_unchoke_across_layout() {
+    metadata_layout_case(&[5, 0x80], false).await;
+}
+#[tokio::test]
+async fn pause_releases_metadata_connection_waiting_for_layout() {
+    metadata_layout_case(&[4, 0, 0, 0, 0], true).await;
+}
+#[tokio::test]
+async fn invalid_bitfield_padding_discards_only_the_metadata_socket() {
+    metadata_layout_case(&[5, 0x81], false).await;
+}
+#[tokio::test]
+async fn metadata_fast_handoff_preserves_have_all_and_grants_without_unchoke() {
+    metadata_layout_case(&[14], false).await;
+}
+async fn metadata_layout_case(availability: &[u8], pause: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let (site, peer) = (server().await, server().await);
+    let raw = single(b"data", 4);
+    let info = &raw[7..raw.len() - 1];
+    let hash: [u8; 20] = Sha1::digest(info).into();
+    let link = format!(
+        "magnet:?xt=urn:btih:{}&tr={}",
+        hex::encode(hash),
+        endpoint(&site)
+    );
+    let mut task = app
+        .add_bt(
+            BtSource::PublicMagnet {
+                magnet: Magnet::parse(&link).unwrap(),
+                directory: dir.path().into(),
+            },
+            Arc::new(settings()),
+            false,
+        )
+        .await
+        .unwrap();
+    reply(&site, &response(&compact(peer.local_addr().unwrap()))).await;
+    let mut wire = if availability == [14] {
+        let (mut wire, _) = timeout(TIME, peer.accept()).await.unwrap().unwrap();
+        let mut hello = [0; 68];
+        wire.read_exact(&mut hello).await.unwrap();
+        assert_eq!(hello.as_slice(), advertised(hash, OUR));
+        wire.write_all(&advertised(hash, THEIR)).await.unwrap();
+        assert_eq!(read(&mut wire).await, [15]);
+        assert_eq!(&read(&mut wire).await[..2], &[20, 0]);
+        send(&mut wire, availability).await;
+        send(&mut wire, &[17, 255, 255, 255, 255]).await;
+        send(&mut wire, &[17, 0, 0, 0, 0]).await;
+        wire
+    } else {
+        let mut wire = magnet::wire::handshake_on(&peer, hash).await;
+        send(&mut wire, availability).await;
+        send(&mut wire, &[1]).await;
+        wire
+    };
+    send(&mut wire, &magnet::wire::greeting(7, info.len())).await;
+    assert_eq!(read(&mut wire).await, b"\x14\x07d8:msg_typei0e5:piecei0ee");
+    send(&mut wire, &magnet::wire::body(0, info.len(), info)).await;
+    wait(&mut task, BtState::AwaitingLayout).await;
+    if pause || availability == [5, 0x81] {
+        if pause {
+            command(&app, Command::Pause(Target::Task(task.id()))).await;
+            wait(&mut task, BtState::Paused).await;
+        }
+        assert_eq!(
+            timeout(TIME, wire.read_u8())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        command(&app, Command::Remove(task.id())).await;
+        app.shutdown().await.unwrap();
+        return;
+    }
+    assert!(
+        timeout(Duration::from_millis(60), wire.peek(&mut [0]))
+            .await
+            .is_err()
+    );
+    task.bind_files(files(&dir, 4)).await.unwrap();
+    // 仍是同一条连接。扩展握手仅更新本地元数据大小，不重复 BT 握手。
+    assert_eq!(&read(&mut wire).await[..2], &[20, 0]);
+    assert_eq!(read(&mut wire).await, [2]);
+    assert_eq!(read(&mut wire).await, request(6, 0, 0, 4));
+    send(&mut wire, &piece(0, 0, b"data")).await;
+    assert_eq!(read(&mut wire).await, [4, 0, 0, 0, 0]);
+    assert_eq!(read(&mut wire).await, [3]);
+    finished(&site).await;
+    wait(&mut task, BtState::Seeding).await;
+    assert_eq!(std::fs::read(dir.path().join("out")).unwrap(), b"data");
+    drop(wire);
+    command(&app, Command::Remove(task.id())).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_metadata_two_peers_out_of_order() {
+    shared_case(false).await;
+}
+#[tokio::test]
+async fn shared_metadata_conflict_reuses_other_peer() {
+    shared_case(true).await;
+}
+async fn shared_case(conflict: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = open(&dir).await;
+    let (site, peer) = (server().await, server().await);
+    let raw = single(&[7; 900], 1);
+    let info = &raw[7..raw.len() - 1];
+    let hash: [u8; 20] = Sha1::digest(info).into();
+    let link = format!(
+        "magnet:?xt=urn:btih:{}&tr={}",
+        hex::encode(hash),
+        endpoint(&site)
+    );
+    let mut task = app
+        .add_bt(
+            BtSource::PublicMagnet {
+                magnet: Magnet::parse(&link).unwrap(),
+                directory: dir.path().into(),
+            },
+            Arc::new({
+                let mut c = settings();
+                c.connection.expected_peer = None;
+                c
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let other = server().await;
+    let mut addresses = compact(peer.local_addr().unwrap()).to_vec();
+    addresses.extend(compact(other.local_addr().unwrap()));
+    reply(&site, &response(&addresses)).await;
+    let mut a = magnet::wire::handshake_on(&peer, hash).await;
+    send(&mut a, b"\x14\x00d1:md11:ut_metadatai7eee").await;
+    assert_eq!(read(&mut a).await, b"\x14\x07d8:msg_typei0e5:piecei0ee");
+    let (mut b, _) = timeout(TIME, other.accept()).await.unwrap().unwrap();
+    let mut hello = [0; 68];
+    b.read_exact(&mut hello).await.unwrap();
+    b.write_all(&extended(hash, [55; 20])).await.unwrap();
+    assert_eq!(&read(&mut b).await[..2], &[20, 0]);
+    send(&mut b, &magnet::wire::greeting(7, info.len())).await;
+    assert_eq!(read(&mut b).await, b"\x14\x07d8:msg_typei0e5:piecei1ee");
+    let mid = 16 * 1024;
+    send(&mut b, &magnet::wire::body(1, info.len(), &info[mid..])).await;
+    if conflict {
+        send(&mut a, &magnet::wire::body(0, 2, b"xx")).await;
+        assert_eq!(read(&mut b).await, b"\x14\x07d8:msg_typei0e5:piecei0ee");
+        assert!(
+            timeout(Duration::from_millis(40), a.peek(&mut [0]))
+                .await
+                .is_err()
+        );
+        send(&mut b, &magnet::wire::body(0, info.len(), &info[..mid])).await;
+        assert_eq!(read(&mut b).await, b"\x14\x07d8:msg_typei0e5:piecei1ee");
+        send(&mut b, &magnet::wire::body(1, info.len(), &info[mid..])).await;
+    } else {
+        send(&mut a, &magnet::wire::body(0, info.len(), &info[..mid])).await;
+    }
+    wait(&mut task, BtState::AwaitingLayout).await;
+    command(&app, Command::Remove(task.id())).await;
+    app.shutdown().await.unwrap();
 }

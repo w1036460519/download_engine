@@ -1,11 +1,15 @@
 //! 一个连接有一个有界上传队列。取消尚未发出的请求可立即退还窗口，已经开始的帧不能截断后复用。
 use super::{
-    BtError, Config, Result, Swarm, Task,
+    BtError, Config, Result, Task,
     session::{Gate, Progress},
     wire::Block,
 };
 use crate::network::{ChannelLease, direct::Writer};
-use std::{io, ops::Range};
+use std::{
+    io,
+    ops::Range,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -17,7 +21,7 @@ pub(super) struct Queue {
 
 /// 帧写出任一字节后，取消只能关闭连接。正文短写也应刷新有效进展。
 struct Sending<'a> {
-    started: bool,
+    started: AtomicBool,
     progress: &'a Progress,
 }
 
@@ -43,22 +47,33 @@ impl Queue {
             rx,
         )
     }
-    pub fn push(&mut self, block: Block, channel: &ChannelLease, gate: Gate) -> Result<()> {
+    pub fn push(
+        &mut self,
+        block: Block,
+        channel: &ChannelLease,
+        gate: Gate,
+        fast: bool,
+    ) -> Result<bool> {
         self.pending.retain(|(_, token)| !token.is_cancelled());
         if self.pending.iter().any(|(b, _)| *b == block) {
-            return Ok(());
+            return Ok(false);
         }
         let token = CancellationToken::new();
-        self.tx
-            .try_send(Job {
-                gate,
-                block,
-                channel: channel.clone(),
-                token: token.clone(),
-            })
-            .map_err(|_| BtError::Kernel(crate::Error::Busy))?;
+        match self.tx.try_send(Job {
+            gate,
+            block,
+            channel: channel.clone(),
+            token: token.clone(),
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) if fast => return Ok(false),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return Err(BtError::Kernel(crate::Error::Busy));
+            }
+            Err(_) => return Err(BtError::Cancelled),
+        }
         self.pending.push((block, token));
-        Ok(())
+        Ok(true)
     }
     pub fn cancel(&mut self, block: Option<Block>) {
         for (b, token) in &self.pending {
@@ -77,9 +92,9 @@ impl Queue {
     }
 }
 
-fn split(task: &Task, block: Block, swarm: Swarm) -> Result<(Range<u64>, Range<u64>, usize)> {
+fn split(task: &Task, block: Block) -> Result<(Range<u64>, Range<u64>, usize)> {
     let meta = task.torrent();
-    let range = block.upload_range(meta, swarm)?;
+    let range = block.range(meta)?;
     let piece = meta.span(block.index)?;
     let last = meta.files.partition_point(|f| f.span.end < piece.end);
     let file = meta.files.get(last).ok_or(BtError::Layout)?;
@@ -99,20 +114,30 @@ fn split(task: &Task, block: Block, swarm: Swarm) -> Result<(Range<u64>, Range<u
     Ok((real, anchor, zeros))
 }
 
+impl Sending<'_> {
+    fn write(&self, send: impl FnOnce(&mut bool) -> io::Result<usize>) -> io::Result<usize> {
+        let mut started = false;
+        let result = send(&mut started);
+        if started {
+            self.started.store(true, Relaxed);
+        }
+        result
+    }
+}
 impl Job {
     async fn send(
         &self,
         task: &Task,
         config: Config,
-        swarm: Swarm,
+
         writer: &Writer,
         deadline: Instant,
-        state: &mut Sending<'_>,
+        state: &Sending<'_>,
     ) -> Result<()> {
         if !task.shareable(self.block.index) {
             return Err(BtError::Wire);
         }
-        let (real, anchor, mut zeros) = split(task, self.block, swarm)?;
+        let (real, anchor, mut zeros) = split(task, self.block)?;
         let h = &task.h;
         let lease = {
             let _waiting = state.progress.local_wait();
@@ -135,7 +160,7 @@ impl Job {
                 frame.writable().await?;
                 let _tokens = state.progress.local_wait();
                 match buffer
-                    .send(|data| frame.try_write(data, &mut state.started))
+                    .send(|data| state.write(|started| frame.try_write(data, started)))
                     .await
                 {
                     Ok(0) => {}
@@ -153,7 +178,9 @@ impl Job {
             let _tokens = state.progress.local_wait();
             match lease
                 .run
-                .send_bt_padding(zeros, |data| frame.try_write(data, &mut state.started))
+                .send_bt_padding(zeros, |data| {
+                    state.write(|started| frame.try_write(data, started))
+                })
                 .await
             {
                 Ok(0) => {}
@@ -172,36 +199,53 @@ impl Job {
 pub(super) async fn serve(
     task: &Task,
     config: Config,
-    swarm: Swarm,
+
     mut rx: mpsc::Receiver<Job>,
     writer: Writer,
     clock: &super::session::Clock,
     progress: &Progress,
+    fast: bool,
 ) -> Result<()> {
     while let Some(job) = rx.recv().await {
         let deadline = clock.deadline(config.idle_timeout);
         // 暂停可能先于读循环到达，也可能在排队期间已暂停再恢复。
         if job.gate.changed() || job.gate.paused() {
+            if fast {
+                writer
+                    .control::<BtError>(&job.block.header(16), None)
+                    .await?;
+            }
             continue;
         }
         let mut gate = job.gate.clone();
-        let mut state = Sending {
-            started: false,
+        let state = Sending {
+            started: AtomicBool::new(false),
             progress,
         };
         let result = tokio::select! {
             biased;
             _ = gate.next() => Err(BtError::Cancelled),
             _ = job.channel.cancelled() => Err(BtError::Cancelled),
-            _ = job.token.cancelled() => Err(BtError::Cancelled),
-            res = job.send(task, config, swarm, &writer, deadline, &mut state) => res,
+            res = async {
+                let send=job.send(task,config,&writer,deadline,&state);
+                tokio::pin!(send);
+                tokio::select!{
+                    biased;
+                    _=job.token.cancelled()=>{
+                        // 对端取消时，已开始写出的 Fast 帧必须写完，不能再追加 Reject。
+                        // 本地暂停或上传权限撤销仍由外层立即中止。
+                        if fast && state.started.load(Relaxed) {send.await} else {Err(BtError::Cancelled)}
+                    }
+                    result=&mut send=> result,
+                }
+            } => res,
         };
         match result {
             Err(
                 BtError::Cancelled
                 | BtError::Kernel(crate::Error::Blocked | crate::Error::SharingStopped),
-            ) if !state.started => {
-                if swarm == Swarm::V2 && !job.gate.changed() {
+            ) if !state.started.load(Relaxed) => {
+                if fast || (task.torrent().file_tree().is_some() && !job.gate.changed()) {
                     writer
                         .control::<BtError>(&job.block.header(16), None)
                         .await?;
@@ -209,7 +253,14 @@ pub(super) async fn serve(
                 continue;
             }
             Ok(()) => {}
-            Err(BtError::Kernel(crate::Error::Paused | crate::Error::Stale)) if !state.started => {
+            Err(BtError::Kernel(crate::Error::Paused | crate::Error::Stale))
+                if !state.started.load(Relaxed) =>
+            {
+                if fast {
+                    writer
+                        .control::<BtError>(&job.block.header(16), None)
+                        .await?;
+                }
                 continue;
             }
             other => other?,

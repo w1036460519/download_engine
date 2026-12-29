@@ -13,6 +13,7 @@ CREATE TABLE tasks (
     state BLOB NOT NULL,
     input BLOB CHECK(length(input) BETWEEN 1 AND 4194304),
     request TEXT UNIQUE,
+    info_hash BLOB UNIQUE CHECK(info_hash IS NULL OR length(info_hash) IN (20,32)),
     metadata_id INTEGER REFERENCES task_metadata(id),
     trackers BLOB,
     root TEXT UNIQUE,
@@ -40,14 +41,13 @@ CREATE TABLE task_metadata (
     id INTEGER PRIMARY KEY,
     task INTEGER UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
     fingerprint TEXT UNIQUE,
-    v1 BLOB UNIQUE CHECK(v1 IS NULL OR length(v1)=20),
-    v2 BLOB UNIQUE CHECK(v2 IS NULL OR length(v2)=32),
+    info_hash BLOB UNIQUE CHECK(info_hash IS NULL OR length(info_hash) IN (20,32)),
     exchange BLOB CHECK(length(exchange) BETWEEN 1 AND 16777216),
     hashes BLOB CHECK(length(hashes) BETWEEN 32 AND 1048560 AND length(hashes) % 16 = 0),
     CHECK ((task IS NULL AND hashes IS NULL AND fingerprint IS NOT NULL AND exchange IS NOT NULL
-            AND (v1 IS NOT NULL OR v2 IS NOT NULL))
+            AND info_hash IS NOT NULL)
         OR (task IS NOT NULL AND hashes IS NOT NULL AND fingerprint IS NULL
-            AND v1 IS NULL AND v2 IS NULL AND exchange IS NULL))
+            AND info_hash IS NULL AND exchange IS NULL))
 ) STRICT;
 
 -- 三类数据各自更新，避免高频进度刷新重写其他协议状态。

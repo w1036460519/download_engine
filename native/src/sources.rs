@@ -2,7 +2,7 @@
 use crate::config::{Settings, allowed, policy};
 use download_kernel::{
     Error,
-    bt::{self, Torrent, dht, pex, tracker},
+    bt::{self, Torrent, dht, tracker},
     ed2k::{self, kad, server},
     runtime::{BtConfig, BtDht, BtUtp, Ed2kConfig, Ed2kKad, Ed2kServer},
     storage::Entry,
@@ -122,7 +122,7 @@ impl Sources {
                 peer.clone(),
             );
             let utp = Arc::new(if s.bt_inbound {
-                utp.prefer_port(port).accept_holepunches()
+                utp.prefer_port(port)
             } else {
                 utp
             });
@@ -148,13 +148,7 @@ impl Sources {
                             },
                         ))
                     }),
-                    pex: (!private).then(|| pex::Settings {
-                        peer_id,
-                        // 只在用户开启入站后声明监听端口。运行时还会核对 UDP 绑定结果。
-                        port: s.bt_inbound.then_some(port),
-                        peer: peer.clone(),
-                        forward: Arc::new(|_, _| false),
-                    }),
+                    pex: None,
                     utp: Some(utp.clone()),
                     session_timeout: SESSION,
                 })
@@ -244,4 +238,26 @@ pub fn entries(meta: &Torrent, outputs: Vec<Option<PathBuf>>) -> Result<Vec<Entr
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_bt_uses_direct_transports_without_pex() {
+        let dir = tempfile::tempdir().unwrap();
+        for inbound in [false, true] {
+            let config = serde_json::json!({
+                "client_id": "bt-test", "document_path": dir.path(),
+                "bt_port": 51413, "bt_inbound": inbound,
+            });
+            let settings = Settings::local(config.to_string().as_bytes()).unwrap();
+            let sources = Sources::new(&settings).unwrap();
+            for cfg in [sources.public.unwrap(), sources.private.unwrap()] {
+                assert!(cfg.pex.is_none());
+                assert!(cfg.tracker.is_some() && cfg.utp.is_some());
+            }
+        }
+    }
 }

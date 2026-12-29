@@ -1,5 +1,5 @@
 //! 按连接记录真实邻居和引荐关系。引荐列表与已验证的邻居分开，永远不直接转发引荐。
-use super::{Settings, Swarm, reachable, wire::Delta};
+use super::{Settings, reachable, wire::Delta};
 use crate::network::ConnectionId;
 use std::{
     collections::{HashMap, HashSet},
@@ -9,7 +9,6 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy)]
 pub(super) struct Contact {
-    pub swarm: Swarm,          // 握手最终协商的寻址版本
     pub remote: SocketAddr,    // 套接字实际对端
     pub local: SocketAddr,     // 本机接口与端口，用于排除自连接
     pub identity: [u8; 20],    // 仅用于避免向同一对端回送地址
@@ -51,7 +50,7 @@ pub(super) struct Outbound {
 pub(super) struct Book {
     pub live: HashMap<ConnectionId, Contact>, // 完成握手且尚未退出的连接
     pub(super) punch: super::punch::State,
-    pub(super) leads: HashMap<(Swarm, SocketAddr), Lead>, // 已筛选且未撤回的地址
+    pub(super) leads: HashMap<SocketAddr, Lead>, // 已筛选且未撤回的地址
 }
 
 impl Book {
@@ -71,10 +70,10 @@ impl Book {
         let Some(sender) = self.live.get(&id).copied() else {
             return;
         };
-        let swarm = sender.swarm;
+
         for addr in delta.dropped {
             self.punch.withdraw(id, Some(addr));
-            let key = (swarm, addr);
+            let key = addr;
             if let Some(lead) = self.leads.get_mut(&key) {
                 lead.reporters.remove(&id);
                 if lead.reporters.is_empty() {
@@ -102,14 +101,10 @@ impl Book {
             {
                 continue;
             }
-            let key = (swarm, addr);
+            let key = addr;
             if !self.leads.contains_key(&key)
                 && (self.leads.len() >= limit
-                    || !addr.ip().is_loopback()
-                        && self
-                            .leads
-                            .keys()
-                            .any(|(s, a)| *s == swarm && a.ip() == addr.ip()))
+                    || !addr.ip().is_loopback() && self.leads.keys().any(|a| a.ip() == addr.ip()))
             {
                 continue;
             }
@@ -123,24 +118,19 @@ impl Book {
         }
     }
 
-    pub fn candidates(&self) -> Vec<(Swarm, SocketAddr, CancellationToken)> {
+    pub fn candidates(&self) -> Vec<(SocketAddr, CancellationToken)> {
         let active: HashSet<_> = self
             .live
             .values()
-            .flat_map(|c| {
-                [c.endpoint(), c.observed()]
-                    .into_iter()
-                    .flatten()
-                    .map(|addr| (c.swarm, addr))
-            })
+            .flat_map(|c| [c.endpoint(), c.observed()].into_iter().flatten())
             .collect();
         let mut result: Vec<_> = self
             .leads
             .iter()
             .filter(|(key, _)| !active.contains(key))
-            .map(|(&(swarm, address), lead)| (swarm, address, lead.grant.clone()))
+            .map(|(&address, lead)| (address, lead.grant.clone()))
             .collect();
-        result.sort_unstable_by_key(|(swarm, address, _)| (*swarm == Swarm::V2, *address));
+        result.sort_unstable_by_key(|(address, _)| *address);
         result
     }
 
@@ -149,7 +139,7 @@ impl Book {
         let extension = to.extension?;
         let mut list = Vec::new();
         for (peer_id, peer) in &self.live {
-            if peer.swarm != to.swarm || peer.identity == to.identity {
+            if peer.identity == to.identity {
                 continue;
             }
             // 协调时 B 必须能按同一 UDP 映射反查 C，不能改用握手里不同的 TCP 端口。

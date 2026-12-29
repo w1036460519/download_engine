@@ -16,21 +16,21 @@ fn accept(listener: Arc<TcpListener>, task: Task, id: [u8; 20], remote: [u8; 20]
             .await
     })
 }
-async fn transfer(version: Swarm) {
+async fn transfer(version: bool) {
     let server = Fixture::new().await;
     let middle = Fixture::new().await;
     let client = Fixture::new().await;
     let (source, data) = match version {
-        Swarm::V1 => {
+        false => {
             let data = mse::content();
             (mse::seed(&server, &data).await, data)
         }
-        Swarm::V2 => v2::dht_seed(&server).await,
+        true => v2::dht_seed(&server).await,
     };
-    async fn attach(f: &Fixture, version: Swarm, data: &[u8]) -> Task {
+    async fn attach(f: &Fixture, version: bool, data: &[u8]) -> Task {
         match version {
-            Swarm::V1 => f.task(data, 16384).await,
-            Swarm::V2 => v2::discovery_task(f).await,
+            false => f.task(data, 16384).await,
+            true => v2::discovery_task(f).await,
         }
     }
     let relay = attach(&middle, version, &data).await;
@@ -81,7 +81,7 @@ async fn transfer(version: Swarm) {
     });
     let peer = candidates(&mut exchange, 1).await.pop().unwrap();
     assert_eq!(peer.address(), endpoint);
-    assert_eq!(peer.swarm(), version);
+
     assert_eq!(handshakes("Rc4"), (2, 2));
     let second = accept(seeds, source, OUR, THEIR);
     peer.connect(encrypted(THEIR, OUR), Instant::now() + TIME)
@@ -112,9 +112,9 @@ async fn transfer(version: Swarm) {
 
 #[tokio::test]
 async fn v1_mse_download_from_exchanged_endpoint() {
-    transfer(Swarm::V1).await;
+    transfer(false).await;
 }
 #[tokio::test]
 async fn v2_mse_download_from_exchanged_endpoint() {
-    transfer(Swarm::V2).await;
+    transfer(true).await;
 }

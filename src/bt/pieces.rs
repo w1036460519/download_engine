@@ -1,4 +1,4 @@
-//! 同一内核内的相同任务共用选片状态。一个对端独占整片，块请求仍逐次申请共享资源。
+//! 同一内核内的相同任务共用选片状态。按块领取，整片校验通过后才允许写盘。
 use super::{
     BtError, Result, Torrent,
     wire::{Bits, Block},
@@ -21,7 +21,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch},
+    sync::watch,
     time::{Duration, Instant},
 };
 
@@ -49,10 +49,11 @@ struct Shared {
     pex: super::pex::Slot, // 同一任务只允许一个公开交换范围
     meta: Torrent,
     proof_cache: tokio::sync::Mutex<Option<super::merkle::Layers>>, // 所有对端共用最近一片的已认证哈希
-    // 改选和完成提交都按 map → pieces 的顺序加锁。片锁只尝试获取，不阻塞其他连接。
+    // 改选和完成提交都按 map → pieces 的顺序加锁。片锁只保护内存状态，禁止持锁等待 I/O。
     map: Mutex<PieceMap>,
-    pieces: Mutex<HashMap<u32, Arc<AsyncMutex<Piece>>>>,
-    changes: watch::Sender<()>,
+    pieces: Mutex<HashMap<u32, Arc<Mutex<Piece>>>>,
+    sources: Mutex<Sources>,
+    changes: watch::Sender<Option<BtError>>,
 }
 
 /// 持有任务及当前引擎的引用。每个 TCP 会话使用一个克隆，关闭引擎前释放所有会话。
@@ -115,7 +116,7 @@ impl Install {
 
 impl Torrent {
     /// 按种子文件顺序绑定已授权的存储条目，返回新建或恢复的任务。调用方显式指定每个绝对路径。
-    /// 纯 v2 和混合种子仅映射真实文件，空隙由内核自动补入。混合种子的 v1 哈希包含声明的填充。
+    /// 文件列表保留显式填充，文件树的对齐空隙由内核自动补入。
     /// 未选文件用 Skip 保留逻辑位置，跨文件整片由存储层统一管理。长度、填充类型或重复添加时的授权不一致都会拒绝。
     pub async fn add(self, h: &EngineHandle, entries: Vec<Entry>, paused: bool) -> Result<Task> {
         self.add_with_input(h, entries, paused, None).await
@@ -141,12 +142,11 @@ impl Torrent {
     }
 
     pub(crate) fn fingerprint(&self) -> String {
-        let version = match &self.hashes {
-            super::meta::Hashes::V1(_) => ProofKind::V1_KEY,
-            super::meta::Hashes::V2(_) => ProofKind::V2_KEY,
-            super::meta::Hashes::Hybrid { .. } => ProofKind::HYBRID_KEY,
+        let prefix = match &self.hashes {
+            super::meta::PieceIntegrity::Sha1(_) => ProofKind::SHA1_KEY,
+            super::meta::PieceIntegrity::Merkle(_) => ProofKind::MERKLE_KEY,
         };
-        format!("{version}:{}", hex::encode(self.swarm))
+        format!("{prefix}:{}", hex::encode(self.content_digest))
     }
 
     pub(crate) fn creation_layout(&self, entries: Vec<Entry>) -> Result<(TaskKey, Layout)> {
@@ -206,7 +206,8 @@ impl Torrent {
             proof_cache: Default::default(),
             map: Mutex::new(map),
             pieces: Default::default(),
-            changes: watch::channel(()).0,
+            sources: Default::default(),
+            changes: watch::channel(None).0,
         });
         let task = Task {
             h: h.for_task(id),
@@ -271,7 +272,7 @@ impl Task {
                 self.shared.pieces.lock().unwrap().remove(&index);
             }
         }
-        self.shared.changes.send_replace(());
+        self.shared.changes.send_modify(|_| {});
         Ok(())
     }
 
@@ -313,7 +314,7 @@ impl Task {
     pub(super) fn left(&self) -> u64 {
         self.shared.map.lock().unwrap().left
     }
-    pub(super) fn changes(&self) -> watch::Receiver<()> {
+    pub(crate) fn changes(&self) -> watch::Receiver<Option<BtError>> {
         self.shared.changes.subscribe()
     }
     pub(super) fn publication_count(&self) -> usize {
@@ -333,51 +334,174 @@ impl Task {
             return false;
         };
         b.is_verified(index as usize)
-            && segments(meta, &b.files, span).all(|s| s.selected && b.files[s.file_index].share)
+            && segments(meta, span).all(|s| {
+                let f = b.files[s.file_index as usize];
+                f.selected && f.share
+            })
     }
-    pub(super) fn interested(&self, remote: &Bits, cursor: usize) -> bool {
-        let map = self.shared.map.lock().unwrap();
-        let pieces = self.shared.pieces.lock().unwrap();
-        // 对端只有其他连接正在下载的片时，先告知不再感兴趣，释放通知会重新触发判断。
-        map.find(remote, cursor, |i| {
-            pieces.get(&(i as u32)).is_none_or(|p| p.try_lock().is_ok())
-        })
-        .is_some()
+    // 入站连接或最后一个 Peer 退出时，后台写盘错误仍由任务驱动接收。
+    pub(crate) async fn write_failure(&self) -> BtError {
+        let mut rx = self.changes();
+        loop {
+            if let Some(e) = *rx.borrow_and_update() {
+                return e;
+            }
+            if rx.changed().await.is_err() {
+                return Error::Closed.into();
+            }
+        }
     }
-
-    /// 同一时刻只有一个连接能拿到某片。跳过忙片，扫描到末尾后再从头找一次。
-    pub(super) fn claim(&self, remote: &Bits, cursor: &mut usize) -> Option<Arc<Reservation>> {
+    pub(super) fn source_id(&self, addr: std::net::SocketAddr) -> u32 {
+        let mut sources = self.shared.sources.lock().unwrap();
+        let next = sources.ids.len() as u32;
+        *sources.ids.entry(addr).or_insert(next)
+    }
+    pub(super) fn delayed_address(&self, addr: std::net::SocketAddr) -> Option<Instant> {
+        let id = *self.shared.sources.lock().unwrap().ids.get(&addr)?;
+        self.delayed(id)
+    }
+    pub(super) fn defer_peer(&self, id: u32, delay: Duration) {
+        let until = Instant::now() + delay;
+        let mut sources = self.shared.sources.lock().unwrap();
+        let prior = sources.delay.entry(id).or_insert(until);
+        *prior = (*prior).max(until);
+    }
+    pub(super) fn delayed(&self, id: u32) -> Option<Instant> {
+        let mut sources = self.shared.sources.lock().unwrap();
+        let until = *sources.delay.get(&id)?;
+        if until > Instant::now() {
+            return Some(until);
+        }
+        sources.delay.remove(&id);
+        None
+    }
+    /// 返回是否通告了本地仍缺少的选中片。
+    pub(super) fn announce(&self, remote: &Bits, peer: u32, only: Option<u32>) -> bool {
         let map = self.shared.map.lock().unwrap();
         let mut pieces = self.shared.pieces.lock().unwrap();
-        let mut locked = None;
-        let index = map.find(remote, *cursor, |i| {
-            let entry = pieces
-                .entry(i as u32)
-                .or_insert_with(|| Arc::new(AsyncMutex::new(Piece::new(i as u32, map.generation))));
-            locked = entry.clone().try_lock_owned().ok();
-            locked.is_some()
-        })?;
-        *cursor = (index + 1) % map.len();
-        let mut piece = locked?;
-        let files = piece.segments.is_empty().then(|| map.files.clone());
-        drop(pieces);
-        drop(map);
-        if let Some(files) = files {
-            let span = self.torrent().span(piece.index).ok()?;
-            piece.offset = span.start;
-            piece.length = (span.end - span.start) as u32;
-            piece.segments = segments(self.torrent(), &files, span).collect();
-            piece.reset();
+        let mut useful = false;
+        let mut add = |index: u32| {
+            useful = true;
+            let entry = pieces.entry(index).or_insert_with(|| {
+                let span = self.torrent().span(index).expect("validated index");
+                Arc::new(Mutex::new(Piece::new(
+                    segments(self.torrent(), span).collect(),
+                )))
+            });
+            let mut p = entry.lock().unwrap();
+            if !p.peers.contains(&peer) {
+                p.peers.push(peer);
+            }
+        };
+        if let Some(i) = only {
+            if map.is_wanted(i as usize) && !map.is_verified(i as usize) {
+                add(i);
+            }
+        } else {
+            map.find(remote, |i| {
+                add(i as u32);
+                false
+            });
         }
-        piece.begin();
-        Some(Arc::new(Reservation {
-            piece: Some(piece),
-            shared: self.shared.clone(),
-        }))
+        useful
+    }
+
+    /// 只根据双方位图判断是否感兴趣。Block 状态由 claim 在领取时检查。
+    pub(super) fn interested(&self, remote: &Bits, recheck: &mut Option<(Instant, u64)>) -> bool {
+        let map = self.shared.map.lock().unwrap();
+        if recheck
+            .is_some_and(|(at, generation)| generation == map.generation && at > Instant::now())
+        {
+            return false;
+        }
+        *recheck = None;
+        if map.find(remote, |_| true).is_some() {
+            return true;
+        }
+        // 以分钟为周期错开同批连接，不发送探测帧，也不记为连接失败。
+        let ms = 50_000 + getrandom::u32().unwrap_or(10_000) % 20_001;
+        *recheck = Some((
+            Instant::now() + Duration::from_millis(ms.into()),
+            map.generation,
+        ));
+        false
+    }
+    #[cfg(test)]
+    pub(super) fn claim(&self, remote: &Bits, peer: u32) -> Option<Arc<Reservation>> {
+        self.claim_in(remote, peer, super::fast::Scope::All)
+    }
+    pub(super) fn claim_in(
+        &self,
+        remote: &Bits,
+        peer: u32,
+        scope: super::fast::Scope<'_>,
+    ) -> Option<Arc<Reservation>> {
+        if self.delayed(peer).is_some() {
+            return None;
+        }
+        let map = self.shared.map.lock().unwrap();
+        let mut pieces = self.shared.pieces.lock().unwrap();
+        let mut result = None;
+        let mut take = |i: usize| {
+            let index = i as u32;
+            let span = self.torrent().span(index).expect("validated index");
+            let entry = pieces.entry(index).or_insert_with(|| {
+                Arc::new(Mutex::new(Piece::new(
+                    segments(self.torrent(), span.clone()).collect(),
+                )))
+            });
+            let mut p = entry.lock().unwrap();
+            if !p.available() {
+                return false;
+            }
+            if !p.peers.contains(&peer) {
+                p.peers.push(peer);
+            }
+            let limit = self.h.max_request_bytes().min(super::BLOCK) as u32;
+            p.init(limit, self.torrent().file_tree().is_some(), |file| {
+                (self.torrent().files[file.file_index as usize].span.start + file.offset
+                    - span.start) as u32
+            });
+            let Some(block) = p.take(index, peer) else {
+                return false;
+            };
+            let now = Instant::now();
+            result = Some(Arc::new(Reservation {
+                index,
+                offset: span.start,
+                length: (span.end - span.start) as u32,
+                shared: self.shared.clone(),
+                piece: entry.clone(),
+                request: Some(BlockRequest::Claimed(block)),
+                started_at: now,
+            }));
+            true
+        };
+        match scope {
+            super::fast::Scope::All => {
+                map.find(remote, take);
+            }
+            super::fast::Scope::Allowed(indices) => {
+                for &index in indices {
+                    let i = index as usize;
+                    if remote.has(index) && map.is_wanted(i) && !map.is_verified(i) && take(i) {
+                        break;
+                    }
+                }
+            }
+        }
+        result
     }
 }
 
 impl Registry {
+    pub(crate) fn drop_partial(&self, id: TaskId) {
+        if let Some(shared) = self.tasks.get(id) {
+            shared.pieces.lock().unwrap().clear();
+            shared.sources.lock().unwrap().delay.clear();
+            shared.changes.send_replace(None);
+        }
+    }
     // 控制器已经排空旧连接。仍被 Runtime 持有的 Task 共享相同的文件选择和校验状态。
     pub(crate) fn reselect(
         &self,
@@ -400,7 +524,7 @@ impl Registry {
         shared.pieces.lock().unwrap().clear();
         *current = map;
         drop(current);
-        shared.changes.send_replace(());
+        shared.changes.send_replace(None);
     }
 }
 
@@ -409,7 +533,7 @@ impl PieceMap {
         let Layout::Torrent { entries, .. } = layout else {
             unreachable!()
         };
-        // v2 的对齐空隙只存在于落盘布局，按真实文件顺序关联。
+        // file_tree 的对齐空隙只存在于落盘布局，按真实文件顺序关联。
         let mut real = entries.iter().filter(|e| !matches!(e, Entry::Padding(_)));
         let mut map = PieceMap::new(meta.hashes.len());
         let size = u64::from(meta.size);
@@ -440,11 +564,10 @@ impl PieceMap {
         map
     }
     fn restore(&mut self, meta: &Torrent, index: u32) -> Result<()> {
-        let files = self.files.clone();
-        self.mark(index, segments(meta, &files, meta.span(index)?));
+        self.mark(index, segments(meta, meta.span(index)?));
         Ok(())
     }
-    fn mark(&mut self, index: u32, parts: impl Iterator<Item = PieceSegment>) {
+    fn mark(&mut self, index: u32, parts: impl Iterator<Item = FileRange>) {
         if !self.verify(index as usize) {
             return;
         }
@@ -452,7 +575,8 @@ impl PieceMap {
         let mut share = true;
         for part in parts {
             self.left -= u64::from(part.length);
-            share &= part.selected && self.files[part.file_index].share;
+            let file = self.files[part.file_index as usize];
+            share &= file.selected && file.share;
         }
         if share {
             self.published.push(index);
@@ -462,18 +586,13 @@ impl PieceMap {
 
 /// 只为真实文件生成区间。未选文件的字节仍参与整片校验，填充由存储层补零。
 #[derive(Clone, Copy, Debug)]
-struct PieceSegment {
-    file_index: usize,
-    piece_offset: u32,
+struct FileRange {
+    file_index: u32,
+    offset: u64,
     length: u32,
-    selected: bool,
 }
 
-fn segments<'a>(
-    meta: &'a Torrent,
-    files: &'a [FileAccess],
-    span: Range<u64>,
-) -> impl Iterator<Item = PieceSegment> + 'a {
+fn segments<'a>(meta: &'a Torrent, span: Range<u64>) -> impl Iterator<Item = FileRange> + 'a {
     let first = meta.files.partition_point(|f| f.span.end <= span.start);
     let end = span.end;
     meta.files
@@ -484,230 +603,355 @@ fn segments<'a>(
         .filter(|(_, f)| !f.padding && f.length != 0)
         .map(move |(file_index, f)| {
             let start = f.span.start.max(span.start);
-            PieceSegment {
-                file_index,
-                piece_offset: (start - span.start) as u32,
+            FileRange {
+                file_index: file_index as u32,
+                offset: start - f.span.start,
                 length: (end.min(f.span.end) - start) as u32,
-                selected: files[file_index].selected,
             }
         })
 }
 
-/// 写盘和校验也持有同一把锁。即使连接被取消，最后一项磁盘作业结束前也不能重领。
+#[derive(Default)]
+struct Sources {
+    ids: HashMap<std::net::SocketAddr, u32>,
+    delay: HashMap<u32, Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum State {
+    Downloading,
+    Verifying,
+    Writing,
+    VerifyFailed,
+    WriteRetry,
+    WriteFailed,
+    Completed,
+}
+
+// 下标即块号。保留实际片内偏移，跨文件及最后一块不一定等长。
+enum Data {
+    Free,
+    Claimed,
+    Complete(Box<[u8]>),
+}
+struct Slot {
+    begin: u32,
+    length: u32,
+    data: Data,
+}
+struct Piece {
+    segments: Vec<FileRange>,
+    peers: Vec<u32>,
+    claimed_peers: Vec<u32>,
+    state: State,
+    blocks: Vec<Slot>,
+    bitmap: Vec<u64>,
+}
+impl Piece {
+    fn new(segments: Vec<FileRange>) -> Self {
+        Self {
+            segments,
+            peers: vec![],
+            claimed_peers: vec![],
+            state: State::Downloading,
+            blocks: vec![],
+            bitmap: vec![],
+        }
+    }
+    fn init(&mut self, limit: u32, file_tree: bool, begin_of: impl Fn(&FileRange) -> u32) {
+        if !self.blocks.is_empty() {
+            return;
+        }
+        for part in &self.segments {
+            let mut begin = begin_of(part);
+            let end = begin + part.length;
+            while begin < end {
+                let mut length = limit.min(end - begin);
+                if file_tree {
+                    length = length.min(super::BLOCK as u32 - begin % super::BLOCK as u32);
+                }
+                self.blocks.push(Slot {
+                    begin,
+                    length,
+                    data: Data::Free,
+                });
+                begin += length;
+            }
+        }
+        self.bitmap.resize(self.blocks.len().div_ceil(64), 0);
+    }
+    fn free(&self) -> Option<usize> {
+        for (i, &done) in self.bitmap.iter().enumerate() {
+            let mut bits = !done;
+            while bits != 0 {
+                let pos = i * 64 + bits.trailing_zeros() as usize;
+                if matches!(self.blocks.get(pos)?.data, Data::Free) {
+                    return Some(pos);
+                }
+                bits &= bits - 1;
+            }
+        }
+        None
+    }
+    fn available(&self) -> bool {
+        self.state == State::Downloading && (self.blocks.is_empty() || self.free().is_some())
+    }
+    fn take(&mut self, index: u32, peer: u32) -> Option<Block> {
+        if self.state != State::Downloading {
+            return None;
+        }
+        let pos = self.free()?;
+        let slot = &mut self.blocks[pos];
+        slot.data = Data::Claimed;
+        if !self.claimed_peers.contains(&peer) {
+            self.claimed_peers.push(peer);
+        }
+        Some(Block {
+            index,
+            begin: slot.begin,
+            length: slot.length,
+        })
+    }
+    fn locate(&self, b: Block) -> Option<usize> {
+        let i = self
+            .blocks
+            .binary_search_by_key(&b.begin, |s| s.begin)
+            .ok()?;
+        let slot = &self.blocks[i];
+        (slot.length == b.length && matches!(slot.data, Data::Claimed)).then_some(i)
+    }
+    fn accept(&mut self, b: Block, bytes: Box<[u8]>) -> Result<bool> {
+        if self.state != State::Downloading || bytes.len() != b.length as usize {
+            return Err(BtError::Wire);
+        }
+        let i = self.locate(b).ok_or(BtError::Wire)?;
+        self.blocks[i].data = Data::Complete(bytes);
+        self.bitmap[i / 64] |= 1 << (i % 64);
+        if self
+            .bitmap
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == u64::MAX >> (64 - (self.blocks.len() - 64 * i).min(64)))
+        {
+            self.state = State::Verifying;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+// 每个连接只持有自己的预领块和在途请求。释放时不会撤销其他连接的领取。
 pub(super) struct Reservation {
-    piece: Option<OwnedMutexGuard<Piece>>,
+    pub index: u32,
+    offset: u64,
+    length: u32,
     shared: Arc<Registered<Shared>>,
+    piece: Arc<Mutex<Piece>>,
+    request: Option<BlockRequest>,
+    pub started_at: Instant,
 }
-
-impl std::ops::Deref for Reservation {
-    type Target = Piece;
-    fn deref(&self) -> &Piece {
-        self.piece.as_deref().unwrap()
-    }
+enum BlockRequest {
+    Claimed(Block),
+    Sent(Block, Instant, Option<RequestLease>),
 }
-
-impl std::ops::DerefMut for Reservation {
-    fn deref_mut(&mut self) -> &mut Piece {
-        self.piece.as_deref_mut().unwrap()
-    }
-}
-
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let mut piece = self.piece.take().unwrap();
-        // 请求窗口属于原连接，不能留在任务中占用限额。
-        piece.pending = Vec::new();
-        piece.previous = Vec::new();
-        piece.proof = Default::default();
-        drop(piece);
-        self.shared.changes.send_replace(());
+        if let Some(BlockRequest::Claimed(b) | BlockRequest::Sent(b, ..)) = self.request.take() {
+            let mut p = self.piece.lock().unwrap();
+            if let Some(i) = p.locate(b) {
+                p.blocks[i].data = Data::Free;
+            }
+        }
+        self.shared.changes.send_modify(|_| {});
     }
 }
-
 impl Reservation {
-    pub fn next(&self, limit: usize) -> Option<Range<u64>> {
-        let range = self.next_range(
-            limit.min(super::BLOCK) as u32,
-            self.shared.meta.v2().is_some(),
-        )?;
-        Some(self.offset + u64::from(range.start)..self.offset + u64::from(range.end))
+    pub fn planned(&self) -> Option<Block> {
+        match self.request {
+            Some(BlockRequest::Claimed(b)) => Some(b),
+            _ => None,
+        }
     }
-
+    pub fn received(&mut self, data: Box<[u8]>) -> Result<bool> {
+        let Some(BlockRequest::Sent(b, ..)) = self.request else {
+            return Err(BtError::Wire);
+        };
+        let last = self.piece.lock().unwrap().accept(b, data)?;
+        self.request = None;
+        Ok(last)
+    }
     pub fn unit(&self) -> Result<Unit> {
         Ok(Unit {
-            range: self.offset..self.offset + u64::from(self.length),
+            range: self.offset..self.offset + self.length as u64,
             evidence: self.shared.meta.evidence(self.index)?,
         })
     }
-
-    pub fn verified(self: Arc<Self>) -> bool {
+    pub fn is_cross_file(&self) -> bool {
+        self.piece.lock().unwrap().segments.len() > 1
+    }
+    pub fn verified(&self) -> bool {
         let mut map = self.shared.map.lock().unwrap();
-        if self.generation != map.generation {
+        let mut pieces = self.shared.pieces.lock().unwrap();
+        if !pieces
+            .get(&self.index)
+            .is_some_and(|p| Arc::ptr_eq(p, &self.piece))
+        {
             return false;
         }
-        map.mark(self.index, self.segments.iter().copied());
-        self.shared.pieces.lock().unwrap().remove(&self.index);
+        let mut p = self.piece.lock().unwrap();
+        p.state = State::Completed;
+        map.mark(self.index, p.segments.iter().copied());
+        pieces.remove(&self.index);
+        self.shared.changes.send_modify(|_| {});
         map.remaining == 0
     }
-}
-
-/// 分片按需注册，任务保留缺失区间。所有区间都使用片内偏移，右端不包含在内。
-pub(super) struct Piece {
-    pub index: u32,
-    generation: u64,
-    offset: u64,
-    length: u32,
-    segments: Vec<PieceSegment>,
-    // 每段只覆盖一个真实文件，填充和文件边界不会进入同一个请求。
-    missing: Vec<Range<u32>>,
-    // 仅校验失败时需要重下的旧数据。没有接力时为空。
-    previous: Vec<Range<u32>>,
-    // 协议区间、发出时间及传输许可。开始读正文时取走许可，保留区间供取消。
-    pending: Vec<(Block, Instant, Option<RequestLease>)>,
-    pub started_at: Instant,
-    last_progress: Instant,
-    pub proof: super::proof::Check,
-}
-
-impl Piece {
-    fn new(index: u32, generation: u64) -> Self {
+    fn failed_check(&self) {
+        let mut p = self.piece.lock().unwrap();
+        p.state = State::VerifyFailed;
+        let mut sources = self.shared.sources.lock().unwrap();
         let now = Instant::now();
-        Self {
-            index,
-            generation,
-            offset: 0,
-            length: 0,
-            segments: Vec::new(),
-            missing: Vec::new(),
-            previous: Vec::new(),
-            pending: Vec::new(),
-            started_at: now,
-            last_progress: now,
-            proof: Default::default(),
+        for id in p.claimed_peers.drain(..) {
+            let until = now
+                + Duration::from_millis(
+                    10_000 + u64::from(getrandom::u32().unwrap_or(id) % 50_001),
+                );
+            let t = sources.delay.entry(id).or_insert(until);
+            *t = (*t).max(until);
         }
+        p.blocks.clear();
+        p.bitmap.clear();
+        p.state = State::Downloading;
+        self.shared.changes.send_modify(|_| {});
     }
-
-    pub fn is_cross_file(&self) -> bool {
-        self.segments.len() > 1
-    }
-
-    pub fn reset(&mut self) {
-        self.previous.clear();
-        self.missing.clear();
-        self.missing.extend(
-            self.segments
-                .iter()
-                .map(|s| s.piece_offset..s.piece_offset + s.length),
-        );
-    }
-
-    fn begin(&mut self) {
-        self.started_at = Instant::now();
-        self.last_progress = self.started_at;
-        // 按文件遍历缺口的补集。只有跨 Peer 接力才会产生旧区间。
-        let mut gaps = self.missing.iter().peekable();
-        for segment in &self.segments {
-            let mut at = segment.piece_offset;
-            let end = at + segment.length;
-            while let Some(gap) = gaps.next_if(|r| r.start < end) {
-                if at < gap.start {
-                    self.previous.push(at..gap.start);
-                }
-                at = gap.end;
+    async fn store(&self, task: &Task, lease: &Lease, unit: Unit) -> Result<()> {
+        let chunks = {
+            let mut p = self.piece.lock().unwrap();
+            if p.state != State::Verifying {
+                return Err(BtError::Wire);
             }
-            if at < end {
-                self.previous.push(at..end);
-            }
-        }
-    }
-
-    pub fn pending_count(&self) -> usize {
-        self.pending.len()
-    }
-
-    pub fn requests(&self) -> impl Iterator<Item = Block> + '_ {
-        self.pending.iter().map(|(block, ..)| *block)
-    }
-
-    pub fn sent(&mut self, block: Block, window: RequestLease) {
-        self.record_request(block, Some(window));
-    }
-
-    fn record_request(&mut self, block: Block, window: Option<RequestLease>) {
-        let now = Instant::now();
-        // 等待本地资源不算对端停滞。只有空窗口发出首个请求时才重新开始计时。
-        if self.pending.is_empty() {
-            self.last_progress = now;
-        }
-        self.pending.push((block, now, window));
-    }
-
-    pub fn stall_deadline(&self, idle: Duration) -> Option<Instant> {
-        (!self.pending.is_empty()).then(|| self.last_progress + idle.min(Duration::from_secs(30)))
-    }
-
-    pub fn response(&mut self, index: usize) -> Result<(Duration, RequestLease)> {
-        let (_, sent, window) = self.pending.get_mut(index).ok_or(BtError::Wire)?;
-        Ok((sent.elapsed(), window.take().ok_or(BtError::Wire)?))
-    }
-
-    pub fn remove_request(&mut self, index: usize) {
-        // 必须保持其余请求的发送顺序，下一次请求从最后一个在途区间之后选取。
-        self.pending.remove(index);
-    }
-
-    pub fn exclude_local_wait(&mut self, wait: Duration) {
-        for (_, sent, _) in &mut self.pending {
-            *sent += wait;
-        }
-    }
-
-    /// 请求始终按偏移递增发出。已返回的区间已从 missing 扣除，其余跳过最后一个在途请求即可。
-    fn next_range(&self, limit: u32, v2: bool) -> Option<Range<u32>> {
-        let after = self.pending.last().map_or(0, |(b, ..)| b.begin + b.length);
-        let gap = self
-            .missing
-            .get(self.missing.partition_point(|r| r.end <= after))?;
-        let start = gap.start.max(after);
-        let limit = if v2 {
-            limit.min(super::BLOCK as u32 - start % super::BLOCK as u32)
-        } else {
-            limit
+            p.blocks
+                .iter_mut()
+                .map(|b| {
+                    let Data::Complete(bytes) = std::mem::replace(&mut b.data, Data::Free) else {
+                        return Err(BtError::Wire);
+                    };
+                    Ok((b.begin, bytes))
+                })
+                .collect::<Result<Vec<_>>>()?
         };
-        Some(start..gap.end.min(start.saturating_add(limit)))
+        let checked = tokio::task::spawn_blocking(move || {
+            crate::storage::VerifiedBlocks::check(unit, chunks)
+        })
+        .await
+        .map_err(|_| Error::Storage)?;
+        let data = match checked {
+            Ok(data) => Arc::new(data),
+            Err(Error::NotVerified) => {
+                self.failed_check();
+                crate::diagnostics::bt(
+                    task.id,
+                    "verify_failed",
+                    true,
+                    format_args!("piece={}", self.index),
+                );
+                return Err(BtError::Integrity(self.index));
+            }
+            Err(Error::HashConflict) => return Err(BtError::HashConflict(self.index)),
+            Err(e) => return Err(e.into()),
+        };
+        self.schedule_write(lease, || task.h.save_bt(lease, data.clone()))
+            .await
     }
 
-    /// 完整回包写盘后才扣除区间。乱序返回可能把一个缺口拆成左右两段。
-    pub fn written(&mut self, range: Range<u32>) -> Result<()> {
-        let i = self.missing.partition_point(|r| r.end <= range.start);
-        let gap = self.missing.get(i).ok_or(BtError::Wire)?.clone();
-        if range.start < gap.start || range.end > gap.end || range.is_empty() {
+    async fn schedule_write<F: Future<Output = std::result::Result<(), Error>>>(
+        &self,
+        lease: &Lease,
+        mut write: impl FnMut() -> F,
+    ) -> Result<()> {
+        loop {
+            self.piece.lock().unwrap().state = State::Writing;
+            match write().await {
+                Ok(()) => return Ok(()),
+                Err(Error::Busy | Error::TimedOut) => {
+                    self.piece.lock().unwrap().state = State::WriteRetry;
+                    tokio::select! {
+                        _=lease.cancelled()=>return Err(Error::Stale.into()),
+                        _=tokio::time::sleep(Duration::from_secs(1))=>{}
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    pub async fn commit(
+        &self,
+        task: &Task,
+        lease: &Lease,
+        unit: Unit,
+        downloaded: bool,
+    ) -> Result<bool> {
+        let result = if downloaded {
+            self.store(task, lease, unit).await
+        } else {
+            task.h
+                .verify_holding(lease, unit, ())
+                .await
+                .map_err(Into::into)
+        };
+        match result {
+            Ok(()) => Ok(self.verified()),
+            Err(e @ BtError::Integrity(_)) => Err(e),
+            Err(e) => {
+                let mut all = self.shared.pieces.lock().unwrap();
+                if all
+                    .get(&self.index)
+                    .is_some_and(|v| Arc::ptr_eq(v, &self.piece))
+                {
+                    if matches!(
+                        e,
+                        BtError::Kernel(
+                            Error::Stale
+                                | Error::Paused
+                                | Error::Deleting
+                                | Error::Draining
+                                | Error::Completed
+                        )
+                    ) {
+                        all.remove(&self.index);
+                    } else {
+                        self.piece.lock().unwrap().state = State::WriteFailed;
+                        self.shared.changes.send_replace(Some(e));
+                        // 托管任务收到失败即停止。显式重启时仍可通过 sealed_unit 补交断点。
+                        all.remove(&self.index);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+    pub fn pending(&self) -> Option<Block> {
+        match self.request {
+            Some(BlockRequest::Sent(b, ..)) => Some(b),
+            _ => None,
+        }
+    }
+    pub fn sent(&mut self, block: Block, window: Option<RequestLease>) {
+        debug_assert_eq!(self.planned(), Some(block));
+        self.request = Some(BlockRequest::Sent(block, Instant::now(), window));
+    }
+    pub fn stall_deadline(&self, idle: Duration) -> Option<Instant> {
+        match self.request {
+            Some(BlockRequest::Sent(_, at, _)) => Some(at + idle),
+            _ => None,
+        }
+    }
+    pub fn response(&mut self) -> Result<(Duration, RequestLease)> {
+        let Some(BlockRequest::Sent(_, at, ref mut lease)) = self.request else {
             return Err(BtError::Wire);
-        }
-        match (gap.start < range.start, range.end < gap.end) {
-            (true, true) => {
-                self.missing[i].end = range.start;
-                self.missing.insert(i + 1, range.end..gap.end);
-            }
-            (true, false) => self.missing[i].end = range.start,
-            (false, true) => self.missing[i].start = range.end,
-            (false, false) => {
-                self.missing.remove(i);
-            }
-        }
-        self.last_progress = Instant::now();
-        Ok(())
-    }
-
-    pub fn retry_inherited(&mut self) -> bool {
-        if self.previous.is_empty() {
-            return false;
-        }
-        self.missing = std::mem::take(&mut self.previous);
-        true
+        };
+        Ok((at.elapsed(), lease.take().ok_or(BtError::Wire)?))
     }
 }
-
 #[cfg(test)]
 #[tokio::test]
 async fn only_uncommitted_piece_returns_to_the_pool() {
@@ -726,22 +970,22 @@ async fn only_uncommitted_piece_returns_to_the_pool() {
     let mut both = Bits::new(2);
     both.set(0);
     both.set(1);
-    let first = task.claim(&both, &mut 0).unwrap();
-    let second = task.claim(&both, &mut 0).unwrap();
+    let first = task.claim(&both, 0).unwrap();
+    let second = task.claim(&both, 0).unwrap();
     assert_eq!((first.index, second.index), (0, 1));
-    assert!(task.claim(&both, &mut 0).is_none());
+    assert!(task.claim(&both, 0).is_none());
     assert!(!second.verified());
-    assert!(task.claim(&both, &mut 0).is_none());
+    assert!(task.claim(&both, 0).is_none());
 
     let changes = task.changes();
     drop(first);
     assert!(changes.has_changed().unwrap());
     assert_eq!((task.left(), task.publication_count()), (4, 1));
-    let retry = task.claim(&both, &mut 0).unwrap();
+    let retry = task.claim(&both, 0).unwrap();
     assert_eq!(retry.index, 0);
     assert!(retry.verified());
     assert_eq!((task.left(), task.publication_count()), (0, 2));
-    assert!(task.claim(&both, &mut 0).is_none());
+    assert!(task.claim(&both, 0).is_none());
     h.shutdown().await.unwrap();
     worker.await.unwrap();
 }

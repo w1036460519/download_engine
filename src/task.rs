@@ -371,10 +371,13 @@ impl Engine {
 
     /// 策略暂停只取消现有工作，保留用户对单个任务的意图。
     pub(crate) fn interrupt(&mut self, protocol: Option<Protocol>) {
-        for task in self.tasks.values_mut() {
+        for (&id, task) in &mut self.tasks {
             if protocol.is_none_or(|p| task.key.protocol == p) {
                 task.needs_prepare |= task.managed.is_some() || task.durable.bytes > 0;
                 task.stop();
+                if task.key.protocol == Protocol::Bt {
+                    self.bt.drop_partial(id);
+                }
             }
         }
     }
@@ -425,6 +428,9 @@ impl Engine {
         task.paused = true;
         task.update_service(false);
         task.stop();
+        if task.key.protocol == Protocol::Bt {
+            self.bt.drop_partial(id);
+        }
         Ok(())
     }
 

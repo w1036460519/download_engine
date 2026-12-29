@@ -1,4 +1,4 @@
-//! 由调用方驱动的 Tracker 通告。会话绑定单个任务、单个寻址版本及本机 Peer ID。
+//! 由调用方驱动的 Tracker 通告。会话绑定单个任务、完整摘要及本机 Peer ID。
 //! 候选只能通过所属会话使用，不能凭任意地址构造私有来源授权。
 //! 从 `Client` 创建 `Session`，再循环调用 `Session::next` 获取候选。
 //! `session` 负责选站和调度，`scheduler` 执行单站请求，`health` 管理配置、退避和恢复。
@@ -19,7 +19,7 @@ pub(super) use wire::{parse_url, tiers, valid};
 pub(super) const MAX_TRACKERS: usize = 512;
 
 pub use super::discovery::Peer;
-use super::{BtError, MagnetTask, Metadata, Swarm, Task, discovery::Owner};
+use super::{BtError, MagnetTask, Metadata, Task, discovery::Owner};
 use crate::{
     TaskId,
     controller::SourcePhase,
@@ -31,8 +31,8 @@ use tokio::time::Instant;
 use tokio_rustls::{TlsConnector, rustls::RootCertStore};
 use tokio_util::sync::CancellationToken;
 
-/// 公开任务按寻址版本登记。私有任务用 `None` 让两个版本共用唯一授权链。
-type Registration = (TaskId, Option<Swarm>);
+/// 按任务登记会话。
+type Registration = TaskId;
 
 /// 对端和 Tracker 的访问授权独立。对私有种子应逐个核准所属 Tracker，拒绝公共补源。
 #[derive(Clone)]
@@ -147,7 +147,7 @@ pub struct Report {
 
 /// HTTP(S) 和 UDP 共用的通告参数。通告的上传量和下载量取自任务正文。
 struct Announce {
-    /// 网络寻址用的 20 字节哈希。v2 只在构造寻址值时截取前 20 字节。
+    /// 网络寻址用的 20 字节哈希。file_tree 只在构造寻址值时截取前 20 字节。
     hash: [u8; 20],
     /// 与后续 Peer 握手一致的本机标识。
     peer_id: [u8; 20],
@@ -164,7 +164,7 @@ struct Announce {
     /// 任务累计上传的正文字节数，不含 Tracker 通信。
     up: u64,
 }
-/// BEP 31 失败回复给出的重试要求，仅对当前站点和寻址版本生效。
+/// BEP 31 失败回复给出的重试要求，仅对当前站点生效。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Retry {
     /// 等待指定分钟数。
@@ -233,12 +233,12 @@ impl Client {
     }
 
     /// 从种子内的分组创建会话。私有任务只使用授权站点，公开托管任务可从空列表等待追加。
-    pub fn session(&self, task: &Task, swarm: Swarm) -> Result<Session> {
-        Session::new(self.clone(), Owner::task(task), swarm)
+    pub fn session(&self, task: &Task) -> Result<Session> {
+        Session::new(self.clone(), Owner::task(task))
     }
 
     /// 仅用于调用方确认可公开发现的磁力地址。未知隐私时不应调用，严格私有模式需先提供可信种子。
-    pub fn public_magnet(&self, task: &MagnetTask, swarm: Swarm) -> Result<Session> {
-        Session::new(self.clone(), Owner::magnet(task), swarm)
+    pub fn public_magnet(&self, task: &MagnetTask) -> Result<Session> {
+        Session::new(self.clone(), Owner::magnet(task))
     }
 }

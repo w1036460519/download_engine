@@ -6,7 +6,7 @@ use super::{
 use crate::{
     Bandwidth,
     Direction::{Download, Upload},
-    bt::{BtError, Result, Swarm},
+    bt::{BtError, Result},
     network::direct::{
         Encoder,
         cipher::{Decoder, Input, Output},
@@ -64,10 +64,11 @@ struct State {
 pub(in crate::bt) struct Negotiated {
     pub(in crate::bt) peer_id: [u8; 20], // 已完成握手的对端标识，仅用于本连接及去重
     pub(in crate::bt) incoming: bool,    // TCP 连接方向，和传输方向独立
-    pub(in crate::bt) extended: bool,    // 对端在 BT 握手中开启 BEP 10
-    pub(in crate::bt) swarm: Swarm,      // 当前连接使用的 Peer Wire 版本
-    pub(in crate::bt) mode: Mode,        // 仅供本次会话计量
-    state: State,                        // 完成握手时的两个方向的流状态
+    pub(in crate::bt) fast: bool,
+    pub(in crate::bt) extended: bool, // 对端在 BT 握手中开启 BEP 10
+
+    pub(in crate::bt) mode: Mode, // 仅供本次会话计量
+    state: State,                 // 完成握手时的两个方向的流状态
 }
 
 impl Negotiated {
@@ -300,7 +301,7 @@ impl<'a> Channel<'a> {
         self.send(local).await
     }
 
-    pub(in crate::bt) fn finish(self, swarm: Swarm) -> Negotiated {
+    pub(in crate::bt) fn finish(self) -> Negotiated {
         let mode = if self.state.write.is_some() {
             Mode::Rc4
         } else if self.state.bound.is_some() {
@@ -312,7 +313,8 @@ impl<'a> Channel<'a> {
             peer_id: [0; 20],
             incoming: false,
             extended: false,
-            swarm,
+            fast: false,
+
             mode,
             state: self.state,
         }

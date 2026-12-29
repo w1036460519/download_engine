@@ -29,11 +29,8 @@ async fn download_magnet() -> Result<()> {
         return Err("请先填写 link 再运行".into());
     }
     let magnet = Magnet::parse(link.trim())?;
-    let hash = magnet
-        .info_hash_v1()
-        .map(|h| h.to_vec())
-        .or_else(|| magnet.info_hash_v2().map(|h| h.to_vec()))
-        .ok_or("缺少 infohash")?;
+    let identity = magnet.identity();
+    let hash = identity.as_bytes();
     let name: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
     let dir = root.join(name);
     fs::create_dir_all(&dir)?;
@@ -90,7 +87,7 @@ async fn attach(app: &Runtime, dir: &Path, magnet: &Magnet, cfg: Arc<BtConfig>) 
             .cached_metadata(magnet)
             .await?
             .ok_or("缺少已绑定元数据")?;
-        let torrent = Torrent::parse(&bytes)?;
+        let torrent = Torrent::selected(&bytes, magnet.identity())?;
         let entries = layout(magnet, &torrent, &directory)?;
         BtSource::BoundMagnet {
             magnet: magnet.clone(),
@@ -152,7 +149,7 @@ async fn observe(app: &Runtime, dir: &Path, magnet: &Magnet, task: BtTask) -> Re
         match state {
             BtState::AwaitingLayout if !bound => {
                 let bytes = task.metainfo().ok_or("未获取到元数据")?;
-                let torrent = Torrent::parse(&bytes)?;
+                let torrent = Torrent::selected(&bytes, magnet.identity())?;
                 let entries = layout(magnet, &torrent, &dir.join("files"))?;
                 task.bind_files(entries).await?;
                 bound = true;

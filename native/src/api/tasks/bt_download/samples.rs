@@ -60,25 +60,24 @@ fn inventory(dir: &Path) -> Result<Vec<Case>> {
     }
     let mut hashes = std::collections::HashMap::new();
     for case in &cases {
-        let (v1, v2, trackers, piece) = match &case.input {
-            Input::Link(m) => (m.info_hash_v1(), m.info_hash_v2(), m.trackers().len(), None),
+        let (identity, trackers, piece) = match &case.input {
+            Input::Link(m) => (m.identity(), m.trackers().len(), None),
             Input::Seed(raw) => {
                 let t = Torrent::parse(raw)?;
                 if t.is_private() {
                     return Err("不接受私有种子".into());
                 }
                 (
-                    t.info_hash_v1(),
-                    t.info_hash_v2(),
+                    t.identity(),
                     t.trackers().iter().flatten().count(),
                     Some(t.piece_length()),
                 )
             }
         };
-        let group = hashes.entry((v1, v2)).or_insert(&case.label);
+        let group = hashes.entry(identity).or_insert(&case.label);
         println!(
             "BT_INPUT {}",
-            json!({"sample":case.label,"group":group,"v1":v1.is_some(),"v2":v2.is_some(),"trackers":trackers,"piece":piece})
+            json!({"sample":case.label,"group":group,"digest_bytes":identity.as_bytes().len(),"trackers":trackers,"piece":piece})
         );
     }
     Ok(cases)
@@ -191,7 +190,7 @@ async fn observe(
             && let Some(m) = pending.take()
         {
             let data = task.metainfo().ok_or("缺少元数据")?;
-            let t = Torrent::parse(&data)?;
+            let t = Torrent::selected(&data, m.identity())?;
             if t.is_private() {
                 return Err("跳过私有元数据".into());
             }
@@ -275,7 +274,8 @@ async fn probe(case: Case, nodes: &[SocketAddr], utp: bool, duration: Duration) 
             .ok_or("BT 未启用")?;
         if utp {
             let cfg = Arc::get_mut(&mut cfg).ok_or("配置被共享")?;
-            let allow = cfg.pex.as_ref().ok_or("缺少 PEX")?.peer.clone();
+            let local = settings.loopback_only;
+            let allow = Arc::new(move |addr| crate::config::allowed(local, addr));
             cfg.utp = Some(Arc::new(BtUtp::new("0.0.0.0:0".parse()?, allow)));
         }
         let window = if phase == Phase::Reopen {

@@ -219,7 +219,7 @@ impl Service {
                 json!({"file_id":id,"path":f.path,"length":f.length,"selected":selected})
             })
             .collect();
-        let mut result = json!({"v1":meta.info_hash_v1().is_some(),"v2":meta.info_hash_v2().is_some(),"private":meta.is_private(),"files":files});
+        let mut result = json!({"info_hash":meta.identity().as_bytes(),"private":meta.is_private(),"files":files});
         if let Some(paths) = outputs {
             result["outputs"] = value(paths)?;
         }

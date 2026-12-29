@@ -18,6 +18,7 @@ use url::Url;
 
 /// 一个站点在当前寻址版本下的通告状态。Hybrid 的两个版本各自计时。
 struct Site {
+    timeout: crate::bt::adaptive::AdaptiveTimeout,
     /// 可能包含访问参数，诊断日志只输出站点编号。
     url: Arc<Url>,
     /// 与恢复快照共享站点和版本的调度状态。
@@ -66,8 +67,8 @@ struct Outcome {
 /// 按完成顺序交付单站结果，慢站点不会阻塞已就绪的回复。
 type Flights = FuturesUnordered<BoxFuture<'static, Outcome>>;
 
-/// 单个任务、单个寻址版本的通告调度器。由调用方循环调用 next 推进。
-/// 每个站点最多有一个在途请求。网络层统一限制同一任务的并发，两个版本共享额度。
+/// 单个任务、完整摘要的通告调度器。由调用方循环调用 next 推进。
+/// 每个站点最多有一个在途请求。网络层统一限制同一任务的并发。
 pub struct Session {
     /// 防止同一任务重复注册通告会话。私有任务跨版本互斥。
     registration: Registration,
@@ -77,9 +78,9 @@ pub struct Session {
     client: Client,
     /// 当前任务绑定，磁链获取元数据后可切换为文件任务。
     owner: Owner,
-    /// 本会话的寻址版本，同时用于区分调度和候选来源。
-    swarm: Swarm,
-    /// 当前寻址版本的 20 字节通告值，v2 使用完整哈希的前 20 字节。
+    /// 本会话的任务身份。
+
+    /// 当前任务的 20 字节通告值，file_tree 使用完整哈希的前 20 字节。
     hash: [u8; 20],
     /// 客户端生成的会话标识，各站共用。与服务端返回的 Site.id 分开维护。
     key: u32,
@@ -89,7 +90,7 @@ pub struct Session {
     grant: CancellationToken,
     /// 会话已结束时拒绝继续推进，避免再次发出通告。
     closed: bool,
-    /// 同一任务各寻址版本共享的地址、策略及调度状态。
+    /// 同一任务的地址、策略及调度状态。
     plan: Arc<Plan>,
     /// 接收管理层已保存的配置变化，包括追加地址和完成后通告开关。
     options: tokio::sync::watch::Receiver<health::Options>,
@@ -118,8 +119,8 @@ impl Drop for Session {
 
 impl Session {
     /// 选择通告哈希并登记会话。保留种子的分层规则，公开磁链的地址可并行调度。
-    pub(in crate::bt) fn new(client: Client, owner: Owner, swarm: Swarm) -> Result<Self> {
-        let hash = owner.swarm_hash(swarm).ok_or(Failure::Unsupported)?;
+    pub(in crate::bt) fn new(client: Client, owner: Owner) -> Result<Self> {
+        let hash = owner.identity().wire_hash();
         let tiers = match &owner {
             Owner::Task(t) => t.torrent().trackers().to_vec(),
             Owner::Magnet(m) => m
@@ -130,7 +131,7 @@ impl Session {
                 .map(|url| vec![url])
                 .collect(),
         };
-        let registration = (owner.id(), (!owner.private()).then_some(swarm));
+        let registration = owner.id();
         let registry = &owner.handle().bt.trackers;
         let managed = registry.get(owner.id());
         let plan = managed
@@ -169,7 +170,7 @@ impl Session {
             candidates: vec![],
             client,
             owner,
-            swarm,
+
             hash,
             key,
             epoch,
@@ -195,7 +196,7 @@ impl Session {
         let timestamp = health::wall_ms();
         for url in urls.into_iter().skip(self.sites.len()) {
             let i = self.sites.len();
-            let schedule = self.plan.schedule(self.swarm, i + 1);
+            let schedule = self.plan.schedule(i + 1);
             let disabled = !wire::valid(&url) || !(self.client.0.settings.tracker)(&url, None);
             let next = {
                 let mut s = schedule.lock().unwrap();
@@ -206,6 +207,7 @@ impl Session {
                 now + Duration::from_millis(ms.min(604800000))
             };
             self.sites.push(Site {
+                timeout: Default::default(),
                 url,
                 schedule,
                 next,
@@ -283,6 +285,7 @@ impl Session {
         self.candidates.clear();
         self.active = None;
         for site in &mut self.sites {
+            site.timeout = Default::default();
             site.started = false;
             site.completed = false;
             site.id = None;
@@ -413,7 +416,8 @@ impl Session {
             let first = !site.schedule.lock().unwrap().attempted;
             // 公开任务还有站点排队时，首次通告给整个站点一个超时窗口。
             // 防止一个多 IP 的慢站连续占用名额；后续重试仍可逐地址尝试。
-            let bounded = !(h.network().task_scoped() && site.url.scheme() == "udp")
+            let scoped = h.network().task_scoped();
+            let bounded = !scoped
                 && first
                 && !self.owner.private()
                 && self
@@ -421,6 +425,7 @@ impl Session {
                     .first()
                     .is_some_and(|(at, _)| *at <= Instant::now());
             let request = scheduler::Request {
+                adaptive: scoped.then_some(site.timeout),
                 owner: self.owner.clone(),
                 index: i + 1,
                 url: site.url.clone(),
@@ -587,6 +592,12 @@ impl Session {
                 return Err(e);
             }
             Err(e) => {
+                if matches!(
+                    e,
+                    Failure::Timeout | Failure::Io(std::io::ErrorKind::TimedOut)
+                ) {
+                    site.timeout.timed_out();
+                }
                 state = Reachability::failure(e).unwrap_or(Reachability::Unreachable);
                 let fallback = TRACKER.failed(&mut schedule.consecutive_failures);
                 let delay = retry.and_then(Retry::delay).unwrap_or(fallback);
@@ -602,6 +613,7 @@ impl Session {
                 failure = Some(e);
             }
             Ok(reply) => {
+                site.timeout.success(r.elapsed);
                 schedule.consecutive_failures = 0;
                 if r.event != Event::Stopped {
                     site.next = now + reply.delay();
@@ -622,13 +634,12 @@ impl Session {
                         }
                         peers.push(Peer::new(
                             self.owner.clone(),
-                            self.swarm,
                             address,
                             self.epoch,
                             settings.peer_id,
                             Grant {
                                 invitation: None,
-                                source: Source::Tracker(self.swarm),
+                                source: Source::Tracker,
                                 referral: None,
                                 remote,
                                 until: Some(site.next),
@@ -684,9 +695,8 @@ impl Session {
                 "tracker",
                 failure.is_some(),
                 format_args!(
-                    "tracker={} swarm={:?} event={:?} state={state:?} peers={} elapsed_ms={}",
+                    "tracker={} event={:?} state={state:?} peers={} elapsed_ms={}",
                     i + 1,
-                    self.swarm,
                     r.event,
                     peers.len(),
                     r.elapsed.as_millis()

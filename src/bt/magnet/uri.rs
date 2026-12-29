@@ -55,7 +55,7 @@ fn tracker_value(raw: &str, repaired: &mut usize) -> Result<String> {
     decode(&format!("{scheme}://{host}{suffix}"))
 }
 
-fn v1(s: &str) -> Result<[u8; 20]> {
+fn btih(s: &str) -> Result<[u8; 20]> {
     let mut hash = [0; 20];
     match s.len() {
         40 => hex::decode_to_slice(s, &mut hash).map_err(|_| Invalid)?,
@@ -159,15 +159,11 @@ impl Magnet {
         // 使用 URL 库提取原始查询。query_pairs() 会丢失非法字节和字面反斜杠的区别，
         // 这里先识别粘贴时产生的转义，再按字段严格解码。
         let query = url.query().ok_or(Invalid)?;
-        let mut magnet = Self {
-            source: [0; 32],
-            v1: None,
-            v2: None,
-            name: None,
-            trackers: Vec::new(),
-            peers: Vec::new(),
-            selected: Vec::new(),
-        };
+        let (mut short, mut full) = (None, None);
+        let mut name = None;
+        let mut trackers = Vec::new();
+        let mut peers = Vec::new();
+        let mut selected = Vec::new();
         let mut seen = HashSet::new();
         let mut selection_requested = false;
         let (mut hints, mut repaired, mut no_port, mut excess) = (0, 0, 0, 0);
@@ -179,7 +175,7 @@ impl Magnet {
             let value = match key.as_str() {
                 "so" => {
                     selection_requested = true;
-                    let kept = selection_field(raw_value, &mut magnet.selected)?;
+                    let kept = selection_field(raw_value, &mut selected)?;
                     if kept.is_empty() {
                         continue;
                     }
@@ -206,14 +202,13 @@ impl Magnet {
                 "xt" => {
                     let lower = value.to_ascii_lowercase();
                     if let Some(s) = lower.strip_prefix("urn:btih:") {
-                        let Ok(hash) = v1(s) else { continue };
-                        if !assign(&mut magnet.v1, hash)? {
+                        let Ok(hash) = btih(s) else { continue };
+                        if !assign(&mut short, hash)? {
                             continue;
                         }
                     } else if let Some(s) = lower.strip_prefix("urn:btmh:1220") {
                         let mut hash = [0; 32];
-                        if hex::decode_to_slice(s, &mut hash).is_err()
-                            || !assign(&mut magnet.v2, hash)?
+                        if hex::decode_to_slice(s, &mut hash).is_err() || !assign(&mut full, hash)?
                         {
                             continue;
                         }
@@ -221,9 +216,7 @@ impl Magnet {
                         continue;
                     }
                 }
-                "dn" if magnet.name.is_none() && !value.is_empty() => {
-                    magnet.name = Some(value.clone())
-                }
+                "dn" if name.is_none() && !value.is_empty() => name = Some(value.clone()),
                 "tr" => {
                     // 嵌套 URL 的查询参数可能以编码空格结尾，不允许 URL 解析器丢弃该字节。
                     let Some(url) =
@@ -257,7 +250,7 @@ impl Magnet {
                     if !seen.insert(url.clone()) {
                         continue;
                     }
-                    magnet.trackers.push(url);
+                    trackers.push(url);
                 }
                 "x.pe" => {
                     let Ok(peer) = value.parse::<SocketAddr>() else {
@@ -266,10 +259,10 @@ impl Magnet {
                     if peer.port() == 0 || peer.ip().is_unspecified() || peer.ip().is_multicast() {
                         continue;
                     }
-                    if magnet.peers.len() >= MAX_PEERS || magnet.peers.contains(&peer) {
+                    if peers.len() >= MAX_PEERS || peers.contains(&peer) {
                         continue;
                     }
-                    magnet.peers.push(peer);
+                    peers.push(peer);
                 }
                 _ => {}
             }
@@ -282,15 +275,25 @@ impl Magnet {
             append_field(&mut normalized, &value, false);
         }
         // 空选择在下载阶段表示全部文件，不能把损坏的选项扩大为全选。
-        if (selection_requested && magnet.selected.is_empty())
-            || (magnet.v1.is_none() && magnet.v2.is_none())
-        {
+        if selection_requested && selected.is_empty() {
             return Err(Invalid);
         }
+        use crate::bt::InfoHash;
+        let identity = short
+            .map(InfoHash::Sha1)
+            .or_else(|| full.map(InfoHash::Sha256))
+            .ok_or(Invalid)?;
+        let mut magnet = Self {
+            source: [0; 32],
+            identity,
+            name,
+            trackers,
+            peers,
+            selected,
+        };
         bt_log!(
-            "magnet.parsed v1={} v2={} dn={} tr={hints} repaired={repaired} missing_port={no_port} excess={excess} retained={} explicit_peers={}",
-            magnet.v1.is_some(),
-            magnet.v2.is_some(),
+            "magnet.parsed digest_bytes={} dn={} tr={hints} repaired={repaired} missing_port={no_port} excess={excess} retained={} explicit_peers={}",
+            magnet.identity.as_bytes().len(),
             magnet.name.is_some(),
             magnet.trackers.len(),
             magnet.peers.len()
@@ -321,16 +324,9 @@ impl Magnet {
         Ok((magnet, normalized))
     }
 
-    /// 返回磁力声明的 SHA-1，缺失时不会从 v2 摘要派生。
-    pub fn info_hash_v1(&self) -> Option<[u8; 20]> {
-        self.v1
+    pub fn identity(&self) -> crate::bt::InfoHash {
+        self.identity
     }
-
-    /// 返回完整 SHA-256，20 字节截断值仅用于网络寻址。
-    pub fn info_hash_v2(&self) -> Option<[u8; 32]> {
-        self.v2
-    }
-
     /// 仅供界面展示。名称不参与文件授权，显示时应按界面规则转义。
     pub fn display_name(&self) -> Option<&str> {
         self.name.as_deref()
@@ -346,11 +342,9 @@ impl Magnet {
         &self.peers
     }
 
-    /// 核对每个已声明的完整标识，缺失任何一侧或内容不符均拒绝。
+    /// 只验证创建任务时选定的完整身份。
     pub fn verify(&self, torrent: &Torrent) -> Result<()> {
-        if self.v1.is_some_and(|h| torrent.info_hash_v1() != Some(h))
-            || self.v2.is_some_and(|h| torrent.info_hash_v2() != Some(h))
-        {
+        if self.identity != torrent.identity() {
             return Err(BtError::Identity);
         }
         Ok(())

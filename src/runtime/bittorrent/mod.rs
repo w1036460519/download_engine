@@ -230,7 +230,8 @@ impl BtSource {
         let Some(bytes) = h.cached_metadata(magnet).await? else {
             return Ok(None);
         };
-        let parsed = tokio::task::spawn_blocking(move || bt::Metadata::parse(bytes))
+        let id = magnet.identity();
+        let parsed = tokio::task::spawn_blocking(move || bt::Metadata::selected(bytes, id))
             .await
             .map_err(|_| Error::Closed)?;
         let metadata = parsed.map_err(|_| Error::InvalidStore)?;
@@ -302,7 +303,6 @@ pub enum TrackerInput<'a> {
 struct TrackerOrigin {
     private: bool,
     sites: Vec<TrackerSite>,
-    swarms: [bool; 2],
 }
 
 impl TrackerOrigin {
@@ -315,10 +315,6 @@ impl TrackerOrigin {
                 .cloned()
                 .map(TrackerSite::magnet)
                 .collect(),
-            swarms: [
-                magnet.info_hash_v1().is_some(),
-                magnet.info_hash_v2().is_some(),
-            ],
         }
     }
 
@@ -335,13 +331,7 @@ impl TrackerOrigin {
         }
         // 私有混合种子只保留一个受信的通告会话。
         let private = torrent.is_private();
-        let v1 = torrent.info_hash_v1().is_some();
-        let v2 = torrent.info_hash_v2().is_some() && (!private || !v1);
-        Self {
-            private,
-            sites,
-            swarms: [v1, v2],
-        }
+        Self { private, sites }
     }
 
     async fn plan(
@@ -351,16 +341,7 @@ impl TrackerOrigin {
         client: Option<tracker::Client>,
         announce: Option<bool>,
     ) -> Result<Arc<tracker::Plan>, Error> {
-        tracker::Plan::load(
-            h,
-            id,
-            self.private,
-            client,
-            self.sites,
-            announce,
-            self.swarms,
-        )
-        .await
+        tracker::Plan::load(h, id, self.private, client, self.sites, announce).await
     }
 }
 
@@ -381,14 +362,8 @@ impl Runtime {
         } else {
             match source {
                 TrackerInput::Magnet(magnet, dir) => {
-                    use crate::integrity::ProofKind;
-                    let disk = h.check_p2p_source(id, magnet.key(dir)?, None).await?;
-                    let mut origin = TrackerOrigin::magnet(magnet);
-                    // 磁链可能只写了一个哈希。离线改配置也要保留绑定后确认的另一版历史。
-                    let binding = disk.as_ref().and_then(|d| d.manifest.bt_binding.as_deref());
-                    if matches!(binding.and_then(ProofKind::parse), Some(ProofKind::Hybrid)) {
-                        origin.swarms = [true, true];
-                    }
+                    h.check_p2p_source(id, magnet.key(dir)?, None).await?;
+                    let origin = TrackerOrigin::magnet(magnet);
                     origin.plan(h, id, client, None).await?
                 }
                 TrackerInput::Import(request) => {

@@ -15,7 +15,7 @@ async fn invalid_round(good_find: bool, error: bool) {
     let s = UdpSocket::bind(local()).await.unwrap();
     let client = node(&f, vec![addr(&s)], 6010).await;
     s.connect(client.local_addr()).await.unwrap();
-    let mut session = client.session(&task, Swarm::V1).unwrap();
+    let mut session = client.session(&task).unwrap();
     let work = tokio::spawn(async move { session.next(Instant::now() + TIME).await });
     let first = read(&s).await;
     let tid = take(&first, b"1:t8:", 8);

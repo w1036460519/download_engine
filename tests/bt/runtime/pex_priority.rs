@@ -49,7 +49,7 @@ async fn pex_rediscovery_does_not_jump_the_direct_dial_queue() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(buf.as_slice(), extended(hash, OUR));
+    assert_eq!(buf.as_slice(), advertised(hash, OUR));
     b.write_all(&extended(hash, [3; 20])).await.unwrap();
     assert!(read(&mut b).await.windows(11).any(|w| w == b"6:ut_pexi2e"));
     assert_eq!(read(&mut b).await, [5, 0]);

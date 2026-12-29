@@ -1,5 +1,5 @@
 //! 每轮查找重新经过控制器准入。等待下一轮时不保留查询额度，调用方释放会话即撤销候选。
-use super::{Core, Failure, Id, Node, Owner, Result, Swarm};
+use super::{Core, Failure, Id, Node, Owner, Result};
 use crate::{
     Download, Share, Snapshot,
     backoff::DHT_LOOKUP,
@@ -23,12 +23,12 @@ pub struct Report {
     pub next: Instant,    // 下一次正常查找的单调时间
 }
 
-/// 为某个公开任务及寻址版本驱动查找。每个版本只允许一个活动会话，丢弃后关闭相关连接。
+/// 为某个公开任务驱动查找。每个任务只允许一个活动会话，丢弃后关闭相关连接。
 pub struct Session {
-    node: Node,                              // 引擎内的共享端口
-    owner: Owner,                            // 控制器实例，绑定文件时保持身份
-    swarm: Swarm,                            // v1 或 v2 寻址版本
-    target: Id,                              // v2 仅在网络寻址时截短
+    node: Node,   // 引擎内的共享端口
+    owner: Owner, // 控制器实例，绑定文件时保持身份
+
+    target: Id,                              // file_tree 仅在网络寻址时截短
     grant: CancellationToken,                // 端口或会话关闭后撤销
     next: Instant,                           // 查找或退避期限
     failures: u8,                            // 连续失败轮数
@@ -40,10 +40,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.grant.cancel();
         if let Some(core) = self.node.0.core.upgrade() {
-            core.sessions
-                .lock()
-                .unwrap()
-                .remove(&(self.owner.id(), self.swarm));
+            core.sessions.lock().unwrap().remove(&self.owner.id());
         }
     }
 }
@@ -53,7 +50,7 @@ fn may_publish(task: &Snapshot) -> bool {
 }
 
 impl Session {
-    pub(in crate::bt) fn new(node: Node, owner: Owner, swarm: Swarm) -> Result<Self> {
+    pub(in crate::bt) fn new(node: Node, owner: Owner) -> Result<Self> {
         if owner.private() {
             return Err(Failure::Private);
         }
@@ -61,14 +58,14 @@ impl Session {
         if !core.net.same(&owner.handle().network()) {
             return Err(Failure::Invalid);
         }
-        let target = owner.swarm_hash(swarm).ok_or(Failure::Unsupported)?;
-        if !core.sessions.lock().unwrap().insert((owner.id(), swarm)) {
+        let target = owner.identity().wire_hash();
+        if !core.sessions.lock().unwrap().insert(owner.id()) {
             return Err(Failure::Busy);
         }
         Ok(Self {
             node,
             owner,
-            swarm,
+
             target,
             grant: core.lease.cancel.child_token(),
             next: Instant::now(),
@@ -205,13 +202,12 @@ impl Session {
             .map(|addr| {
                 Peer::new(
                     self.owner.clone(),
-                    self.swarm,
                     addr.into(),
                     round.epoch,
                     core.settings.peer_id,
                     Grant {
                         invitation: None,
-                        source: Source::Dht(self.swarm),
+                        source: Source::Dht,
                         referral: None,
                         remote: None,
                         until: Some(self.next),

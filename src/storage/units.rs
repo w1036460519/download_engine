@@ -74,7 +74,7 @@ impl Database {
                     .optional()?
             };
             raw.map(|raw| {
-                crate::bt::Torrent::decode_stored(&raw)
+                crate::bt::Torrent::decode_bound(&raw, fingerprint)
                     .map(Arc::new)
                     .map_err(|_| Error::InvalidStore)
             })

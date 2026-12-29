@@ -5,17 +5,13 @@ use crate::bt::{
     BtError::{self, Metainfo, Unsupported},
     Result,
     bencode::{self, Value},
+    file_tree,
     merkle::{Hash, padding},
     proof::{MAX_COUNT, Query},
-    v2,
 };
-use sha1::{Digest, Sha1};
-use sha2::Sha256;
-
 pub(super) struct Plan {
     bytes: Vec<u8>,         // 已认证的原始 info 包装为最小种子
     pub layers: Vec<Layer>, // 同一文件根只请求一份
-    pub v2: Option<Hash>,   // 必须先校验磁力声明，才可用于 v2 寻址
 }
 
 pub(super) struct Layer {
@@ -60,12 +56,7 @@ impl Layer {
 
 impl Plan {
     pub fn new(magnet: &Magnet, raw: Vec<u8>) -> Result<Self> {
-        let digest: Hash = Sha256::digest(&raw).into();
-        if magnet
-            .v1
-            .is_some_and(|h| <[u8; 20]>::from(Sha1::digest(&raw)) != h)
-            || magnet.v2.is_some_and(|h| h != digest)
-        {
+        if !magnet.identity.verify(&raw) {
             return Err(BtError::Identity);
         }
         let info = bencode::decode(&raw)?;
@@ -74,7 +65,8 @@ impl Plan {
             None => false,
             _ => return Err(Unsupported),
         };
-        if magnet.v2.is_some() && !modern || magnet.v1.is_some() && info.get(b"pieces").is_none() {
+        let tree = matches!(magnet.identity, crate::bt::InfoHash::Sha256(_));
+        if tree && !modern || !tree && info.get(b"pieces").is_none() {
             return Err(BtError::Identity);
         }
         if let Some(private) = info.get(b"private") {
@@ -86,10 +78,10 @@ impl Plan {
         }
         let mut layers = Vec::new();
         let mut total = raw.len() + 8;
-        if modern {
+        if tree {
             let size =
                 u32::try_from(info.field(b"piece length")?.number()?).map_err(|_| Metainfo)?;
-            let (layout, _) = v2::inspect(&info, size, false)?;
+            let layout = file_tree::inspect(&info, size)?;
             total += b"12:piece layersde".len();
             for (root, len) in layout.roots {
                 if len > u64::from(size) {
@@ -109,14 +101,10 @@ impl Plan {
         let mut bytes = Vec::with_capacity(total);
         bytes.extend(b"d4:info");
         bytes.extend(raw);
-        if modern {
+        if tree {
             bytes.extend(b"12:piece layersd");
         }
-        Ok(Self {
-            bytes,
-            layers,
-            v2: modern.then_some(digest),
-        })
+        Ok(Self { bytes, layers })
     }
 
     pub fn output(&mut self) -> (&[Layer], &mut Vec<u8>) {
@@ -124,11 +112,11 @@ impl Plan {
     }
 
     pub fn finish(mut self, magnet: &Magnet) -> Result<Metadata> {
-        if self.v2.is_some() {
+        if matches!(magnet.identity, crate::bt::InfoHash::Sha256(_)) {
             self.bytes.push(b'e');
         }
         self.bytes.push(b'e');
-        let metadata = Metadata::parse(self.bytes.into())?;
+        let metadata = Metadata::selected(self.bytes.into(), magnet.identity)?;
         magnet.verify(metadata.torrent())?;
         Ok(metadata)
     }
