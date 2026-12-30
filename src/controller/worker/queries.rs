@@ -33,6 +33,11 @@ fn respond<T>(
 }
 
 impl Worker {
+    pub(super) fn saved_history(&self, id: TaskId) -> bool {
+        self.engine.archived.contains_key(&id)
+            || (self.store.is_some() && self.engine.snapshot(id).is_ok_and(|s| s.paused))
+    }
+
     pub(super) fn task_view(&self, id: TaskId) -> Result<TaskView, Error> {
         let task = self.engine.snapshot(id)?;
         if let Some(row) = self.engine.archived.get(&id) {
@@ -143,7 +148,7 @@ impl Worker {
             }
             Query::Metrics(id, reply) => {
                 respond(reply, !matches!(change, Change::Stable), wait, || {
-                    if self.engine.archived.contains_key(&id) {
+                    if self.saved_history(id) {
                         return Ok(None);
                     }
                     self.metrics.view(&self.engine, id).map(Some)

@@ -37,6 +37,7 @@ impl Database {
         let mut rebuilt = Vec::new();
         if manifest.stream() {
             state.completed = false;
+            state.completed_at_ms = None;
             state.stream_end = None;
             state.http_length = None;
             self.revoke(state)?;
@@ -98,6 +99,7 @@ impl Database {
             }
             if !invalid.is_empty() {
                 state.completed = false;
+                state.completed_at_ms = None;
                 let tx = self.conn.transaction()?;
                 Self::remove_progress(&tx, state.id, &invalid)?;
                 Self::write_tasks(&tx, std::slice::from_ref(state))?;

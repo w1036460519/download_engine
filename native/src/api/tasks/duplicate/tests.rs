@@ -10,7 +10,7 @@ async fn service(root: &Path) -> Service {
         "loopback_only":true, "start_offline": true, "bt_port": 54666
     });
     let settings = Settings::local(&serde_json::to_vec(&config).unwrap()).unwrap();
-    Service::open(settings, Default::default()).await.unwrap()
+    Service::open(settings).await.unwrap()
 }
 
 async fn add(app: &Service, source: Value) -> Result<Value, Error> {

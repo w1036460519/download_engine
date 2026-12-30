@@ -346,7 +346,9 @@ impl Engine {
         let complete = recovered.blocked.is_none()
             && recovered.state.completed
             && Some(task.durable.bytes) == task.selected_size();
-        task.progress.lock().unwrap().completed_size = complete.then_some(task.durable.bytes);
+        let mut progress = task.progress.lock().unwrap();
+        progress.completed_size = complete.then_some(task.durable.bytes);
+        progress.completed_at_ms = recovered.state.completed_at_ms;
         Ok(())
     }
 

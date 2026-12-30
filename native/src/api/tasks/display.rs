@@ -237,7 +237,11 @@ impl Service {
 
     pub(in crate::api) async fn inspect(&self, id: TaskId, display: bool) -> Result<Value, Error> {
         let result = async {
-            let task = self.kernel.task_status(id).await?;
+            let task = if display {
+                self.kernel.display_status(id).await?
+            } else {
+                self.kernel.task_status(id).await?
+            };
             let mut row = self.detail(task, display).await?;
             if display {
                 let record = self

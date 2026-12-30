@@ -151,7 +151,7 @@ pub struct TaskView {
     #[serde(skip)]
     pub(crate) needs_prepare: bool,
     pub task: Snapshot,
-    /// 当前窗口的速率和历史峰值，单位为字节/秒。完整曲线只在详情中返回。
+    /// 当前窗口的速率，单位为字节/秒。完整曲线只在详情中返回。
     #[serde(flatten)]
     pub rates: TaskRates,
     /// 恢复时无法安全访问输出。父目录暂时不可达时可显式继续该任务，其它异常须排查后重开任务库。

@@ -44,6 +44,7 @@ struct Progress {
     upload_dirty: bool,
     reserved: u128,
     completed_size: Option<u64>,
+    completed_at_ms: Option<u64>,
     served: std::time::Duration,
     since: Option<tokio::time::Instant>,
 }
@@ -214,6 +215,7 @@ impl Task {
         Snapshot {
             protocol: self.key.protocol,
             download,
+            completed_at_ms: p.completed_size.and(p.completed_at_ms),
             share,
             policy: p.policy,
             manual_stop: self.manual_stop,
@@ -606,6 +608,7 @@ impl Engine {
         let reached = {
             let mut p = t.progress.lock().unwrap();
             p.completed_size = t.selected_size();
+            p.completed_at_ms.get_or_insert_with(now_ms);
             p.reached()
         };
         t.update_service(true);
@@ -651,4 +654,11 @@ impl Engine {
         };
         Ok(count.min(part.span.end - start))
     }
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }

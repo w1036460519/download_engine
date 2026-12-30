@@ -127,7 +127,7 @@ enum Request {
     ),
     Bt(bittorrent::Request),
     Ed2k(edonkey::Request),
-    State(TaskId, oneshot::Sender<Result<TaskStatus, Error>>),
+    State(TaskId, controller::TaskView, oneshot::Sender<TaskStatus>),
     List(
         Vec<(TaskId, controller::TaskView)>,
         oneshot::Sender<Vec<TaskStatus>>,
@@ -303,12 +303,40 @@ impl Runtime {
 
     /// 查询单个实例的快照和驱动状态，不创建来源或扫描连接。
     pub async fn task_status(&self, task: TaskId) -> Result<TaskStatus, Error> {
+        let view = self.management().snapshot(task).await?;
+        self.with_driver(task, view).await
+    }
+
+    /// 页面查询优先使用任务记录和恢复进度。暂停、完成时无需协议驱动响应。
+    pub async fn display_status(&self, id: TaskId) -> Result<TaskStatus, Error> {
+        let mut view = self.management().snapshot(id).await?;
+        if view.task.paused
+            || view.global_paused
+            || view.protocol_paused
+            || view.task.download == crate::Download::Completed
+        {
+            view.rates = Default::default();
+            let driver = match view.task.protocol {
+                crate::Protocol::Http => DriverState::Http(HttpState::AwaitingSource),
+                crate::Protocol::Bt => DriverState::Bt(BtState::AwaitingSource),
+                crate::Protocol::Ed2k => DriverState::Ed2k(Ed2kState::AwaitingSource),
+            };
+            return Ok(TaskStatus { id, view, driver });
+        }
+        self.with_driver(id, view).await
+    }
+
+    async fn with_driver(
+        &self,
+        id: TaskId,
+        view: controller::TaskView,
+    ) -> Result<TaskStatus, Error> {
         let (tx, rx) = oneshot::channel();
         self.requests
-            .send(Request::State(task, tx))
+            .send(Request::State(id, view, tx))
             .await
             .map_err(|_| Error::Closed)?;
-        rx.await.map_err(|_| Error::Closed)?
+        rx.await.map_err(|_| Error::Closed)
     }
 
     /// 未绑定的已完成任务仍返回 Completed。查询不会重新添加或启动任务。

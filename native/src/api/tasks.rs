@@ -233,22 +233,28 @@ impl Service {
     ) -> Result<Value, Error> {
         let id = task.id;
         let mut data = super::status::summary(task)?;
+        let metrics = self.kernel.management().task_metrics(id).await?;
         if display {
-            data["connection_count"] = value(self.kernel.task_connection_count(id))?;
+            // 页面只读取完成时间和下载曲线。管理接口保留完整诊断数据。
+            data["metrics"] = json!({
+                "completed_at_ms": task.view.task.completed_at_ms,
+                "download_history": metrics.speed_history.iter().map(|s| s.download).collect::<Vec<_>>(),
+            });
         } else {
             data["connections"] = value(self.kernel.management().connections(id).await?)?;
+            let mut body = Value::Object(Default::default());
+            body["download"] = value(self.kernel.task_transferred(id, Direction::Download))?;
+            if task.view.task.protocol != Protocol::Http {
+                body["upload"] = value(self.kernel.task_transferred(id, Direction::Upload))?;
+            }
+            data["session_body"] = body;
+            data["metrics"] = value(metrics)?;
         }
-        // 与 /traffic 的 Task 层同源。列表不读取流量，打开详情时也无需额外 HTTP 往返。
-        let mut body = Value::Object(Default::default());
-        body["download"] = value(self.kernel.task_transferred(id, Direction::Download))?;
-        if task.view.task.protocol != Protocol::Http {
-            body["upload"] = value(self.kernel.task_transferred(id, Direction::Upload))?;
-        }
-        data["session_body"] = body;
-        data["metrics"] = value(self.kernel.management().task_metrics(id).await?)?;
         match task.view.task.protocol {
             Protocol::Http => {
-                data["output"] = value(self.kernel.http_output(id).await?)?;
+                if !display {
+                    data["output"] = value(self.kernel.http_output(id).await?)?;
+                }
                 // written 仅用于实时展示，恢复库只会保存 next。
                 let pieces = self.kernel.http_pieces(id).await?;
                 data["pieces"] = Value::Array(
@@ -262,13 +268,14 @@ impl Service {
                         .collect(),
                 );
             }
-            Protocol::Bt => {
+            Protocol::Bt if !display => {
                 data["announce_after_complete"] =
                     value(self.kernel.saved_bt_announce_after_complete(id).await?)?;
             }
-            Protocol::Ed2k => {
+            Protocol::Ed2k if !display => {
                 data["output"] = value(self.kernel.management().ed2k_output(id).await?)?;
             }
+            Protocol::Bt | Protocol::Ed2k => {}
         }
         Ok(data)
     }

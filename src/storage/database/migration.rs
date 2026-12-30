@@ -271,3 +271,26 @@ pub(super) fn identities(tx: &Transaction<'_>) -> Result<(), Error> {
     }
     Ok(())
 }
+
+/// 旧版本只在可选统计中记录完成时间。缺失历史时保留未知时间。
+pub(super) fn completion_times(tx: &Transaction<'_>) -> Result<(), Error> {
+    let recognized: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='state')
+         AND EXISTS(SELECT 1 FROM pragma_table_info('task_resume') WHERE name='metrics')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !recognized {
+        return Err(Error::InvalidStore);
+    }
+    tx.execute(
+        "UPDATE tasks AS t SET state=CAST(json_set(CAST(t.state AS TEXT),
+         '$.completed_at_ms', json_extract(CAST(r.metrics AS TEXT),'$.completed_at_ms')) AS BLOB)
+         FROM task_resume AS r WHERE r.task=t.id
+         AND CASE WHEN json_valid(CAST(r.metrics AS TEXT)) THEN
+           json_type(CAST(r.metrics AS TEXT),'$.completed_at_ms')='integer'
+           AND json_extract(CAST(r.metrics AS TEXT),'$.completed_at_ms') >= 0 ELSE 0 END
+         AND CASE WHEN json_valid(CAST(t.state AS TEXT)) THEN json_extract(CAST(t.state AS TEXT),'$.completed')=1
+         AND json_extract(CAST(t.state AS TEXT),'$.completed_at_ms') IS NULL ELSE 0 END", [])?;
+    Ok(())
+}

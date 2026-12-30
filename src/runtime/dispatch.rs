@@ -398,8 +398,8 @@ impl Dispatcher {
                         self.bt.request(request, &self.h, self.config.network).await;
                         continue;
                     }
-                    Some(Request::State(id,reply)) => {
-                        let _ = reply.send(self.h.snapshot(id).await.map(|view| self.status(id, view)));
+                    Some(Request::State(id,view,reply)) => {
+                        let _ = reply.send(self.status(id, view));
                         continue;
                     }
                     Some(Request::List(rows, reply)) => {

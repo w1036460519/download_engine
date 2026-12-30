@@ -748,7 +748,7 @@ async fn timed_sharing_resumes_from_saved_service_time_without_charging_downtime
 }
 
 #[tokio::test]
-async fn metrics_distinguish_transfer_from_committed_bytes_and_survive_restarts() {
+async fn task_progress_and_completion_time_survive_restarts() {
     let f = Store::new();
     let (h, w) = f.open().await;
     let id = create(
@@ -764,21 +764,13 @@ async fn metrics_distinguish_transfer_from_committed_bytes_and_survive_restarts(
     write(&h, &lease, 0, b"abcd").await.unwrap();
     write(&h, &lease, 4, b"efgh").await.unwrap();
     h.verify_unit(&lease, v1(0, b"abcd")).await.unwrap();
-    let sample = h.management().task_metrics(id).await.unwrap();
-    assert_eq!(
-        (
-            sample.total_done,
-            sample.total_download,
-            sample.selected_size
-        ),
-        (4, 8, Some(8))
-    );
-    assert!(sample.completed_at_ms.is_none());
+    let task = h.snapshot(id).await.unwrap().task;
+    assert_eq!((task.recoverable, task.selected_size), (4, Some(8)));
+    assert!(task.completed_at_ms.is_none());
     drop(lease);
     close(h, w).await;
     let (h, w) = f.open().await;
-    let sample = h.management().task_metrics(id).await.unwrap();
-    assert_eq!((sample.total_done, sample.total_download), (4, 8));
+    assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 4);
     let lease = h.download_ready(id).await.unwrap();
     write(&h, &lease, 4, b"efgh").await.unwrap();
     h.verify_unit(&lease, v1(4, b"efgh")).await.unwrap();
@@ -786,10 +778,9 @@ async fn metrics_distinguish_transfer_from_committed_bytes_and_survive_restarts(
     drop(lease);
     close(h, w).await;
     let (h, w) = f.open().await;
-    let sample = h.management().task_metrics(id).await.unwrap();
-    assert_eq!((sample.total_done, sample.total_download), (8, 12));
-    assert!(sample.completed_at_ms.is_some());
-    assert!(sample.started_at_ms <= sample.completed_at_ms);
+    let task = h.snapshot(id).await.unwrap().task;
+    assert_eq!(task.recoverable, 8);
+    assert!(task.completed_at_ms.is_some());
     apply(&h, Command::Remove(id)).await.unwrap();
     assert!(matches!(
         h.management().task_metrics(id).await,

@@ -1,7 +1,4 @@
-use crate::{
-    api::{Logs, Service},
-    config::Settings,
-};
+use crate::{api::Service, config::Settings};
 use axum::{
     Router,
     body::Bytes,
@@ -13,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use download_protocol::{Event, Message, Record, Reply, Request, event::Kind};
+use download_protocol::{Event, Message, Reply, Request, event::Kind};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -22,7 +19,6 @@ use tokio_util::sync::CancellationToken;
 pub struct Host {
     #[cfg(feature = "peers")]
     pub peers: crate::peers::Peers,
-    pub logs: Logs,
     pub stop: CancellationToken,
     pub service: RwLock<Option<Service>>,
 }
@@ -39,7 +35,7 @@ impl Host {
                 Err(-3)
             };
         }
-        let service = Service::open(settings, self.logs.clone()).await?;
+        let service = Service::open(settings).await?;
         if !service.settings.start_offline && service.schedule_sources().await.is_err() {
             let _ = service.kernel.shutdown().await;
             return Err(-5);
@@ -185,15 +181,7 @@ async fn call(
                 .await,
         );
     }
-    let result = execute(
-        service,
-        method.as_str(),
-        &path,
-        params,
-        request.torrent,
-        false,
-    )
-    .await;
+    let result = execute(service, method.as_str(), &path, params, request.torrent).await;
     #[cfg(feature = "peers")]
     if result.code == 0 && matches!(path.as_str(), "online" | "network-changed") {
         h.peers.sync(h.clone(), service).await;
@@ -206,31 +194,30 @@ pub async fn execute(
     path: &str,
     params: serde_json::Value,
     torrent: Vec<u8>,
-    remote: bool,
 ) -> Reply {
-    let mut result = service
-        .execute(
+    use download_kernel::Error;
+    let result = service
+        .dispatch(
             method,
             &format!("/{path}"),
             params.to_string().as_bytes(),
             torrent,
-            remote,
         )
         .await;
-    let map = result.as_object_mut().unwrap();
-    Reply {
-        code: map.remove("code").and_then(|v| v.as_i64()).unwrap_or(1) as i32,
-        message: map
-            .remove("msg")
-            .unwrap_or_default()
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        data: map.remove("data").map(Into::into),
-        diagnostics: if remote {
-            None
-        } else {
-            Some(Record::from(std::mem::take(map)))
+    match result {
+        Ok(data) => Reply {
+            data: Some(data.into()),
+            ..Default::default()
+        },
+        Err(error) => Reply {
+            code: match error {
+                Error::InvalidInput => 3,
+                Error::Closed => 1,
+                _ => 5,
+            },
+            message: error.to_string(),
+            data: Some(serde_json::Value::Null.into()),
+            ..Default::default()
         },
     }
 }

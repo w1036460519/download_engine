@@ -69,7 +69,7 @@ impl Management {
         }
     }
 
-    /// 返回恢复快照及最新已提交进度。查询本身不取样，也不写数据库。
+    /// 返回可选的下载速率历史。进度和完成时间从任务快照读取。
     pub async fn task_metrics(&self, id: TaskId) -> Result<super::TaskMetrics, Error> {
         match self.observe(|tx| Query::Metrics(id, tx)).await? {
             Some(metrics) => Ok(metrics),

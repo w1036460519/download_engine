@@ -169,19 +169,37 @@ impl Service {
         let request: ReadChanges = decode(body)?;
         // 两个并发观察者不能按相反顺序提交旧、新快照。
         let mut feed = self.changes.lock().await;
-        // 仅在驱动或管理状态变化时扫描任务表。单独的连接/正文变化按 ID 更新，
-        // 成功读完快照才推进进度，失败或请求取消仍可重试。
-        let rows = if feed.driver.has_changed().map_err(|_| Error::Closed)? {
-            let mut observed = feed.driver.clone();
+        // 先取走本批 ID，查询期间新增的 I/O 留给下一次通知。
+        let mut observed = feed.driver.clone();
+        let full = feed.driver.has_changed().map_err(|_| Error::Closed)?;
+        if full {
             observed.borrow_and_update();
-            let rows = self.kernel.task_list().await?;
-            feed.driver = observed;
-            Some(rows)
-        } else {
-            None
-        };
+        }
         let details = self.kernel.take_io_changes();
-        feed.update(rows, details);
+        if full || details.as_ref().is_none_or(|ids| !ids.is_empty()) {
+            // 查询失败或被取消时，下次读取必须重新采样。
+            feed.driver.mark_changed();
+            if full || details.is_none() {
+                let rows = self.kernel.task_list().await?;
+                feed.update(Some(rows), details);
+            } else if let Some(ids) = details {
+                // 速率归零可能只有 I/O 事件。仅记录 ID 会把旧速率重复发送给宿主。
+                for id in ids {
+                    match self.kernel.task_status(id).await {
+                        Ok(mut row) => {
+                            row.view.task.served = Duration::ZERO;
+                            feed.last.insert(id, row);
+                        }
+                        Err(Error::Missing) => {
+                            feed.last.remove(&id);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    feed.record(id);
+                }
+            }
+            feed.driver = observed;
+        }
         let mut page = feed.read(request.cursor.as_deref());
         if page["reset"] == false {
             // 与游标使用同一次采样。增量只携带公开状态，不读取来源、路径和文件数组。
@@ -193,6 +211,12 @@ impl Service {
             for id in ids {
                 if let Some(row) = feed.last.get(&id) {
                     let mut summary = super::status::summary(*row)?;
+                    // 变更事件只推送列表展示和任务控制所需的字段。
+                    if let Some(task) = summary["view"]["task"].as_object_mut() {
+                        for key in ["served", "shareable", "uploaded", "recoverable"] {
+                            task.remove(key);
+                        }
+                    }
                     if unavailable.contains(&id) {
                         summary["state"] = json!("Failed");
                         summary["failure_kind"] = json!("source");

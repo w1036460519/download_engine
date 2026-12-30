@@ -20,7 +20,7 @@ impl Database {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(raw.map(decode).transpose()?.unwrap_or_default())
+        Ok(raw.and_then(|bytes| decode(bytes).ok()).unwrap_or_default())
     }
 
     pub(crate) fn save_metrics(&mut self, changes: &[(TaskId, TaskMetrics)]) -> Result<(), Error> {

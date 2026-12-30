@@ -2,7 +2,6 @@
 import ctypes
 from gateway_codec import record, pb, decode
 from websockets.sync.client import connect
-import errno
 import hashlib
 import http.client
 import http.server
@@ -39,7 +38,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
 class LoopbackApi(unittest.TestCase):
     """Shared management API assertions for native smoke and soak runs."""
 
-    def call(self, path, data=None, *, code=0, diagnostics=None):
+    def call(self, path, data=None, *, code=0):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         torrent = b""
         if path == "bt/preview":
@@ -54,10 +53,10 @@ class LoopbackApi(unittest.TestCase):
                          headers={"Content-Type": "application/x-protobuf"})
             reply = conn.getresponse()
             self.assertEqual(reply.status, 200)
-            result = decode(reply.read())
+            raw = reply.read()
+            self.assertFalse(pb.Reply.FromString(raw).HasField("diagnostics"), path)
+            result = decode(raw)
             self.assertEqual(result["code"], code, (path, result))
-            if diagnostics is not None:
-                diagnostics.extend(result.get("storage_events", []))
             return result["data"]
         finally:
             conn.close()
@@ -72,8 +71,8 @@ class LoopbackApi(unittest.TestCase):
                     fingerprint=meta["fingerprint"], directory=root, name=path.stem,
                     selected=[f["file_id"] for f in meta["files"]] if selected is None else selected)
 
-    def command(self, cmd, *, diagnostics=None):
-        r = self.call("commands", {"command": cmd}, diagnostics=diagnostics)
+    def command(self, cmd):
+        r = self.call("commands", {"command": cmd})
         self.assertEqual(r["phase"], {"Finished": {"Ok": "Applied"}})
         return r["operation_id"]
 
@@ -389,7 +388,9 @@ class NativeTest(LoopbackApi):
             else:
                 self.assertIs(row["view"]["task"]["paused"], paused)
                 self.assertNotIn("connections", row)
-                self.assertEqual(row["connection_count"], len(self.call("tasks/detail", key)["connections"]))
+                self.assertFalse({"connection_count", "session_body", "announce_after_complete", "output"} & row.keys())
+                self.assertEqual(set(row["metrics"]), {"download_history", "completed_at_ms"})
+                self.assertIsInstance(row["metrics"]["download_history"], list)
         self.call("commands", {"command": {"Remove": key["task_id"]}}, code=5)
         self.assertEqual(self.call("tasks/list", {}), [])
         # Reads cannot produce another notification and start a request loop.
@@ -462,16 +463,17 @@ class NativeTest(LoopbackApi):
             detail = self.call("tasks/inspect", first)
             self.assertEqual(detail["view"]["task"]["policy"], {"Ratio": 3})
             self.assertTrue(detail["view"]["task"]["paused"])
-            self.assertFalse(detail["announce_after_complete"])
+            self.assertNotIn("announce_after_complete", detail)
+            self.assertFalse(self.call("tasks/detail", first)["announce_after_complete"])
         self.stop()
         self.port = self.launch()
         self.assertNotIn("tracker_update", self.call("tasks/inspect", first)["display"])
-        self.assertFalse(self.call("tasks/inspect", first)["announce_after_complete"])
+        self.assertFalse(self.call("tasks/detail", first)["announce_after_complete"])
         before = self.call("tasks/changes", {})["cursor"]
         updated = self.call("bt/trackers/update", dict(first, urls=[t2], announce_after_complete=True))
         self.assertEqual((updated["duplicated"], updated["total"]), (1, 2))
         self.assertEqual(self.call("tasks/changes", dict(cursor=before))["task_ids"], [first["task_id"]])
-        self.assertTrue(self.call("tasks/inspect", first)["announce_after_complete"])
+        self.assertTrue(self.call("tasks/detail", first)["announce_after_complete"])
         self.assertEqual(len(self.call("tasks/list", {})), 1)
 
     def test_changes_are_per_client_and_only_missing_tasks_return_null(self):
@@ -495,7 +497,13 @@ class NativeTest(LoopbackApi):
         self.assertEqual(self.call("tasks/list", dict(task_ids=[])), [])
         self.assertEqual(first["display"]["name"], "one")
         Path(entry["output"]).unlink()
-        self.assertEqual(self.call("tasks/inspect", key)["display"], first["display"])
+        paused = self.call("tasks/inspect", key)
+        self.assertEqual(paused["display"], first["display"])
+        self.assertEqual(paused["state"], "Paused")
+        self.assertEqual(paused["view"]["download_rate"], 0)
+        self.assertEqual(paused["metrics"]["download_history"], [])
+        self.assertIsNone(paused["view"]["task"]["completed_at_ms"])
+        self.assertNotIn("connections", paused)
         self.command({"Priority": [task_id, 2]})
         updated = self.call("tasks/changes", dict(cursor=changed["cursor"]))
         self.assertEqual(updated["task_ids"], [task_id])
@@ -755,7 +763,7 @@ class NativeTest(LoopbackApi):
         with listener.accept()[0] as conn:
             receive, send = handshake(conn, False)
             self.assertEqual(receive(), b"\x05\0")
-            self.assertGreaterEqual(self.call("tasks/inspect", key)["connection_count"], 1)
+            self.assertGreaterEqual(len(self.call("tasks/detail", key)["connections"]), 1)
             send(b"\x05\x80")
             self.assertEqual(receive(), b"\x02")
             send(b"")
@@ -811,7 +819,7 @@ class NativeTest(LoopbackApi):
             self.assertEqual(display["lengths"], [len(payload)])
             self.assertEqual(display["verified_bytes"], [len(payload)])
 
-        self.assertEqual(detail["connection_count"], 0)
+        self.assertEqual(self.call("tasks/detail", key)["connections"], [])
         self.assertNotIn("tracker_update", detail["display"])
         self.command({"Priority": [key["task_id"], 2]})
         # 模拟 Flutter 启动前后同步分享设置，未达到目标也不能恢复已完成的任务。
@@ -920,7 +928,7 @@ class NativeTest(LoopbackApi):
                          (json.dumps(data).encode(), task_id))
             conn.commit()
         self.port = self.launch()
-        self.assertEqual(self.call("tasks/inspect", key)["connection_count"], 0)
+        self.assertEqual(len(self.call("tasks/detail", key)["connections"]), 0)
         for route in ("bt/peers", "bt/trackers"):
             self.call(route, key, code=5)
         updated = self.call("bt/trackers/update", dict(key, urls=[site], announce_after_complete=False))
@@ -1203,18 +1211,16 @@ class NativeTest(LoopbackApi):
             if missing_parent:
                 directory.rmdir()
             self.port = self.launch()
-            events = []
-            self.assertEqual(len(self.call("tasks", diagnostics=events)), 1)
+            self.assertEqual(len(self.call("tasks")), 1)
             self.command({"Resume": {"Task": task["task_id"]}})
-            view = self.call("tasks/detail", task, diagnostics=events)["view"]
+            view = self.call("tasks/detail", task)["view"]
             self.assertFalse(view["recovery_blocked"])
             self.assertFalse(view["task"]["paused"])
-            self.assertEqual(events, [])
             self.stop()
             self.assertFalse(output.exists())
             self.assertEqual(directory.exists(), not missing_parent)
 
-    def test_purge_logs_unsafe_output_but_still_emits_removal_and_releases_other_paths(self):
+    def test_purge_skips_unsafe_output_and_emits_removal_and_releases_other_paths(self):
         info = (b"d5:filesld6:lengthi2e4:pathl1:aeed6:lengthi2e4:pathl1:beee"
                 b"4:name1:x12:piece lengthi4e6:pieces20:" + hashlib.sha1(b"XYab").digest() + b"e")
         torrent = self.root / "purge.torrent"
@@ -1232,11 +1238,7 @@ class NativeTest(LoopbackApi):
         personal = a / "private.txt"
         personal.write_bytes(b"external")
         cursor = self.call("tasks/changes", {})["cursor"]
-        events = []
-        self.command({"Purge": task_id}, diagnostics=events)
-        self.assertTrue(any(e["op"] == "remove_unsafe_path" for e in events), events)
-        self.assertNotIn(str(self.root), json.dumps(events))
-        self.assertNotIn("private.txt", json.dumps(events))
+        self.command({"Purge": task_id})
         self.assertEqual(personal.read_bytes(), b"external")
         self.assertFalse(b.exists() or parts.exists())
         changed = self.call("tasks/changes", dict(cursor=cursor))
@@ -1250,22 +1252,12 @@ class NativeTest(LoopbackApi):
         self.assertEqual(self.call("tasks"), [])
         self.assertEqual(personal.read_bytes(), b"external")
 
-    def test_storage_error_reaches_host_once_without_names_or_links(self):
-        events = []
+    def test_storage_error_keeps_business_code_without_diagnostics(self):
         path = self.root / "missing-private-dir" / "secret-name"
         source = dict(kind="ed2k", link="ed2k://|file|hidden|1|BDE52CB31DE33E46245E05FBDBD6FB24|/",
                       output=str(path))
-        self.call("tasks/add", dict(source=source, paused=True), code=5, diagnostics=events)
-        self.assertEqual(len(events), 1)
-        event, = events
-        self.assertEqual(event["op"], "resolve_parent")
-        self.assertEqual(event["kind"], "NotFound")
-        self.assertIsInstance(event["code"], int)
-        self.assertFalse(event["fallback"])
-        for secret in ["secret-name", "missing-private-dir", "BDE52CB31", str(self.root)]:
-            self.assertNotIn(secret, json.dumps(events))
-        self.assertEqual(self.call("tasks", diagnostics=events), [])
-        self.assertEqual(len(events), 1)
+        self.call("tasks/add", dict(source=source, paused=True), code=5)
+        self.assertEqual(self.call("tasks"), [])
         # The next ordinary download still succeeds.
         source["output"] = str(self.root / "ok")
         key = self.call("tasks/add", dict(source=source, paused=True))
@@ -1278,15 +1270,10 @@ class NativeTest(LoopbackApi):
         output = directory / "hidden"
         source = dict(kind="ed2k", link="ed2k://|file|hidden|1|BDE52CB31DE33E46245E05FBDBD6FB24|/",
                       output=str(output))
-        events = []
         try:
-            self.call("tasks/add", dict(source=source, paused=True), code=5, diagnostics=events)
+            self.call("tasks/add", dict(source=source, paused=True), code=5)
             self.assertEqual(self.call("tasks"), [])
             self.assertFalse(output.exists())
-            event, = events
-            self.assertEqual((event["op"], event["kind"], event["code"]),
-                             ("create", "PermissionDenied", errno.EACCES))
-            self.assertFalse(event["fallback"])
         finally:
             directory.chmod(0o700)
         key = self.call("tasks/add", dict(source=source, paused=True))
@@ -1294,7 +1281,7 @@ class NativeTest(LoopbackApi):
         self.command({"Purge": key["task_id"]})
 
     @unittest.skipIf(os.name == "posix" and os.geteuid() == 0, "root bypasses directory permissions")
-    def test_purge_with_inaccessible_file_logs_once_and_never_retries(self):
+    def test_purge_with_inaccessible_file_never_retries(self):
         directory = self.root / "protected"
         directory.mkdir()
         request = dict(link="http://127.0.0.1:45550/private.bin", directory=str(directory), paused=True)
@@ -1302,7 +1289,6 @@ class NativeTest(LoopbackApi):
         path = Path(entry["output"])
         task_id = entry["task_id"]
         cursor = self.call("tasks/changes", {})["cursor"]
-        events = []
         with ExitStack() as stack:
             if os.name == "nt":
                 # A normal Windows file handle permits reads and writes, but not deletion.
@@ -1310,20 +1296,14 @@ class NativeTest(LoopbackApi):
             else:
                 directory.chmod(0o500)
                 stack.callback(directory.chmod, 0o700)
-            self.command({"Purge": task_id}, diagnostics=events)
+            self.command({"Purge": task_id})
             self.assertTrue(path.is_file())
-        event, = events
-        self.assertEqual(event["op"], "remove")
-        self.assertNotIn("private.bin", json.dumps(events))
-        self.assertNotIn(str(directory), json.dumps(events))
         self.assertEqual(self.call("tasks/changes", dict(cursor=cursor))["task_ids"], [task_id])
         self.assertIsNone(self.call("tasks/inspect", dict(task_id=task_id)))
         self.assertEqual(self.call("tasks/owned", dict(paths=[str(path)])), [False])
         self.stop()
         self.port = self.launch()
-        again = []
-        self.assertEqual(self.call("tasks/list", {}, diagnostics=again), [])
-        self.assertEqual(again, [])
+        self.assertEqual(self.call("tasks/list", {}), [])
         self.assertTrue(path.exists())
         self.assertEqual(Path(self.call("tasks/add", request)["output"]).name, "private（1）.bin")
 

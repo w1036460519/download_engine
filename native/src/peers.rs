@@ -540,15 +540,7 @@ async fn handle(
                         params["directory"] = json!(dir)
                     }
                 }
-                execute(
-                    service,
-                    &call.method,
-                    &call.route,
-                    params,
-                    req.torrent,
-                    true,
-                )
-                .await
+                execute(service, &call.method, &call.route, params, req.torrent).await
             } else {
                 Reply::error(4, "permission denied")
             };

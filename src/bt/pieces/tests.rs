@@ -99,10 +99,9 @@ async fn claimed_piece_maps_real_bytes_and_publishes_only_shareable_pieces() {
     let task = task(&h, &dir).await;
     assert_eq!(task.left(), 11);
     // 总大小包含未选文件，排除虚拟填充。只有实际选择的文件计入用户进度分母。
-    let metrics = h.management().task_metrics(task.id()).await.unwrap();
     assert_eq!(
-        (metrics.total_size, metrics.selected_size),
-        (Some(11), Some(10))
+        h.snapshot(task.id()).await.unwrap().task.selected_size,
+        Some(10)
     );
     let mut cross = task.claim(&offered(1), 0).unwrap();
     assert_eq!((cross.index, cross.offset, cross.length), (1, 4, 4));

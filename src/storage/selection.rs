@@ -53,6 +53,11 @@ impl Database {
                 ranges.push(unit.range);
             }
             state.completed = done == plan.selected;
+            if state.completed {
+                state.completed_at_ms.get_or_insert_with(crate::task::now_ms);
+            } else {
+                state.completed_at_ms = None;
+            }
             state.manifest = Some(plan.clone());
             // 目录、文件清单、有效片和选择状态一并提交。
             let tx = self.conn.transaction()?;

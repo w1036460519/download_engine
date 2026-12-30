@@ -58,15 +58,10 @@ fn start() -> Result<i32, i32> {
         return e.port().map(|_| 0);
     }
     let host = Arc::new(Host::default());
-    let logs = host.logs.clone();
     let runtime = Builder::new_multi_thread()
         .worker_threads(3)
         .thread_name("download-kernel")
         .enable_all()
-        .on_thread_start(move || {
-            logs.storage.attach_worker();
-            logs.transfers.attach_worker();
-        })
         .build()
         .map_err(|_| -1)?;
     let mut engine = Engine {

@@ -496,18 +496,9 @@ impl Worker {
                 let _ = reply.send(Ok(self.network.dht_lease()));
             }
             Message::StoredMetrics(id, reply) => {
-                let result = if let Some(row) = self.engine.archived.get(&id).copied() {
-                    self.database(Change::Stable, move |db| {
-                        let mut data = db.stored_metrics(id)?;
-                        let task = row.view.task;
-                        data.total_upload = task.uploaded;
-                        data.total_done = task.recoverable;
-                        data.selected_size = task.selected_size;
-                        data.total_size.get_or_insert(task.size);
-                        data.share_duration_ms = task.served.as_millis() as u64;
-                        Ok(data)
-                    })
-                    .await
+                let result = if self.saved_history(id) {
+                    self.database(Change::Stable, move |db| db.stored_metrics(id))
+                        .await
                 } else {
                     self.metrics.view(&self.engine, id)
                 };

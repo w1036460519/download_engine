@@ -68,6 +68,7 @@ pub enum Share {
 pub struct Snapshot {
     pub protocol: Protocol,
     pub download: Download,
+    pub completed_at_ms: Option<u64>,
     pub share: Share,
     pub policy: SharePolicy,
     /// 独立于暂停、收尾和策略达标。只有显式恢复分享才会清除。

@@ -186,6 +186,7 @@ impl Engine {
             policy: p.policy,
             uploaded: p.uploaded,
             served: p.elapsed(),
+            completed_at_ms: p.completed_at_ms,
             completed: t
                 .deferred_completion
                 .map_or(p.completed_size.is_some(), |(_, completed)| completed),
@@ -214,6 +215,7 @@ impl Engine {
         p.policy = s.policy;
         p.uploaded = s.uploaded;
         p.served = s.served;
+        p.completed_at_ms = s.completed_at_ms;
         if recovered.blocked.is_none()
             && s.completed
             && Some(t.durable.bytes) == t.selected_size()

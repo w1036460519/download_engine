@@ -18,7 +18,7 @@ use std::{
 };
 
 const APPLICATION_ID: i32 = 0x514B444C;
-const VERSION: i32 = 10;
+const VERSION: i32 = 11;
 
 #[cfg(test)]
 mod tests;
@@ -205,8 +205,12 @@ impl Database {
             migration::identities(&tx)?;
         } else if app == APPLICATION_ID && version == 9 {
             migration::single_hash(&tx)?;
-        } else if app != APPLICATION_ID || version != VERSION {
+        } else if app != APPLICATION_ID || !matches!(version, 10 | VERSION) {
             return Err(Error::InvalidStore);
+        }
+        if app == APPLICATION_ID && (7..VERSION).contains(&version) {
+            migration::completion_times(&tx)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
         }
         let (raw, last_id): (Vec<u8>, i64) = tx.query_row(
             "SELECT value,revision FROM config WHERE key='kernel/namespace'",
@@ -454,7 +458,7 @@ impl Database {
                         if header.id != id {
                             return Err(Error::InvalidStore);
                         }
-                        if let Some(summary) = header.archive(data)? {
+                        if let Some(summary) = header.archive()? {
                             archived.push((id, header.key, summary));
                             continue;
                         }
@@ -465,10 +469,7 @@ impl Database {
                         return Err(Error::InvalidStore);
                     }
                     if let Some(data) = data {
-                        metrics.insert(
-                            id,
-                            serde_json::from_slice(data).map_err(|_| Error::InvalidStore)?,
-                        );
+                        metrics.insert(id, serde_json::from_slice(data).unwrap_or_default());
                     }
                     batch.push(state);
                 }
@@ -501,7 +502,7 @@ struct Header {
 }
 
 impl TaskState<Header> {
-    fn archive(&self, metrics: Option<&[u8]>) -> Result<Option<super::Archived>, Error> {
+    fn archive(&self) -> Result<Option<super::Archived>, Error> {
         use crate::{
             Download, Protocol, Share, Snapshot,
             controller::{TaskRates, TaskView},
@@ -522,20 +523,10 @@ impl TaskState<Header> {
         } else {
             manifest.selected
         };
-        #[derive(serde::Deserialize)]
-        struct Peaks {
-            max_download_rate: u64,
-            max_upload_rate: u64,
-        }
-        let mut rates = TaskRates::default();
-        if let Some(raw) = metrics {
-            let peaks: Peaks = serde_json::from_slice(raw).map_err(|_| Error::InvalidStore)?;
-            rates.max_download_rate = peaks.max_download_rate;
-            rates.max_upload_rate = peaks.max_upload_rate;
-        }
         let mut task = Snapshot {
             protocol,
             download: Download::Completed,
+            completed_at_ms: self.completed_at_ms,
             share: Share::Unsupported,
             policy: self.policy,
             manual_stop: self.manual_stop,
@@ -566,7 +557,7 @@ impl TaskState<Header> {
             ),
             view: TaskView {
                 task,
-                rates,
+                rates: TaskRates::default(),
                 needs_prepare: false,
                 recovery_blocked: false,
                 priority: self.priority,

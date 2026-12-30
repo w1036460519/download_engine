@@ -9,7 +9,6 @@ use download_kernel::{
     Direction, Error, Scope, TaskId,
     controller::{Command, OperationId, Receipt, Target},
     runtime::{BtTask, Runtime},
-    storage::StorageLog,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,12 +20,6 @@ use tokio::sync::Mutex;
 
 type LayoutJobs = HashMap<TaskId, tokio::task::JoinHandle<Result<(), Error>>>;
 
-#[derive(Default, Clone)]
-pub struct Logs {
-    pub storage: StorageLog,
-    pub transfers: download_kernel::diagnostics::TransferLog,
-}
-
 pub struct Service {
     pub events: tokio::sync::watch::Receiver<()>,
     changes: Arc<Mutex<changes::Changes>>,
@@ -36,7 +29,6 @@ pub struct Service {
     pub settings: Settings,
     pub kernel: Runtime,
     sources: Sources,
-    logs: Logs,
     inbound: Value,
     /// 系统网络事件可变化，只有显式设置才能解除用户禁网。
     network_policy: Mutex<NetworkPolicy>,
@@ -70,7 +62,7 @@ fn receipt(r: Receipt) -> Result<Value, Error> {
 }
 
 impl Service {
-    pub async fn open(settings: Settings, logs: Logs) -> Result<Self, i32> {
+    pub async fn open(settings: Settings) -> Result<Self, i32> {
         let sources = Sources::new(&settings)?;
         let mut kernel = Runtime::open_task_scoped(settings.runtime()?, &settings.document_path)
             .await
@@ -87,7 +79,6 @@ impl Service {
             adding: Arc::default(),
             inbound,
             network_policy: Mutex::default(),
-            logs,
             settings,
             kernel,
             sources,
@@ -97,49 +88,11 @@ impl Service {
         Ok(service)
     }
 
-    pub async fn execute(
-        &self,
-        method: &str,
-        path: &str,
-        body: &[u8],
-        torrent: Vec<u8>,
-        remote: bool,
-    ) -> Value {
-        let mut response = match self.dispatch(method, path, body, torrent).await {
-            Ok(data) => json!({"code":0,"msg":"","data":data}),
-            Err(error) => json!({"code":match error{Error::InvalidInput=>3,Error::Closed=>1,_=>5},
-                "msg":error.to_string(),"error":error,"data":null}),
-        };
-        // 异步写盘故障也随下一次已鉴权的请求送到宿主。诊断不影响业务结果。
-        if remote {
-            return response;
-        }
-        let events = self.logs.storage.drain();
-        if !events.is_empty() {
-            response["storage_events"] = json!(events);
-        }
-        for event in self.logs.transfers.drain() {
-            use download_kernel::Protocol;
-            let key = match event.protocol {
-                Protocol::Ed2k => "ed2k_events",
-                Protocol::Bt => "bt_events",
-                Protocol::Http => "http_events",
-            };
-            if response.get(key).is_none() {
-                response[key] = json!([]);
-            }
-            if let Some(events) = response[key].as_array_mut() {
-                events.push(json!(event));
-            }
-        }
-        response
-    }
-
     #[cfg(test)]
     async fn route(&self, method: &str, path: &str, body: &[u8]) -> Result<Value, Error> {
         self.dispatch(method, path, body, vec![]).await
     }
-    async fn dispatch(
+    pub(crate) async fn dispatch(
         &self,
         method: &str,
         path: &str,

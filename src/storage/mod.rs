@@ -117,6 +117,8 @@ pub(crate) struct TaskState<M = Manifest> {
     #[serde(default)]
     pub served: std::time::Duration,
     pub completed: bool,
+    #[serde(default)]
+    pub completed_at_ms: Option<u64>,
     pub manifest: Option<M>,
     #[serde(default)]
     pub stream_end: Option<StreamEnd>,

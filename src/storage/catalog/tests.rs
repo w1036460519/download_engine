@@ -554,6 +554,7 @@ fn invalid_input_or_unwritable_source_never_commits_a_partial_add() {
         uploaded: 0,
         served: std::time::Duration::ZERO,
         completed: false,
+        completed_at_ms: None,
         manifest: None,
         stream_end: None,
         http_length: None,

@@ -65,8 +65,7 @@ async fn app_config_round_trips_objects_null_and_deletion_across_restarts() {
     let key = br#"{"key":"kernel/settings"}"#;
     for restart in [false, true] {
         let settings = super::Settings::local(&serde_json::to_vec(&config).unwrap()).unwrap();
-        let service =
-            std::sync::Arc::new(Service::open(settings, Default::default()).await.unwrap());
+        let service = std::sync::Arc::new(Service::open(settings).await.unwrap());
         if !restart {
             assert_eq!(
                 service.route("POST", "/config/get", key).await.unwrap(),

@@ -66,7 +66,7 @@ Linux 用同名 `.so`。每轮先创建、查询和移除指定数量的暂停�
 
 ## 存储诊断
 
-默认启用，与 BT 调试开关独立。Rust 向标准错误输出 `[storage]` 和单行 JSON。每个原生运行时还暂存最多 32 条去重后的事件，通过下一次本机管理响应附带可选数组 `storage_events`，取出后清空。后台故障也可能附在成功的 JSON 响应中。宿主只按 `code` 判断当前请求结果。SSE 仅发送变更信号，没有管理响应时可查标准错误。
+Rust 默认向标准错误输出 `[storage]` 和单行 JSON，与 BT 调试开关独立。存储日志不随管理响应返回。宿主按 `code` 判断请求结果，通过任务状态和失败原因了解后台故障。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -75,15 +75,15 @@ Linux 用同名 `.so`。每轮先创建、查询和移除指定数量的暂停�
 | `offset`、`bytes` | 有读写范围时，记录文件内偏移和请求的字节数。实际已写入的进度以任务快照为准 |
 | `fallback` | `true` 表示可选能力已降级。稀疏请求被拒绝或目录同步不受支持时继续。实际文件的创建、读写或同步失败时为 `false` |
 
-Flutter 将诊断写入 `application/logs/log_YYYY-MM-DD.txt`。检索 `[引擎存储]` 查看 Rust 存储事件，检索 `[宿主存储]` 查看宿主侧目录等文件操作错误。降级记为 WARN，真实存储错误记为 ERROR。若日志所在卷也无法写入，文件日志可能缺失。
+Flutter 的 `[宿主存储]` 只记录宿主直接操作文件和目录时的错误。
 
 **日志容量**　存储事件在 Rust 侧使用紧凑 JSON。以一次回归中的 28 条 `[storage]` 事件为样本，按 UTF-8 计入相同前缀和单个换行，保留全部字段后共 3,933 字节。相同事件改用空格分隔的 `key=value`（保留空值）为 3,263 字节。两者相差约 24 字节/条。此对比只衡量序列化格式，不包含回环 HTTP 封装或 Flutter 中文日志的时间戳与描述。BT 调试事件已有独立的文本格式。
 
 ## 下载诊断
 
-Flutter 在 `application/logs/log_YYYY-MM-DD.txt` 中按 `[HTTP]`、`[BT]` 和 `[ED2K]` 标记协议。先按 `task` 关联同一任务。行首是 Flutter 收到日志的本地时间，`ms` 是事件发生时距本次内核启动的毫秒数，重启后重新计时。
+原生接口不收集或转发 HTTP、BT、ED2K 诊断日志。Flutter 忽略旧版内核附带的诊断字段。任务变更通知、操作回执和错误码照常返回。
 
-三种协议共用最近 128 条事件的缓冲区，连续相同事件合并为 `count`。事件随下一次本机管理响应分别通过 `http_events`、`bt_events`、`ed2k_events` 返回。退出前未取走的事件可能丢失。日志不包含链接、文件名、路径、内容哈希、令牌或远端地址。
+下列事件供直接使用 Rust 内核并显式绑定 `TransferLog` 的诊断工具参考。
 
 ### HTTP
 
@@ -186,7 +186,7 @@ try {
 | POST `/api/{clientId}/tasks/list` | `{}`。初次展示或重建列表时读取。可选 `task_ids` 只查询指定任务。包含任务快照及 `display`，不展开连接和 BT 文件数组 |
 | GET `/api/{clientId}/ws` | WebSocket 二进制 Event，包含设备 ID 和事件类型 |
 | POST `/api/{clientId}/tasks/changes` | 收到事件后按游标读取变化。无游标发 `{}`，有游标发 `{"cursor":"上次返回值"}`。返回 `cursor`、`reset`、去重后的 `task_ids`、增量列表摘要 `summaries`（仅在 `reset=false` 时返回）、删除标识 `removed` |
-| POST `/api/{clientId}/tasks/inspect` | `{"task_id":[1,2]}`。返回详情和 `display`，已绑定的 BT 任务带文件映射。`connection_count` 按可见物理连接去重，双向流计一次。任务不存在时成功返回 `null`。 |
+| POST `/api/{clientId}/tasks/inspect` | `{"task_id":[1,2]}`。返回任务状态和 `display`，已绑定的 BT 任务带文件映射。展示用 `metrics` 只含 `completed_at_ms` 和按时间排列的下载速率数组 `download_history`（字节/秒）。任务不存在时成功返回 `null`。 |
 | POST `/api/{clientId}/tasks/add` | 普通链接提交 `{"link":"https://example.org/a","directory":"/absolute/dir"}`。结构化入口改传 `{"source":{…}}`。返回 `task_id`，HTTP 和 ED2K 另有实际路径 `output`，导入种子另有 `outputs` 及 `layout_revision` |
 | POST `/api/{clientId}/tasks/lookup` | 可选的结构化查询，只接受 `{"source":{…}}`。HTTP 和 ED2K 使用请求的输出路径，导入种子使用 `request`，磁链使用 URI 和保存目录。命中返回当前回执，未命中返回 `null`。查询不创建任务、不改变暂停意图 |
 | POST `/api/{clientId}/tasks/owned` | `{"paths":["/absolute/path"]}`。每批 1–256 条已存在的绝对路径，按序返回是否为登记输出或其祖先目录。包含保留的未选输出和旧布局登记的整片文件。新布局的内部片缓存不属于用户输出。无法确认时宿主应取消文件删除 |
@@ -264,18 +264,9 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 - 下载目录临时离线或权限不足时，恢复目录后可对该任务点“继续”。内核等到下次获准调度才查文件。链接替换、元数据损坏等异常仍保留隔离。
 - `view.task.written` 为用户所选内容去重写入量，`verified` 和 `recoverable` 包含从数据库恢复的已验证量和断点量，数值不代表本次启动已读盘复核。正文流量读取 `/api/{clientId}/traffic` 的同一任务层 `usage.transferred`，单位为字节，计入重试，内核重启清零。上传累计量 `view.task.uploaded` 可跨重启保留。连接和控制报文单独统计。
 
-列表和详情的 `view.download_rate`、`view.upload_rate` 是当前正文速率，`view.max_download_rate`、`view.max_upload_rate` 是历史峰值，单位均为字节每秒。HTTP、BT 和 ED2K 共用控制器的采样逻辑。每个方向独立汇总同一任务所有连接的流量，约每 500 毫秒计算最近四个区间的总字节数除以实际总用时。断流时速率随窗口平滑回落，归零也会触发变更通知。暂停时结算最后一段，完成下载后仍可独立统计分享速率。
+列表和详情的 `view.download_rate`、`view.upload_rate` 为当前正文速率，单位为字节每秒。页面查询暂停或已完成任务时跳过协议驱动，速率为零。完成时间由任务记录 `view.task.completed_at_ms` 提供，未知时为空。展示接口在 `metrics.completed_at_ms` 保留兼容值。
 
-详情的 `metrics` 提供[跨会话统计](../src/controller/metrics.rs)，与当前运行的 `session_body` 分开。控制器通常每 5 秒批量保存变化的统计。重启时从 `task_resume.metrics` 恢复峰值和历史，重新建立测速窗口。异常退出可能漏掉最近一次提交后的增量。恢复进度依据 `task_resume.progress` 和任务完成状态。
-
-| 字段 | 含义 |
-| --- | --- |
-| `total_size`、`selected_size`、`total_done` | 真实文件总大小、已选大小和已提交的选中内容字节数。BT 的总大小包含未选文件，排除协议填充。尚未解析的大小可为 `null` |
-| `total_download`、`total_upload` | 累计收发正文，单位为字节。下载包含重试和跨文件片带来的额外字节 |
-| `max_download_rate`、`max_upload_rate` | 平滑速率的历史峰值，单位为字节每秒 |
-| `download_duration_ms`、`share_duration_ms` | 下载、可分享的累计时长，单位为毫秒 |
-| `started_at_ms`、`completed_at_ms`、`updated_at_ms` | 统计记录的开始、完成及最近更新时间，使用 Unix 毫秒。开始和完成时间可缺省 |
-| `speed_history` | 最多 100 个变化点，每项包含 Unix 毫秒 `at_ms` 及字节每秒 `download`、`upload`。相同的连续速度只记录一次，保留最近 50 个变化点，较早的点逐步合并 |
+管理详情的 `metrics.speed_history` 最多记录 100 个下载速率变化点，包含 Unix 毫秒 `at_ms` 和字节每秒 `download`。缺失或损坏时返回空数组。数据库版本 11 将旧完成时间迁入任务记录。续传只使用已提交的任务状态和断点。管理接口不再返回历史峰值、统计时长或重复的累计流量字段。
 
 ### BT 正文和连接周期
 
@@ -288,10 +279,10 @@ BT 绑定后，`inspect` 的 `display.outputs`、`file_ids`、`lengths` 和 `ver
 ### API 7 的诊断变更
 
 - 移除 `bt/peers` 和 `bt/trackers` 两个明细查询。追加地址和设置完成后通告仍调用 `bt/trackers/update`，直接使用操作回执。详情不再缓存和返回 `tracker_update`。
-- `session` 和 `tasks/changes` 不再提供 `bt_traffic`。`tasks/inspect` 保留 `connection_count`，需要物理连接明细时使用 `tasks/detail`。
-- 使用本机应用日志中的 `tracker`、`peer_connected`、`peer_verified` 和 `bt_error` 排查问题，无需启用调试开关。日志仅记录站点编号，隐藏访问参数。
+- `session` 和 `tasks/changes` 不再提供 `bt_traffic`。连接明细、会话流量和 BT 通告设置通过 `tasks/detail` 查询。
+- 需要排查 BT 连接时，参见「BT 详细调试」。Flutter 日志不包含节点事件。
 - 读取旧快照时兼容 `requests` 和 `attempted`，忽略旧的展示字段。首次保存会按新的字段集写回。旧内核可能无法恢复精简后的快照，部署时应配套升级。
-- 可按本次启动、任务编号、协议阶段和时间段分析日志。相邻重复事件使用 `count`，缺省为 1。宿主队列最多保留近期 128 条事件，排查时要考虑日志截断、重复连接、取消和未结束的请求。握手成功不能证明数据有效。
+- 分析连接时应区分重复连接、取消和未结束的请求。握手成功不能证明数据有效。
 
 ### 用户命令
 

@@ -159,6 +159,7 @@ fn upgrade_preserves_sources_snapshots_and_limits_without_replaying_inflight_com
         uploaded: 0,
         served: Duration::ZERO,
         completed: false,
+        completed_at_ms: None,
         manifest: None,
         stream_end: None,
         http_length: None,
@@ -307,6 +308,7 @@ fn partial_torrent(root: &Path, id: TaskId) -> (Vec<u8>, TaskState, crate::stora
         uploaded: 0,
         served: Duration::ZERO,
         completed: false,
+        completed_at_ms: None,
         manifest: Some(manifest),
         stream_end: None,
         http_length: None,
@@ -336,9 +338,7 @@ fn completed_unlimited_tasks_do_not_restore_managed_tasks_or_sampling_history() 
     db.save_metrics(&[(
         id,
         TaskMetrics {
-            max_download_rate: 42,
             speed_history: vec![SpeedSample::default()],
-            ..Default::default()
         },
     )])
     .unwrap();
@@ -353,7 +353,6 @@ fn completed_unlimited_tasks_do_not_restore_managed_tasks_or_sampling_history() 
     engine.index_completed(id, key, summary).unwrap();
     for _ in 0..2 {
         assert_eq!(engine.list_ids(), vec![id]);
-        assert_eq!(summary.view.rates.max_download_rate, 42);
         assert_eq!(
             db.completed_files(id, summary).unwrap().verified_bytes,
             vec![Some(8)]
@@ -383,13 +382,10 @@ fn startup_restores_speed_history_without_replacing_newer_piece_progress() {
 
     // 上次采样时还没有提交第一片，恢复应采用已经写入的位图。
     let stats = TaskMetrics {
-        total_download: 9,
         speed_history: vec![SpeedSample {
             at_ms: 500,
             download: 18,
-            upload: 0,
         }],
-        ..Default::default()
     };
     db.save_metrics(&[(id, stats)]).unwrap();
     drop(db);
@@ -403,8 +399,6 @@ fn startup_restores_speed_history_without_replacing_newer_piece_progress() {
     );
     assert_eq!(recovered.metrics.len(), 1);
     let metrics = &recovered.metrics[&id];
-    assert_eq!(metrics.total_done, 0);
-    assert_eq!(metrics.total_download, 9);
     assert_eq!(metrics.speed_history[0].download, 18);
 }
 
@@ -640,4 +634,40 @@ fn upgrade_single_identity_backfills_pending_and_preserves_links() {
         "SELECT 1 FROM tasks WHERE id=1 AND metadata_id=1 AND request='preview'"
     ));
     assert!(!has(&db.conn, "PRAGMA foreign_key_check"));
+}
+
+#[test]
+fn legacy_completion_time_survives_missing_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("tasks.db");
+    let mut db = Database::open_at(&path, true).unwrap();
+    let id = TaskId(db.namespace, 1);
+    let (_, mut state, _) = partial_torrent(&root, id);
+    state.completed = true;
+    db.save(&[state]).unwrap();
+    db.conn
+        .execute(
+            "INSERT OR REPLACE INTO task_resume(task,metrics) VALUES(?1,?2)",
+            params![
+                id.1,
+                br#"{"completed_at_ms":12345,"total_download":8}"#.as_slice()
+            ],
+        )
+        .unwrap();
+    db.conn.pragma_update(None, "user_version", 10).unwrap();
+    drop(db);
+    let mut db = Database::open_at(&path, true).unwrap();
+    db.conn
+        .execute("UPDATE task_resume SET metrics=x'ff'", [])
+        .unwrap();
+    assert!(db.stored_metrics(id).unwrap().speed_history.is_empty());
+    assert_eq!(
+        db.recover().unwrap().archived[0]
+            .2
+            .view
+            .task
+            .completed_at_ms,
+        Some(12345)
+    );
 }

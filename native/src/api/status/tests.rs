@@ -66,8 +66,7 @@ async fn list_preserves_order_and_matches_detail_before_and_after_restart() {
     let mut ids = Vec::new();
     for _ in 0..2 {
         let settings = Settings::local(&serde_json::to_vec(&config).unwrap()).unwrap();
-        let service =
-            std::sync::Arc::new(Service::open(settings, Default::default()).await.unwrap());
+        let service = std::sync::Arc::new(Service::open(settings).await.unwrap());
         let session = service.route("GET", "/session", &[]).await.unwrap();
         assert_eq!(session["kernel"]["task_states"], true);
         assert_eq!(session["online"], false);
