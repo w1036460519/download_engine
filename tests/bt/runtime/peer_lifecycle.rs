@@ -179,12 +179,12 @@ async fn paused_peer_releases_windows_and_resumes_on_the_same_connection() {
     .await
     .unwrap();
     let partial = app.management().snapshot(id).await.unwrap().task;
-    assert_eq!(partial.written, 0);
+    assert_eq!(partial.written, 16384);
     assert_eq!(
         (partial.verified, partial.recoverable, partial.shareable),
         (0, 0, 0)
     );
-    assert!(fs::read(dir.path().join("out")).unwrap().is_empty());
+    assert_eq!(fs::read(dir.path().join("out")).unwrap(), &payload[..16384]);
     let original = app.management().connections(id).await.unwrap()[0].id;
     advance_peer_clock(4).await;
     command(&app, Command::Pause(Target::Task(id))).await;

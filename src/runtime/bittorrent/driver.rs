@@ -145,11 +145,16 @@ impl Context {
         }
     }
 
-    async fn activate(&self, bound: &Bound, session: &mut Session) -> Result<()> {
+    async fn activate(
+        &self,
+        bound: &Bound,
+        session: &mut Session,
+        hints: Option<&ExplicitPeers>,
+    ) -> Result<()> {
         let private = matches!(bound,Bound::Files(t) if t.torrent().is_private());
 
         let enabled = session.enabled();
-        let explicit = !private && self.explicit.as_ref().is_some_and(ExplicitPeers::allowed);
+        let explicit = !private && hints.is_some_and(ExplicitPeers::allowed);
         {
             if let Some(client) = &self.config.tracker
                 && !enabled.contains(&Source::Tracker)
@@ -182,19 +187,23 @@ impl Context {
                 }
             }
         }
-        if matches!(bound, Bound::Files(_))
+        if !private
+            && matches!(bound, Bound::Files(_))
             && let Some(pex) = &self.config.pex
             && !enabled.contains(&Source::Pex)
         {
             let mut pex = pex.clone();
-            let punches = if let Some(utp) = &self.config.utp {
+            // App 共用任务通告，不随 µTP 自动开放打洞。
+            let punches = if self.h.network().task_scoped() {
+                None
+            } else if let Some(utp) = &self.config.utp {
                 pex.port = utp.exchange_port(pex.port).await;
                 Some(utp.allow_invites)
             } else {
                 None
             };
             session
-                .enable_peer_exchange(pex, punches)
+                .enable_peer_exchange(pex, punches, self.h.network().task_scoped())
                 .await
                 .map_err(Peer)?;
         }
@@ -337,6 +346,11 @@ impl Driver {
                 // 先销毁旧会话及其授权，再为下一次启动重建本轮通告时钟。
                 self.session = self.bound.session(&ctx.config);
                 plan.reset_schedules();
+                if ctx.h.network().task_scoped()
+                    && let Bound::Files(task) = &self.bound
+                {
+                    task.release_peer_sources();
+                }
                 slot = None;
             }
             if matches!(state, BtState::Resolving | BtState::Downloading) {
@@ -461,7 +475,7 @@ impl Driver {
             };
             match result {
                 Ok(Some(mut m)) => {
-                    if ctx.config.pex.is_none() {
+                    if ctx.config.pex.is_none() || ctx.h.network().task_scoped() {
                         handoff = std::mem::take(&mut m.handoff);
                     } else {
                         m.handoff.clear();
@@ -526,7 +540,18 @@ impl Driver {
         slot: &mut Option<crate::network::DownloadSlot>,
         handoff: Vec<Box<crate::bt::Handoff>>,
     ) -> Result<Option<Metadata>> {
-        ctx.activate(bound, session).await?;
+        // 按当前阶段重新签发拨号授权，不能跨暂停或换网复用上轮候选。
+        let restored = if ctx.h.network().task_scoped()
+            && !matches!(bound, Bound::Files(t) if t.torrent().is_private())
+        {
+            ctx.config.direct_peer_policy().and_then(|allow| {
+                ExplicitPeers::restored(&plan.peers.lock().unwrap(), ctx.explicit.as_ref(), allow)
+            })
+        } else {
+            None
+        };
+        let hints = restored.as_ref().or(ctx.explicit.as_ref());
+        ctx.activate(bound, session, hints).await?;
         let transport = match &ctx.config.utp {
             Some(port) if port.tcp_first => {
                 Transport::TcpFirst(port.clone(), Arc::new(ctx.h.clone()))
@@ -550,8 +575,9 @@ impl Driver {
         peers.handoff = handoff;
         let pool = peers.metadata.clone();
         let mut outcome=async {
-        let mut live = session.live(ctx.explicit.as_ref()).map_err(Peer)?;
-        peers.refresh(&live);
+        let mut live = session.live(restored.as_ref().or(ctx.explicit.as_ref())).map_err(Peer)?;
+        drop(restored);
+        peers.refresh(&mut live, bound, ctx.h.network().task_scoped());
         loop {
             let (state, pending) = ctx.schedule().await?;
             if ctx.h.network().epoch() != epoch || live.explicit_revoked() {
@@ -600,7 +626,7 @@ impl Driver {
                     }
                 }
                 live = session.live(ctx.explicit.as_ref()).map_err(Peer)?;
-                peers.refresh(&live);
+                peers.refresh(&mut live, bound, ctx.h.network().task_scoped());
                 continue;
             }
             // 暂停与继续可能发生在两次轮询之间。仍未获准恢复时应退出旧会话，
@@ -640,11 +666,14 @@ impl Driver {
                 }
                 _ => return Ok(None),
             };
+            let wake=if ctx.h.network().task_scoped() && ctx.config.pex.is_some() && let Bound::Files(t)=bound {
+                wake.into_iter().chain(t.announce_pex()).min()
+            }else{wake};
             tokio::select! {
                 r = changed.changed() => r.map_err(|e| Peer(e.into()))?,
                 _ = async {if let Some(rx)=&mut pieces {let _=rx.changed().await;}}, if pieces.is_some() => peers.activate(),
                 event = live.changed() => {
-                    peers.refresh(&live);
+                    peers.refresh(&mut live, bound, ctx.h.network().task_scoped());
                     match event {
                         Ok(Report::Dht{responses,announced,..})=>crate::diagnostics::bt(ctx.id,"dht",false,format_args!("responses={responses} announced={announced}")),
                         Ok(_) | Err(Failure::Tracker(tracker::Failure::Closed) | Failure::Dht(dht::Failure::Closed)) => {}
@@ -652,7 +681,12 @@ impl Driver {
                     }
                 }
                 _ = async {if let Some(p)=&pool{p.failed.notified().await}},if pool.is_some()=>{
-                    if let Some(p)=&pool{p.reset_failed();peers.refresh(&live);}
+                    if let Some(p)=&pool{
+                        if p.reset_failed(){
+                            crate::diagnostics::bt(ctx.id,"metadata_verify_failed",true,format_args!("reset=true"));
+                        }
+                        peers.refresh(&mut live, bound, ctx.h.network().task_scoped());
+                    }
                 }
                 result = peers.finished(false) => match result {
                     Ok(Some(metadata)) => return Ok(Some(metadata)),
@@ -668,7 +702,7 @@ impl Driver {
         // 阶段切换前先归还所有旧连接及块凭证，暂停或退出由 Drop 兜底。
         if let Ok(Some(m)) = &mut outcome
             && !m.torrent().is_private()
-            && ctx.config.pex.is_none()
+            && (ctx.config.pex.is_none() || ctx.h.network().task_scoped())
         {
             peers.collect(m).await;
         }

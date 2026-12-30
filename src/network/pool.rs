@@ -132,6 +132,9 @@ impl PeerStatus {
         s.run = RunState::Idle;
         s.choked = choked;
     }
+    pub(crate) fn is_running(&self) -> bool {
+        matches!(self.0.lock().unwrap().run, RunState::Running(_))
+    }
     pub(crate) fn running(&self, op: PeerOperation) {
         let mut s = self.0.lock().unwrap();
         s.run = RunState::Running(op);

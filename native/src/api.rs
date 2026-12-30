@@ -21,6 +21,7 @@ use tokio::sync::Mutex;
 type LayoutJobs = HashMap<TaskId, tokio::task::JoinHandle<Result<(), Error>>>;
 
 pub struct Service {
+    _log: Option<download_kernel::diagnostics::FileLog>,
     pub events: tokio::sync::watch::Receiver<()>,
     changes: Arc<Mutex<changes::Changes>>,
     unavailable: Arc<Mutex<HashSet<TaskId>>>,
@@ -73,6 +74,7 @@ impl Service {
         let inbound = sources.listen(&settings, &mut kernel).await;
         let changes = changes::Changes::new(kernel.task_events())?;
         let service = Self {
+            _log: download_kernel::diagnostics::FileLog::open(&settings.document_path),
             events: changes.subscribe(kernel.io_events()),
             changes: Arc::new(Mutex::new(changes)),
             unavailable: Arc::default(),

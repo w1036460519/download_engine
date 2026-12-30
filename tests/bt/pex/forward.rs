@@ -150,9 +150,10 @@ async fn hybrid_merges_two_reports_for_one_address() {
     }
     let peers = candidates(&mut session, 1).await;
     assert_eq!(peers[0].address(), endpoint);
-    drop(a);
-    let _ = ja.await.unwrap();
-    drop(b);
+    // 两端可能还有未读的 PEX 通告。先发 FIN 并保留读端，避免提前关闭触发 RST。
+    a.shutdown().await.unwrap();
+    ja.await.unwrap().unwrap();
+    b.shutdown().await.unwrap();
     jb.await.unwrap().unwrap();
     f.close().await;
 }

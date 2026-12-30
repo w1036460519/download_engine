@@ -188,7 +188,7 @@ async fn private_torrent_resume_preserves_tiers_and_rejects_extra_sites() {
 }
 
 #[tokio::test]
-async fn offline_tracker_edits_preserve_peer_history_without_redialing() {
+async fn offline_tracker_edits_preserve_peer_addresses_without_redialing() {
     use download_kernel::runtime::TrackerInput;
     let dir = tempfile::tempdir().unwrap();
     let app = open(&dir).await;
@@ -201,10 +201,7 @@ async fn offline_tracker_edits_preserve_peer_history_without_redialing() {
     let saved = snapshot(&dir, id);
     let peer = &saved["peers"][0];
     assert_eq!(peer["endpoint"], remote.local_addr().unwrap().to_string());
-    let history = &peer["history"][0];
-    assert!(history.get("sources").is_none() && history.get("delivered").is_none());
-    assert!(history.get("successes").is_none() && history.get("failures").is_none());
-    assert!(history["last_attempt_at_ms"].is_u64());
+    assert!(peer.get("history").is_none());
 
     // 无驱动时的两个编辑都应保留，不能用各自读到的旧快照覆盖另一项。
     let app = open(&dir).await;
@@ -244,4 +241,139 @@ async fn offline_tracker_edits_preserve_peer_history_without_redialing() {
     quiet(&remote).await;
     let (closed, ()) = tokio::join!(app.shutdown(), stopped(&site));
     closed.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_resume_schedules_saved_peer_before_tracker_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let (site, remote) = (server().await, server().await);
+    let hash = tracker::torrent(&[endpoint(&site)], false).info_hash();
+    let cfg = Arc::new(settings());
+    let app = Runtime::open_task_scoped(runtime_config(common::limits()), dir.path())
+        .await
+        .unwrap();
+    let mut task = app
+        .add_bt(source(&dir, &site, false), cfg.clone(), false)
+        .await
+        .unwrap();
+    let id = task.id();
+    announce(&site, &remote).await;
+    let mut s = socket(&remote, hash).await;
+    assert_eq!(read(&mut s).await, [5, 0]);
+    command(&app, Command::Pause(Target::Task(id))).await;
+    wait(&mut task, BtState::Paused).await;
+    drop(s);
+    command(&app, Command::Resume(Target::Task(id))).await;
+    let mut s = socket(&remote, hash).await;
+    assert_eq!(read(&mut s).await, [5, 0]);
+    assert!(reply(&site, &response(&[])).await.contains("event=started"));
+    command(&app, Command::Pause(Target::Task(id))).await;
+    wait(&mut task, BtState::Paused).await;
+    app.shutdown().await.unwrap();
+    drop(s);
+    let saved = snapshot(&dir, id);
+    assert_eq!(saved["peers"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["trackers"].as_array().unwrap().len(), 1);
+    let app = Runtime::open_task_scoped(runtime_config(common::limits()), dir.path())
+        .await
+        .unwrap();
+    let mut task = app
+        .restore_bt(id, source(&dir, &site, false), cfg)
+        .await
+        .unwrap();
+    wait(&mut task, BtState::Paused).await;
+    quiet(&remote).await;
+    quiet(&site).await;
+    command(&app, Command::Resume(Target::Task(id))).await;
+    let mut s = socket(&remote, hash).await;
+    assert_eq!(read(&mut s).await, [5, 0]);
+    announce(&site, &remote).await;
+    quiet(&remote).await;
+    command(&app, Command::Remove(id)).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_resume_merges_previous_tracker_and_rechecks_peer_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (site, new_site, remote) = (server().await, server().await, server().await);
+    let app = Runtime::open_task_scoped(runtime_config(common::limits()), dir.path())
+        .await
+        .unwrap();
+    let mut task = app
+        .add_bt(source(&dir, &site, false), Arc::new(settings()), false)
+        .await
+        .unwrap();
+    let id = task.id();
+    announce(&site, &remote).await;
+    let _s = socket(
+        &remote,
+        tracker::torrent(&[endpoint(&site)], false).info_hash(),
+    )
+    .await;
+    command(&app, Command::Pause(Target::Task(id))).await;
+    wait(&mut task, BtState::Paused).await;
+    app.shutdown().await.unwrap();
+    let app = Runtime::open_task_scoped(runtime_config(common::limits()), dir.path())
+        .await
+        .unwrap();
+    let mut policy = tracker::settings();
+    policy.peer = Arc::new(|_| false);
+    let cfg = Arc::new(BtConfig {
+        tracker: Some(Client::new(policy).unwrap()),
+        ..settings()
+    });
+    let mut task = app
+        .restore_bt(id, source(&dir, &new_site, false), cfg)
+        .await
+        .unwrap();
+    wait(&mut task, BtState::Paused).await;
+    command(&app, Command::Resume(Target::Task(id))).await;
+    let empty = response(&[]);
+    let (a, b) = tokio::join!(reply(&site, &empty), reply(&new_site, &empty));
+    assert!(a.contains("event=started") && b.contains("event=started"));
+    quiet(&remote).await;
+    command(&app, Command::Remove(id)).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_resume_schedules_peer_while_metadata_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (site, remote) = (server().await, server().await);
+    let app = Runtime::open_task_scoped(runtime_config(common::limits()), dir.path())
+        .await
+        .unwrap();
+    let hash = [0x37; 20];
+    let uri = format!(
+        "magnet:?xt=urn:btih:{}&tr=http://{}/announce",
+        hex::encode(hash),
+        site.local_addr().unwrap()
+    );
+    let mut task = app
+        .add_bt(
+            BtSource::PublicMagnet {
+                magnet: Magnet::parse(&uri).unwrap(),
+                directory: dir.path().into(),
+            },
+            Arc::new(settings()),
+            false,
+        )
+        .await
+        .unwrap();
+    let id = task.id();
+    announce(&site, &remote).await;
+    for attempt in 0..2 {
+        let (mut s, _) = timeout(TIME, remote.accept()).await.unwrap().unwrap();
+        let mut hello = [0; 68];
+        s.read_exact(&mut hello).await.unwrap();
+        assert_eq!(&hello[28..48], &hash);
+        if attempt == 0 {
+            command(&app, Command::Pause(Target::Task(id))).await;
+            wait(&mut task, BtState::Paused).await;
+            command(&app, Command::Resume(Target::Task(id))).await;
+        }
+    }
+    command(&app, Command::Remove(id)).await;
+    app.shutdown().await.unwrap();
 }

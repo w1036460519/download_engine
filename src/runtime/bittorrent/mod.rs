@@ -167,7 +167,14 @@ impl BtConfig {
         if magnet.peers().is_empty() {
             return None;
         }
-        // 磁链只能提供地址。没有宿主授权时不能拨号，多个发现来源的策略不同时从严处理。
+        Some(discovery::ExplicitPeers::new(
+            magnet,
+            self.direct_peer_policy()?,
+        ))
+    }
+
+    // 磁链和恢复快照都只提供地址。没有宿主授权时不能拨号，多种来源从严处理。
+    fn direct_peer_policy(&self) -> Option<bt::PeerPolicy> {
         let policies: Vec<_> = [
             self.tracker.as_ref().map(tracker::Client::peer_policy),
             self.dht.as_ref().map(|d| d.peer_policy()),
@@ -179,10 +186,9 @@ impl BtConfig {
         if policies.is_empty() {
             return None;
         }
-        Some(discovery::ExplicitPeers::new(
-            magnet,
-            Arc::new(move |addr| policies.iter().all(|allow| allow(addr))),
-        ))
+        Some(Arc::new(move |addr| {
+            policies.iter().all(|allow| allow(addr))
+        }))
     }
 
     fn validate(&self, source: &BtSource) -> Result<Option<discovery::ExplicitPeers>, BtError> {

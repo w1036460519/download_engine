@@ -38,7 +38,7 @@ impl Driver {
         match self {
             Self::Tracker(t) => Ok(t.candidates.clone()),
             Self::Dht(d) => Ok(d.candidates.clone()),
-            Self::Pex(p) => p.peers(),
+            Self::Pex(p) => p.candidates(true),
         }
     }
 }
@@ -79,7 +79,7 @@ pub(crate) struct Live<'a> {
     pub(crate) retired: Vec<Source>,
 }
 
-/// 来自原始磁链的静态提示，独立于共享元数据。绑定成 Hybrid 后也不能扩大磁链声明的寻址范围。
+/// 本次运行的直接拨号地址。恢复记录和磁链提示均需当前网络和宿主重新授权。
 pub(crate) struct ExplicitPeers {
     addresses: Box<[SocketAddr]>,
 
@@ -93,6 +93,30 @@ impl ExplicitPeers {
 
             allow,
         }
+    }
+
+    pub(crate) fn restored(
+        pool: &crate::bt::resume::PeerPool,
+        hints: Option<&Self>,
+        allow: PeerPolicy,
+    ) -> Option<Self> {
+        if pool.peers.is_empty() {
+            return None;
+        }
+        let mut addresses: Vec<_> = pool.peers.iter().map(|p| p.addr).collect();
+        if let Some(hints) = hints {
+            addresses.extend(
+                hints
+                    .addresses
+                    .iter()
+                    .copied()
+                    .filter(|&addr| pool.find(addr).is_none()),
+            );
+        }
+        Some(Self {
+            addresses: addresses.into_boxed_slice(),
+            allow,
+        })
     }
 
     pub(crate) fn allowed(&self) -> bool {
@@ -140,7 +164,7 @@ impl Session {
                 ));
             }
             bt_log!(
-                "magnet.peers task={} hints={} authorized={}",
+                "direct.peers task={} hints={} authorized={}",
                 self.owner.id().1,
                 hints.addresses.len(),
                 peers.len()
@@ -177,6 +201,14 @@ impl Live<'_> {
         self.batches.keys().any(|s| matches!(s, Source::Tracker))
     }
 
+    // 每批只入池一次，避免旧快照重新引入刚淘汰的地址。保留来源键供 has_tracker 查询。
+    pub(crate) fn take_updates(&mut self, epoch: u64, limit: usize) -> Vec<Peer> {
+        let peers = self.peers(epoch, limit);
+        for batch in self.batches.values_mut() {
+            batch.clear();
+        }
+        peers
+    }
     pub(crate) fn peers(&self, epoch: u64, limit: usize) -> Vec<Peer> {
         Session::merge(
             self.active,

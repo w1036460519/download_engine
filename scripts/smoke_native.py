@@ -664,6 +664,18 @@ class NativeTest(LoopbackApi):
         self.assertFalse(path.exists())
         self.assertEqual(self.call("tasks"), [])
 
+    def test_independent_kernel_log(self):
+        url = "http://127.0.0.1:45550/secret-log-check?token=private"
+        self.call("tasks/add", dict(link=url, directory=str(self.root), paused=True))
+        self.stop()
+        files = list((self.root / "application" / "rust-logs").glob("kernel-*.log"))
+        self.assertTrue(files)
+        data = "".join(f.read_text() for f in files)
+        self.assertIn("INFO kernel session_start", data)
+        self.assertNotIn("secret-log-check", data)
+        self.assertNotIn(str(self.root), data)
+        self.port = self.launch()
+
     def test_bt_download_upload_and_tracker_lifecycle(self):
         # Verify protocol messages and the committed task across
         # metadata, a keep-alive, a complete download, a 1:1 upload and the final announce.
@@ -808,6 +820,13 @@ class NativeTest(LoopbackApi):
 
         # 完成后离线重启，重复查看详情仍可直接取回文件与校验长度。
         self.stop()
+        lines = "".join(f.read_text() for f in (self.root / "application" / "rust-logs").glob("kernel-*.log"))
+        for event in ("peer_connected", "peer_first_received", "peer_verified"):
+            self.assertIn("op=" + event, lines)
+        self.assertIn("op=tracker ", lines)
+        self.assertIn("op=peer_step ", lines)
+        for noise in ("magnet:?", str(self.root), "127.0.0.1"):
+            self.assertNotIn(noise, lines)
         self.config["start_offline"] = True
         self.port = self.launch()
         for _ in range(2):
@@ -939,7 +958,7 @@ class NativeTest(LoopbackApi):
             stack.callback(conn.close)
             saved = snapshot(conn)
         self.assertEqual(saved["trackers"][0]["announces"], [])
-        self.assertEqual(saved["peers"], [dict(endpoint="127.0.0.1:51413", history=[history])])
+        self.assertEqual(saved["peers"], [dict(endpoint="127.0.0.1:51413")])
 
     def test_tracker_settings_work_without_diagnostic_routes(self):
         requests = []

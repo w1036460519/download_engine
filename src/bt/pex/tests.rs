@@ -79,3 +79,26 @@ fn invalid_deltas_are_rejected_atomically() {
     assert!(parse(&raw, false).is_err());
     assert!(parse(&[0; 8193], true).is_err());
 }
+
+#[test]
+fn task_pex_ignores_dropped_and_keeps_independent_valid_addresses() {
+    use super::wire::additions;
+    let delta = additions(
+        b"d5:added12:abcdefabcdef7:added.f0:6:added61:x7:dropped6:abcdefe",
+        true,
+    )
+    .unwrap();
+    assert_eq!(delta.added.len(), 1);
+    assert!(delta.dropped.is_empty());
+    assert!(
+        additions(b"d7:dropped6:abcdefe", false)
+            .unwrap()
+            .added
+            .is_empty()
+    );
+    assert!(additions(b"d5:added6:abcdefeX", true).is_err());
+    let mut many = b"d5:added306:".to_vec();
+    many.extend(b"abcdef".repeat(51));
+    many.push(b'e');
+    assert!(additions(&many, false).is_err());
+}

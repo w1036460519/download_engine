@@ -2,7 +2,7 @@
 mod peers;
 use super::tracker::{self, MAX_TRACKERS, Reachability};
 use peers::PeerEndpoint;
-pub(crate) use peers::{PeerKey, PeerPool, Retry};
+pub(crate) use peers::{PeerId, PeerPool, PeerRuntime};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,

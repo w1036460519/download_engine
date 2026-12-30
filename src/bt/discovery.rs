@@ -84,10 +84,9 @@ pub struct Peer {
     active: Option<Active>, // 联合发现的所有快照共用，单来源 API 继续独立工作
 }
 
-/// 连接退出时，握手结果决定能否提前接受协调邀请，整片验证结果决定是否重置失败次数。
-#[derive(Default)]
+/// 仅连接期间持有，重连复用同一个 Peer 的调度时钟。
 pub(crate) struct Activity {
-    pub timeout: std::sync::Mutex<super::adaptive::AdaptiveTimeout>,
+    pub peer: Arc<super::resume::PeerRuntime>,
     pub metadata: Option<Arc<super::MetadataPool>>,
     /// 同一轮只允许尝试一次协调连接。失败后仍要遵守普通直连的退避。
     pub coordinated: std::sync::atomic::AtomicBool,
@@ -99,6 +98,20 @@ pub(crate) struct Activity {
 }
 
 impl Activity {
+    pub fn new(
+        peer: Arc<super::resume::PeerRuntime>,
+        metadata: Option<Arc<super::MetadataPool>>,
+    ) -> Self {
+        Self {
+            peer,
+            metadata,
+            coordinated: Default::default(),
+            introduction: Default::default(),
+            state: Default::default(),
+            wakeup: Default::default(),
+            verified: Default::default(),
+        }
+    }
     /// 从 B 的发送队列一直保留到网络层实际发放拨号许可。未能开始时随尝试释放。
     pub(super) fn expect_dial(&self, task: &Task, epoch: u64) {
         self.introduction
@@ -220,13 +233,25 @@ impl Owner {
 }
 
 impl Peer {
-    pub(crate) fn piece_delay(&self) -> Option<Instant> {
+    pub(crate) fn piece_delay(&self, invited: bool) -> Option<Instant> {
         match &self.owner {
-            Owner::Task(t) => t.delayed_address(self.address),
+            Owner::Task(t) => t.delayed_address(self.address, invited),
             Owner::Magnet(_) => None,
         }
     }
 
+    pub(crate) fn merge_sources(&mut self, other: Self) {
+        self.grants.retain(|old| {
+            old.available(Instant::now())
+                && !other.grants.iter().any(|new| new.source == old.source)
+        });
+        self.grants.extend(other.grants);
+    }
+    pub(crate) fn task_pex(&self) -> bool {
+        self.grants
+            .iter()
+            .any(|g| g.source == Source::Pex && g.referral.is_none() && g.live())
+    }
     pub(crate) fn current(&self) -> bool {
         let now = Instant::now();
         self.grants.iter().any(|g| g.available(now))

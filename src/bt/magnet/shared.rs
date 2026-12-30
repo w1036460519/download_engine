@@ -1,12 +1,8 @@
 //! 单个磁链解析阶段共享一份元数据。锁内只处理内存状态，绝不等待网络。
-use crate::bt::{
-    BLOCK, Handoff, InfoHash,
-    bencode::MAX_BYTES,
-    resume::{PeerPool, wall_ms},
-};
+use crate::bt::resume::PeerId as Key;
+use crate::bt::{BLOCK, Handoff, InfoHash, bencode::MAX_BYTES, resume::PeerPool};
 use std::{
     collections::HashSet,
-    net::SocketAddr as Key,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -138,13 +134,7 @@ impl MetadataPool {
         if let Some(n) = r.ready {
             return Action::Handoff(n);
         }
-        let until = self
-            .peers
-            .lock()
-            .unwrap()
-            .retry
-            .get(&key)
-            .and_then(|p| p.until);
+        let until = self.peers.lock().unwrap().get(key).and_then(|p| p.next());
         if until.is_some_and(|t| t > Instant::now()) {
             return Action::Wait(until);
         }
@@ -186,36 +176,39 @@ impl MetadataPool {
             epoch,
         })
     }
-    pub fn reset_failed(&self) {
+    pub fn reset_failed(&self) -> bool {
         let mut r = self.inner.lock().unwrap();
         let p = &r.piece;
         if !matches!(p.state, State::Failed) {
-            return;
+            return false;
         }
         let (lo, source) = p.min.unwrap();
         let hi = p.max.unwrap().0;
-        let mut peers = self.peers.lock().unwrap();
+        let peers = self.peers.lock().unwrap();
         let now = Instant::now();
-        let mut delay = |key: &Key, base: u64, span: u64| {
-            if let Some(retry) = peers.retry.get_mut(key) {
-                let secs = base + u64::from(getrandom::u32().unwrap_or_default()) % span;
-                let until = (now + Duration::from_secs(secs)).max(retry.until.unwrap_or(now));
-                retry.until = Some(until);
-                retry.direct_backoff = false;
-                retry.timing.next_at_ms = Some(wall_ms() + (until - now).as_millis() as u64);
+        let delay = |key: Key, secs: u64| {
+            if let Some(peer) = peers.get(key) {
+                peer.timing
+                    .lock()
+                    .unwrap()
+                    .defer(now + Duration::from_secs(secs));
             }
         };
         if lo == hi {
-            for key in &p.peers {
-                delay(key, 5, 26)
+            for &key in &p.peers {
+                delay(
+                    key,
+                    60 + u64::from(getrandom::u32().unwrap_or_default() % 121),
+                );
             }
         } else {
-            delay(&source, 60, 31)
+            delay(source, 1800);
         }
         drop(peers);
         r.epoch += 1;
         r.piece = Default::default();
         self.changed.send_replace(());
+        true
     }
     pub fn ready(&self, count: usize) {
         self.inner.lock().unwrap().ready = Some(count);
@@ -277,12 +270,12 @@ mod tests {
     use super::*;
     use sha1::{Digest, Sha1};
     fn key(n: u16) -> Key {
-        ([127, 0, 0, 1], n).into()
+        n.into()
     }
     fn pool() -> MetadataPool {
         let mut p = PeerPool::default();
         for n in 1..=4 {
-            p.retry.insert(key(n), Default::default());
+            p.admit(([127, 0, 0, 1], n).into(), 4, |_| false).unwrap();
         }
         MetadataPool::new(Arc::new(Mutex::new(p)))
     }
@@ -328,7 +321,7 @@ mod tests {
             panic!()
         };
         assert!(
-            t >= now + Duration::from_secs(60) && t <= Instant::now() + Duration::from_secs(90)
+            t >= now + Duration::from_secs(1800) && t <= Instant::now() + Duration::from_secs(1800)
         );
         let _c = take(&p, 3, Some(2), id);
         let _d = take(&p, 2, Some(BLOCK + 1), id);
@@ -360,7 +353,8 @@ mod tests {
                 panic!()
             };
             assert!(
-                t >= now + Duration::from_secs(5) && t <= Instant::now() + Duration::from_secs(30)
+                t >= now + Duration::from_secs(60)
+                    && t <= Instant::now() + Duration::from_secs(180)
             );
         }
         assert_eq!(take(&p, 3, None, id).index, 0);

@@ -160,19 +160,23 @@ impl EngineHandle {
         .await
     }
 
-    pub(crate) async fn save_bt(
+    /// BT 每次交付完整的请求区间。可恢复错误重试时复用同一窗口和正文。
+    pub(crate) async fn write_bt_block<T: Send + 'static>(
         &self,
         lease: &Lease,
-        blocks: std::sync::Arc<crate::storage::VerifiedBlocks>,
+        block: std::sync::Arc<(RequestLease, Vec<u8>)>,
+        hold: T,
     ) -> Result<(), Error> {
+        let range = block.0.interval();
+        if !block.0.remaining().is_empty() || range.end - range.start != block.1.len() as u64 {
+            return Err(Error::InvalidInput);
+        }
         let mut writers = lease.writers().await?;
-        let unit = blocks.unit().clone();
         self.disk_job(lease, DiskJob::WriteChunk, move |disk| {
-            blocks.save(disk, &mut writers)
+            let _hold = hold;
+            crate::storage::bt_save(|| disk.write(range, &block.1, &mut writers))
         })
-        .await?;
-        self.call(|tx| Message::Unit(lease.clone(), Box::new(unit), tx))
-            .await
+        .await
     }
     pub(crate) async fn sealed_unit(
         &self,
@@ -202,7 +206,12 @@ impl EngineHandle {
         let mut writers = lease.writers().await?;
         self.disk_job(lease, DiskJob::DownloadMaintenance, move |disk| {
             let _hold = hold;
-            disk.verify(protocol, &proof, Some(&mut writers))
+            let mut verify = || disk.verify(protocol, &proof, Some(&mut writers));
+            if protocol == crate::Protocol::Bt {
+                crate::storage::bt_save(verify)
+            } else {
+                verify()
+            }
         })
         .await?;
         self.call(|tx| Message::Unit(lease.clone(), Box::new(unit), tx))

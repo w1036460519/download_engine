@@ -99,7 +99,7 @@ struct Session<'a> {
     peer_choked: bool,
     fast: Option<super::fast::FastExtension>,
     // 每个连接独立选片，未领取前不持有请求窗口。
-    peer_id: u32,
+    peer_id: super::resume::PeerId,
     piece: Option<Arc<Reservation>>,
     status: Arc<crate::network::PeerStatus>,
     proof: super::proof::Check,
@@ -114,7 +114,6 @@ pub(super) async fn run(
     clock: Clock,
     from_pex: bool,
 ) -> Result<()> {
-    let peer_id = task.source_id(socket.peer_addr()?);
     let utp = socket.utp();
     if matches!(clock, Clock::Managed(_))
         && let Some(stream) = &utp
@@ -125,18 +124,27 @@ pub(super) async fn run(
         Clock::Managed(Some(activity)) => activity.state.clone(),
         _ => Arc::default(),
     };
-    let pex = pex::Channel::attach(task, &config, &link, &socket, &negotiated);
+
     let conn = super::diagnostics::connected(task.id, &negotiated, utp.is_some(), false);
     if matches!(clock, Clock::Managed(_)) {
         link.main
             .register_bt(config.peer_id, negotiated.peer_id, conn, status.clone())?;
     }
+    let managed = match &clock {
+        Clock::Managed(Some(a)) => {
+            a.peer.timing.lock().unwrap().connected();
+            Some(&a.peer)
+        }
+        _ => None,
+    };
+    let peer_id = task.source_id(socket.peer_addr()?, managed);
+    let pex = pex::Channel::attach(task, &config, &link, &socket, &negotiated);
     if from_pex {
         crate::diagnostics::bt(
             task.id,
             "peer_step",
             false,
-            format_args!("state=PexConnected conn={conn}"),
+            format_args!("state=PexConnected conn={conn} peer={peer_id:016x}"),
         );
     }
     let (input, output) = socket.into_split();
@@ -194,7 +202,7 @@ pub(super) async fn drive_established(
     config: Config,
     link: Link,
     clock: Clock,
-    peer_id: u32,
+    peer_id: super::resume::PeerId,
     status: Arc<crate::network::PeerStatus>,
     wire: Established,
     pex: Option<pex::Channel>,
@@ -224,6 +232,9 @@ pub(super) async fn drive_established(
         .as_ref()
         .filter(|_| extensions.is_some())
         .map(|channel| channel.sender(conn));
+    if resumed && let (Some(channel), Some(ext)) = (&pex, &extensions) {
+        channel.negotiate(ext);
+    }
     let punches = pex
         .as_ref()
         .filter(|_| extensions.is_some())
@@ -315,7 +326,7 @@ pub(super) async fn drive_established(
         let kind = reader.frame_kind.map_or(256, u16::from);
         crate::diagnostics::bt(
             task.id,
-            "peer_step",
+            "wire_error",
             true,
             format_args!(
                 "conn={conn} state=Wire reason={:?} kind={kind}",
@@ -328,7 +339,8 @@ pub(super) async fn drive_established(
         "peer_closed",
         false,
         format_args!(
-            "conn={conn} reason={reason} interested={} choked={} inflight={} download={}",
+            "conn={conn} reason={reason} running={} interested={} choked={} inflight={} download={}",
+            session.status.is_running(),
             session.interested,
             session.choked,
             session.pending_count(),
@@ -370,9 +382,9 @@ impl Task {
 }
 
 impl Session<'_> {
-    fn adaptive(&self) -> Option<&std::sync::Mutex<super::adaptive::AdaptiveTimeout>> {
+    fn adaptive(&self) -> Option<&std::sync::Mutex<super::adaptive::PeerTiming>> {
         match &self.clock {
-            Clock::Managed(Some(a)) if self.task.h.network().task_scoped() => Some(&a.timeout),
+            Clock::Managed(Some(a)) if self.task.h.network().task_scoped() => Some(&a.peer.timing),
             _ => None,
         }
     }
@@ -385,9 +397,10 @@ impl Session<'_> {
     }
     fn stalled(&self) {
         if let Some(t) = self.adaptive() {
-            t.lock().unwrap().timed_out();
+            t.lock().unwrap().timeout(Instant::now(), false);
+        } else {
+            self.backoff();
         }
-        self.backoff();
     }
 
     fn pending_count(&self) -> usize {
@@ -401,7 +414,9 @@ impl Session<'_> {
         self.status.idle(self.choked);
     }
     fn backoff(&self) {
-        if matches!(self.clock, Clock::Managed(_)) {
+        if let Some(t) = self.adaptive() {
+            t.lock().unwrap().error(Instant::now(), false, 10);
+        } else if matches!(self.clock, Clock::Managed(_)) {
             self.task
                 .defer_peer(self.peer_id, crate::backoff::BT_TRANSPORT.step);
         }
@@ -962,14 +977,15 @@ impl Session<'_> {
             }
             return self.discard(reader, block.length as usize).await;
         };
-        let (response, window) = self.piece_mut()?.response()?;
+        let (response, mut window) = self.piece_mut()?.response()?;
         let lease = window.owner().clone();
         let mut left = block.length as usize;
-        let result = self.read_body(reader, window, &mut left).await;
+        let result = self.read_body(reader, &mut window, &mut left).await;
         let (data, remote_wait) = match result {
             Ok(data) => data,
             Err(BtError::Cancelled | BtError::Kernel(Error::Stale)) if self.gate.changed() => {
                 // 读到半帧时暂停，先释放全部请求和片，再跳过该帧剩余字节。
+                drop(window);
                 drop(lease);
                 let paused = self.gate.next().await?;
                 self.gate_changed(paused).await?;
@@ -983,6 +999,7 @@ impl Session<'_> {
                 if matches!(self.clock, Clock::Managed(_))
                     && self.task.h.network().task_scoped() =>
             {
+                drop(window);
                 drop(lease);
                 self.stalled();
                 self.cancel().await?;
@@ -991,7 +1008,6 @@ impl Session<'_> {
             }
             Err(e) => return Err(e),
         };
-        let last = self.piece_mut()?.received(data)?;
         if let Some(t) = self.adaptive() {
             t.lock().unwrap().success(response + remote_wait);
         }
@@ -1008,6 +1024,16 @@ impl Session<'_> {
                 response.as_millis()
             ),
         );
+        // 本地排队和写盘不参与远端超时。阻塞作业结束前仍持有请求窗口及领取凭证。
+        {
+            let _local = self.progress.local_wait();
+            self.piece
+                .as_ref()
+                .ok_or(BtError::Wire)?
+                .write_block(&self.task, window, data)
+                .await?;
+        }
+        let last = self.piece_mut()?.written()?;
         if !last {
             self.release();
             return Ok(false);
@@ -1019,10 +1045,10 @@ impl Session<'_> {
     async fn read_body(
         &self,
         reader: &mut Reader,
-        mut window: RequestLease,
+        window: &mut RequestLease,
         left: &mut usize,
-    ) -> Result<(Box<[u8]>, Duration)> {
-        let mut buf = vec![0u8; *left].into_boxed_slice();
+    ) -> Result<(Vec<u8>, Duration)> {
+        let mut buf = vec![0u8; *left];
         // 累计远端等待读取的时间，防止缓慢发送单字节一直占用请求窗口。
         let budget =
             self.config
@@ -1159,7 +1185,11 @@ impl Session<'_> {
             self.trace.mark(
                 self.task.id,
                 Step::AllowedFast,
-                format_args!("piece={i} premetadata=true"),
+                format_args!(
+                    "piece={i} premetadata=true available={} wanted={}",
+                    self.remote.has(i),
+                    self.task.wanted_piece(i)
+                ),
             );
         }
         loop {
@@ -1236,8 +1266,15 @@ impl Session<'_> {
                 }
                 Event::AllowedFast(i) => {
                     if self.fast.as_mut().ok_or(BtError::Wire)?.allow(i) {
-                        self.trace
-                            .mark(self.task.id, Step::AllowedFast, format_args!("piece={i}"));
+                        self.trace.emit(
+                            self.task.id,
+                            Step::AllowedFast,
+                            format_args!(
+                                "piece={i} available={} wanted={}",
+                                self.remote.has(i),
+                                self.task.wanted_piece(i)
+                            ),
+                        );
                     }
                 }
                 event @ (Event::Bitfield(_) | Event::HaveAll | Event::HaveNone) => {

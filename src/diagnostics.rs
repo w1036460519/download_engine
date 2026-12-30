@@ -1,5 +1,27 @@
 //! 只记录任务序号、阶段、计数和错误枚举。不要传入链接、文件名、地址或协议报文。
+mod files;
 use crate::{Protocol, TaskId};
+pub use files::FileLog;
+
+pub(crate) fn storage(line: &str) -> bool {
+    files::send(format_args!("ERROR storage {line}"))
+}
+
+/// 仅记录宿主恢复失败的任务编号和内核错误枚举。
+pub fn restore_failed(id: TaskId, error: crate::Error) {
+    files::send(format_args!(
+        "ERROR kernel task={} op=restore_failed reason={error:?}",
+        id.sequence()
+    ));
+}
+
+pub fn layout_failed(id: TaskId, error: crate::Error) {
+    files::send(format_args!(
+        "ERROR Bt task={} op=layout_failed reason={error:?}",
+        id.sequence()
+    ));
+}
+
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -74,8 +96,27 @@ fn record(
     warn: bool,
     args: std::fmt::Arguments<'_>,
 ) {
+    // 文件日志逐条写入。下方合并只用于显式接入的测试订阅。
+    let level = match op {
+        "task_failed" => "ERROR",
+        _ if warn => "WARN",
+        _ => "INFO",
+    };
+    if let Some(id) = task {
+        files::send(format_args!(
+            "{level} {protocol:?} task={} op={op} {args}",
+            id.sequence()
+        ));
+    } else {
+        files::send(format_args!("{level} {protocol:?} op={op} {args}"));
+    }
     let Ok(Some(log)) = LOG.try_with(|l| l.borrow().clone()) else {
         return;
+    };
+    // 现有调试订阅按 peer_step 和 state 筛选详细阶段。
+    let op = match op {
+        "peer_first_received" | "wire_error" | "peer_evicted" => "peer_step",
+        _ => op,
     };
     let task = task.map(TaskId::sequence);
     let detail = args.to_string();

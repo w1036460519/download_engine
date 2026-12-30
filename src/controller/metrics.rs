@@ -271,7 +271,13 @@ impl Samples {
         if entry.down.since.is_some() && (stop_down || tick && entry.down.due(now)) {
             entry.down.measure(
                 now,
-                transferred(engine, id),
+                if s.protocol == crate::Protocol::Bt
+                    && let Some(disk) = engine.current_disk(id)
+                {
+                    entry.down.bytes + u128::from(disk.take_bt_received())
+                } else {
+                    transferred(engine, id)
+                },
                 active || s.download == Download::Stopping,
             );
             measured = true;

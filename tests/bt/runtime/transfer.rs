@@ -893,9 +893,9 @@ async fn out_of_order_blocks_release_their_windows_before_the_first_block_arrive
         if i > 1 {
             // 以新请求作为收块完成的同步点，首块仍未返回，不能提前发布 HAVE。
             let bytes = fs::read(&out).unwrap();
-            assert!(bytes.is_empty());
+            assert_eq!(&bytes[BLOCK..], &payload[BLOCK..offset]);
             let partial = app.management().snapshot(task.id()).await.unwrap().task;
-            assert_eq!(partial.written, 0);
+            assert_eq!(partial.written, (offset - BLOCK) as u64);
             assert_eq!(partial.download, Download::Active);
             assert_eq!(
                 (partial.verified, partial.recoverable, partial.shareable),
@@ -1076,6 +1076,17 @@ async fn scoped_timeout_returns_block_and_reuses_socket_after_backoff() {
     );
     advance_peer_clock(11).await;
     assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
+    // 第二次超时后继续复用原连接，10 秒时还不能再次领取，20 秒才恢复。
+    advance_peer_clock(11).await;
+    assert_eq!(read(&mut s).await, request(8, 0, 0, 4));
+    advance_peer_clock(11).await;
+    assert!(
+        timeout(Duration::from_millis(50), s.read_u8())
+            .await
+            .is_err()
+    );
+    advance_peer_clock(10).await;
+    assert_eq!(read(&mut s).await, request(6, 0, 0, 4));
     send(&mut s, &piece(0, 0, b"data")).await;
     assert_eq!(read(&mut s).await, [4, 0, 0, 0, 0]);
     command(&app, Command::Remove(task.id())).await;
@@ -1124,6 +1135,123 @@ async fn scoped_tracker_ids_are_advisory_and_actual_identity_is_unique() {
     quiet(&a).await;
     send(&mut first, &piece(0, 0, b"data")).await;
     assert_eq!(read(&mut first).await, [4, 0, 0, 0, 0]);
+    command(&app, Command::Remove(task.id())).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_pex_discovery_and_task_delta_share_the_existing_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Runtime::open_task_scoped(runtime_config(common::limits()), dir.path())
+        .await
+        .unwrap();
+    let (site, intro, remote) = (server().await, server().await, server().await);
+    let cfg = Arc::new(BtConfig {
+        connection: Config {
+            expected_peer: None,
+            idle_timeout: Duration::from_secs(180),
+            ..config()
+        },
+        pex: Some(download_kernel::bt::pex::Settings {
+            forward: Arc::new(|_, _| true),
+            ..pex::settings()
+        }),
+        utp: Some(Arc::new(BtUtp::after_tcp(
+            ([127, 0, 0, 1], 0).into(),
+            Arc::new(|a| a.ip().is_loopback()),
+        ))),
+        ..settings()
+    });
+    let task = app
+        .add_bt(source(&dir, &site, false), cfg, false)
+        .await
+        .unwrap();
+    announce(&site, &intro).await;
+    let hash = tracker::torrent(&[endpoint(&site)], false).info_hash();
+    let (mut a, _) = timeout(TIME, intro.accept()).await.unwrap().unwrap();
+    let mut hello = [0; 68];
+    a.read_exact(&mut hello).await.unwrap();
+    a.write_all(&extended(hash, [3; 20])).await.unwrap();
+    let hello = read(&mut a).await;
+    assert!(hello.windows(6).any(|v| v == b"ut_pex"));
+    assert!(!hello.windows(12).any(|v| v == b"ut_holepunch"));
+    assert_eq!(read(&mut a).await, [5, 0]);
+    let addr = remote.local_addr().unwrap();
+    pex::report(&mut a, addr).await;
+    let mut b = socket(&remote, hash).await;
+    assert_eq!(read(&mut b).await, [5, 0]);
+    let update = read(&mut a).await;
+    assert_eq!(&update[..2], &[20, 9]);
+    assert!(update.windows(8).any(|v| v == b"5:added6"));
+    assert!(update.windows(6).any(|v| v == compact(addr)));
+    assert!(
+        !update
+            .windows(6)
+            .any(|v| v == compact(intro.local_addr().unwrap()))
+    );
+    drop(b);
+    timeout(TIME, async {
+        while app.management().session().await.unwrap().network.connected != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    advance_peer_clock(55).await;
+    assert!(
+        timeout(Duration::from_millis(50), a.read_u8())
+            .await
+            .is_err()
+    );
+    advance_peer_clock(6).await;
+    let update = read(&mut a).await;
+    assert_eq!(&update[..2], &[20, 9]);
+    assert!(update.windows(10).any(|v| v == b"7:dropped6"));
+    assert!(update.windows(6).any(|v| v == compact(addr)));
+    command(&app, Command::Remove(task.id())).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_pex_disconnect_keeps_inflight_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Runtime::open_task_scoped(runtime_config(common::limits()), dir.path())
+        .await
+        .unwrap();
+    let (site, intro, remote) = (server().await, server().await, server().await);
+    let cfg = Arc::new(BtConfig {
+        connection: Config {
+            expected_peer: None,
+            ..config()
+        },
+        pex: Some(pex::settings()),
+        ..settings()
+    });
+    let task = app
+        .add_bt(source(&dir, &site, false), cfg, false)
+        .await
+        .unwrap();
+    announce(&site, &intro).await;
+    let hash = tracker::torrent(&[endpoint(&site)], false).info_hash();
+    let (mut a, _) = timeout(TIME, intro.accept()).await.unwrap().unwrap();
+    let mut hello = [0; 68];
+    a.read_exact(&mut hello).await.unwrap();
+    a.write_all(&extended(hash, [3; 20])).await.unwrap();
+    read(&mut a).await;
+    assert_eq!(read(&mut a).await, [5, 0]);
+    pex::report(&mut a, remote.local_addr().unwrap()).await;
+    let (mut b, _) = timeout(TIME, remote.accept()).await.unwrap().unwrap();
+    b.read_exact(&mut hello).await.unwrap();
+    drop(a);
+    timeout(TIME, async {
+        while app.management().session().await.unwrap().network.connected > 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    b.write_all(&handshake(hash, THEIR)).await.unwrap();
+    assert_eq!(read(&mut b).await, [5, 0]);
     command(&app, Command::Remove(task.id())).await;
     app.shutdown().await.unwrap();
 }

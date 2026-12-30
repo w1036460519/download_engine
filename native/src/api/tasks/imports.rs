@@ -250,7 +250,7 @@ impl Service {
                 let result = prepare_files(&m, &task, magnet, directory).await;
                 if let Err(error) = result {
                     if error != Error::Missing {
-                        tracing::warn!(?id, ?error, "磁链文件准备失败");
+                        download_kernel::diagnostics::layout_failed(id, error);
                         unavailable.lock().await.insert(id);
                         changes.lock().await.notify(id);
                     }

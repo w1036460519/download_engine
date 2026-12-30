@@ -1,6 +1,7 @@
-//! 同一内核内的相同任务共用选片状态。按块领取，整片校验通过后才允许写盘。
+//! 同一内核内的相同任务共用选片状态。按块领取，逐块写入，整片校验并同步后才允许分享。
 use super::{
     BtError, Result, Torrent,
+    resume::PeerId,
     wire::{Bits, Block},
 };
 use crate::{
@@ -351,32 +352,89 @@ impl Task {
             }
         }
     }
-    pub(super) fn source_id(&self, addr: std::net::SocketAddr) -> u32 {
-        let mut sources = self.shared.sources.lock().unwrap();
-        let next = sources.ids.len() as u32;
-        *sources.ids.entry(addr).or_insert(next)
-    }
-    pub(super) fn delayed_address(&self, addr: std::net::SocketAddr) -> Option<Instant> {
-        let id = *self.shared.sources.lock().unwrap().ids.get(&addr)?;
-        self.delayed(id)
-    }
-    pub(super) fn defer_peer(&self, id: u32, delay: Duration) {
-        let until = Instant::now() + delay;
-        let mut sources = self.shared.sources.lock().unwrap();
-        let prior = sources.delay.entry(id).or_insert(until);
-        *prior = (*prior).max(until);
-    }
-    pub(super) fn delayed(&self, id: u32) -> Option<Instant> {
-        let mut sources = self.shared.sources.lock().unwrap();
-        let until = *sources.delay.get(&id)?;
-        if until > Instant::now() {
-            return Some(until);
+    // App 暂停已排空会话后才能释放索引。保留连接的宿主仍需原来的编号。
+    pub(crate) fn release_peer_sources(&self) {
+        let pieces = self.shared.pieces.lock().unwrap();
+        if pieces.is_empty() {
+            self.shared.sources.lock().unwrap().clear();
         }
-        sources.delay.remove(&id);
-        None
+    }
+    pub(crate) fn forget_peer(&self, id: PeerId) {
+        self.shared.sources.lock().unwrap().retain(|p| p.id != id);
+    }
+    pub(super) fn source_id(
+        &self,
+        addr: std::net::SocketAddr,
+        managed: Option<&Arc<super::resume::PeerRuntime>>,
+    ) -> PeerId {
+        let mut peers = self.shared.sources.lock().unwrap();
+        if let Some(p) = managed {
+            if !peers.iter().any(|old| old.id == p.id) {
+                peers.push(p.clone());
+            }
+            return p.id;
+        }
+        if let Some(p) = peers.iter().find(|p| p.addr == addr) {
+            return p.id;
+        }
+        let id = u32::MAX - peers.iter().filter(|p| p.id > i32::MAX as u32).count() as u32;
+        peers.push(super::resume::PeerRuntime::new(id, addr));
+        id
+    }
+    pub(super) fn source_addresses(&self, ids: &[PeerId]) -> Vec<std::net::SocketAddr> {
+        let peers = self.shared.sources.lock().unwrap();
+        ids.iter()
+            .filter_map(|&id| peers.iter().find(|p| p.id == id).map(|p| p.addr))
+            .collect()
+    }
+    pub(super) fn delayed_address(
+        &self,
+        addr: std::net::SocketAddr,
+        invited: bool,
+    ) -> Option<Instant> {
+        self.shared
+            .sources
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.addr == addr)?
+            .timing
+            .lock()
+            .unwrap()
+            .next(invited)
+            .filter(|at| *at > Instant::now())
+    }
+    pub(super) fn defer_peer(&self, id: PeerId, delay: Duration) {
+        if let Some(p) = self
+            .shared
+            .sources
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.id == id)
+        {
+            p.timing.lock().unwrap().defer(Instant::now() + delay);
+        }
+    }
+    pub(super) fn delayed(&self, id: PeerId) -> Option<Instant> {
+        self.shared
+            .sources
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.id == id)?
+            .next()
+            .filter(|at| *at > Instant::now())
+    }
+    pub(super) fn wanted_piece(&self, i: u32) -> bool {
+        if i as usize >= self.torrent().hashes.len() {
+            return false;
+        }
+        let map = self.shared.map.lock().unwrap();
+        map.is_wanted(i as usize) && !map.is_verified(i as usize)
     }
     /// 返回是否通告了本地仍缺少的选中片。
-    pub(super) fn announce(&self, remote: &Bits, peer: u32, only: Option<u32>) -> bool {
+    pub(super) fn announce(&self, remote: &Bits, peer: PeerId, only: Option<u32>) -> bool {
         let map = self.shared.map.lock().unwrap();
         let mut pieces = self.shared.pieces.lock().unwrap();
         let mut useful = false;
@@ -427,13 +485,13 @@ impl Task {
         false
     }
     #[cfg(test)]
-    pub(super) fn claim(&self, remote: &Bits, peer: u32) -> Option<Arc<Reservation>> {
+    pub(super) fn claim(&self, remote: &Bits, peer: PeerId) -> Option<Arc<Reservation>> {
         self.claim_in(remote, peer, super::fast::Scope::All)
     }
     pub(super) fn claim_in(
         &self,
         remote: &Bits,
-        peer: u32,
+        peer: PeerId,
         scope: super::fast::Scope<'_>,
     ) -> Option<Arc<Reservation>> {
         if self.delayed(peer).is_some() {
@@ -498,7 +556,6 @@ impl Registry {
     pub(crate) fn drop_partial(&self, id: TaskId) {
         if let Some(shared) = self.tasks.get(id) {
             shared.pieces.lock().unwrap().clear();
-            shared.sources.lock().unwrap().delay.clear();
             shared.changes.send_replace(None);
         }
     }
@@ -611,19 +668,13 @@ fn segments<'a>(meta: &'a Torrent, span: Range<u64>) -> impl Iterator<Item = Fil
         })
 }
 
-#[derive(Default)]
-struct Sources {
-    ids: HashMap<std::net::SocketAddr, u32>,
-    delay: HashMap<u32, Instant>,
-}
+type Sources = Vec<Arc<super::resume::PeerRuntime>>;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum State {
     Downloading,
     Verifying,
-    Writing,
     VerifyFailed,
-    WriteRetry,
     WriteFailed,
     Completed,
 }
@@ -632,7 +683,7 @@ enum State {
 enum Data {
     Free,
     Claimed,
-    Complete(Box<[u8]>),
+    Complete,
 }
 struct Slot {
     begin: u32,
@@ -641,8 +692,8 @@ struct Slot {
 }
 struct Piece {
     segments: Vec<FileRange>,
-    peers: Vec<u32>,
-    claimed_peers: Vec<u32>,
+    peers: Vec<PeerId>,
+    claimed_peers: Vec<PeerId>,
     state: State,
     blocks: Vec<Slot>,
     bitmap: Vec<u64>,
@@ -696,7 +747,7 @@ impl Piece {
     fn available(&self) -> bool {
         self.state == State::Downloading && (self.blocks.is_empty() || self.free().is_some())
     }
-    fn take(&mut self, index: u32, peer: u32) -> Option<Block> {
+    fn take(&mut self, index: u32, peer: PeerId) -> Option<Block> {
         if self.state != State::Downloading {
             return None;
         }
@@ -720,12 +771,12 @@ impl Piece {
         let slot = &self.blocks[i];
         (slot.length == b.length && matches!(slot.data, Data::Claimed)).then_some(i)
     }
-    fn accept(&mut self, b: Block, bytes: Box<[u8]>) -> Result<bool> {
-        if self.state != State::Downloading || bytes.len() != b.length as usize {
+    fn accept(&mut self, b: Block) -> Result<bool> {
+        if self.state != State::Downloading {
             return Err(BtError::Wire);
         }
         let i = self.locate(b).ok_or(BtError::Wire)?;
-        self.blocks[i].data = Data::Complete(bytes);
+        self.blocks[i].data = Data::Complete;
         self.bitmap[i / 64] |= 1 << (i % 64);
         if self
             .bitmap
@@ -772,11 +823,11 @@ impl Reservation {
             _ => None,
         }
     }
-    pub fn received(&mut self, data: Box<[u8]>) -> Result<bool> {
+    pub fn written(&mut self) -> Result<bool> {
         let Some(BlockRequest::Sent(b, ..)) = self.request else {
             return Err(BtError::Wire);
         };
-        let last = self.piece.lock().unwrap().accept(b, data)?;
+        let last = self.piece.lock().unwrap().accept(b)?;
         self.request = None;
         Ok(last)
     }
@@ -808,59 +859,41 @@ impl Reservation {
     fn failed_check(&self) {
         let mut p = self.piece.lock().unwrap();
         p.state = State::VerifyFailed;
-        let mut sources = self.shared.sources.lock().unwrap();
+        let sources = self.shared.sources.lock().unwrap();
         let now = Instant::now();
         for id in p.claimed_peers.drain(..) {
-            let until = now
-                + Duration::from_millis(
-                    10_000 + u64::from(getrandom::u32().unwrap_or(id) % 50_001),
-                );
-            let t = sources.delay.entry(id).or_insert(until);
-            *t = (*t).max(until);
+            if let Some(peer) = sources.iter().find(|p| p.id == id) {
+                let secs = 60 + u64::from(getrandom::u32().unwrap_or(id) % 121);
+                peer.timing
+                    .lock()
+                    .unwrap()
+                    .defer(now + Duration::from_secs(secs));
+            }
         }
         p.blocks.clear();
         p.bitmap.clear();
         p.state = State::Downloading;
         self.shared.changes.send_modify(|_| {});
     }
-    async fn store(&self, task: &Task, lease: &Lease, unit: Unit) -> Result<()> {
-        let chunks = {
-            let mut p = self.piece.lock().unwrap();
-            if p.state != State::Verifying {
-                return Err(BtError::Wire);
-            }
-            p.blocks
-                .iter_mut()
-                .map(|b| {
-                    let Data::Complete(bytes) = std::mem::replace(&mut b.data, Data::Free) else {
-                        return Err(BtError::Wire);
-                    };
-                    Ok((b.begin, bytes))
-                })
-                .collect::<Result<Vec<_>>>()?
-        };
-        let checked = tokio::task::spawn_blocking(move || {
-            crate::storage::VerifiedBlocks::check(unit, chunks)
+    pub async fn write_block(
+        self: &Arc<Self>,
+        task: &Task,
+        window: RequestLease,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let lease = window.owner().clone();
+        let block = Arc::new((window, data));
+        self.schedule_write(&lease, || {
+            task.h.write_bt_block(&lease, block.clone(), self.clone())
         })
         .await
-        .map_err(|_| Error::Storage)?;
-        let data = match checked {
-            Ok(data) => Arc::new(data),
-            Err(Error::NotVerified) => {
-                self.failed_check();
-                crate::diagnostics::bt(
-                    task.id,
-                    "verify_failed",
-                    true,
-                    format_args!("piece={}", self.index),
-                );
-                return Err(BtError::Integrity(self.index));
-            }
-            Err(Error::HashConflict) => return Err(BtError::HashConflict(self.index)),
-            Err(e) => return Err(e.into()),
-        };
-        self.schedule_write(lease, || task.h.save_bt(lease, data.clone()))
-            .await
+        .map_err(|e| match e {
+            // 撤销单个请求只归还它自己的块，不丢弃其他 Peer 已写好的块。
+            BtError::Kernel(
+                Error::Stale | Error::Paused | Error::Deleting | Error::Draining | Error::Completed,
+            ) => e,
+            _ => self.write_error(e),
+        })
     }
 
     async fn schedule_write<F: Future<Output = std::result::Result<(), Error>>>(
@@ -869,11 +902,9 @@ impl Reservation {
         mut write: impl FnMut() -> F,
     ) -> Result<()> {
         loop {
-            self.piece.lock().unwrap().state = State::Writing;
             match write().await {
                 Ok(()) => return Ok(()),
                 Err(Error::Busy | Error::TimedOut) => {
-                    self.piece.lock().unwrap().state = State::WriteRetry;
                     tokio::select! {
                         _=lease.cancelled()=>return Err(Error::Stale.into()),
                         _=tokio::time::sleep(Duration::from_secs(1))=>{}
@@ -890,44 +921,48 @@ impl Reservation {
         unit: Unit,
         downloaded: bool,
     ) -> Result<bool> {
-        let result = if downloaded {
-            self.store(task, lease, unit).await
-        } else {
-            task.h
-                .verify_holding(lease, unit, ())
-                .await
-                .map_err(Into::into)
-        };
+        let result = self
+            .schedule_write(lease, || task.h.verify_holding(lease, unit.clone(), ()))
+            .await;
         match result {
             Ok(()) => Ok(self.verified()),
-            Err(e @ BtError::Integrity(_)) => Err(e),
-            Err(e) => {
-                let mut all = self.shared.pieces.lock().unwrap();
-                if all
-                    .get(&self.index)
-                    .is_some_and(|v| Arc::ptr_eq(v, &self.piece))
-                {
-                    if matches!(
-                        e,
-                        BtError::Kernel(
-                            Error::Stale
-                                | Error::Paused
-                                | Error::Deleting
-                                | Error::Draining
-                                | Error::Completed
-                        )
-                    ) {
-                        all.remove(&self.index);
-                    } else {
-                        self.piece.lock().unwrap().state = State::WriteFailed;
-                        self.shared.changes.send_replace(Some(e));
-                        // 托管任务收到失败即停止。显式重启时仍可通过 sealed_unit 补交断点。
-                        all.remove(&self.index);
-                    }
-                }
-                Err(e)
+            Err(BtError::Kernel(Error::NotVerified)) if downloaded => {
+                self.failed_check();
+                crate::diagnostics::bt(
+                    task.id,
+                    "verify_failed",
+                    true,
+                    format_args!("piece={}", self.index),
+                );
+                Err(BtError::Integrity(self.index))
             }
+            Err(BtError::Kernel(Error::HashConflict)) => Err(BtError::HashConflict(self.index)),
+            Err(e) => Err(self.write_error(e)),
         }
+    }
+
+    fn write_error(&self, e: BtError) -> BtError {
+        let mut all = self.shared.pieces.lock().unwrap();
+        if all
+            .get(&self.index)
+            .is_some_and(|v| Arc::ptr_eq(v, &self.piece))
+        {
+            if !matches!(
+                e,
+                BtError::Kernel(
+                    Error::Stale
+                        | Error::Paused
+                        | Error::Deleting
+                        | Error::Draining
+                        | Error::Completed
+                )
+            ) {
+                self.piece.lock().unwrap().state = State::WriteFailed;
+                self.shared.changes.send_replace(Some(e));
+            }
+            all.remove(&self.index);
+        }
+        e
     }
     pub fn pending(&self) -> Option<Block> {
         match self.request {

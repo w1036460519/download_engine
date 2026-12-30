@@ -100,7 +100,9 @@ async fn cross_file_handoff_replaces_short_blocks_from_multiple_peers() {
     let job = jc;
     send(&mut c, &piece(0, 0, b"XY")).await;
     assert_eq!(job.await.unwrap(), Err(BtError::Integrity(0)));
-    assert!(!f.dir.path().join(".parts").exists());
+    assert_eq!(fs::read(parts_path(&f, 0)).unwrap(), b"XYbadZ");
+    let s = f.h.snapshot(task.id()).await.unwrap().task;
+    assert_eq!((s.written, s.verified, s.shareable), (0, 0, 0));
     let (mut c, job) = connect(&task).await;
     assert_eq!(read(&mut c).await, request(6, 0, 0, 2));
     send(&mut c, &piece(0, 0, b"XY")).await;
@@ -135,7 +137,8 @@ async fn failed_check_discards_all_blocks_before_reassignment() {
     expect_block(&mut c, 1).await;
     reply(&mut c, 1, 2).await;
     assert_eq!(job.await.unwrap(), Err(BtError::Integrity(0)));
-    assert!(fs::read(f.dir.path().join("out")).unwrap().is_empty());
+    let s = f.h.snapshot(task.id()).await.unwrap().task;
+    assert_eq!((s.written, s.verified, s.shareable), (0, 0, 0));
     let (mut c, job) = connect(&task).await;
     expect_block(&mut c, 0).await;
     reply(&mut c, 0, 1).await;
@@ -236,7 +239,15 @@ async fn two_live_peers_claim_disjoint_blocks_and_publish_one_piece() {
         reply(&mut b, i, i as u8 + 1).await;
     }
     expect_quiet(&b).await;
-    assert!(fs::read(f.dir.path().join("out")).unwrap().is_empty());
+    let s = f.h.snapshot(task.id()).await.unwrap().task;
+    assert_eq!(
+        (s.written, s.verified, s.shareable),
+        ((3 * BLOCK) as u64, 0, 0)
+    );
+    assert_eq!(
+        &fs::read(f.dir.path().join("out")).unwrap()[BLOCK..],
+        &data[BLOCK..]
+    );
     reply(&mut a, 0, 1).await;
     completed(&f, a, ja, &data).await;
     assert_eq!(read(&mut b).await, [4, 0, 0, 0, 0]);

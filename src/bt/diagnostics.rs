@@ -114,7 +114,11 @@ impl Trace {
     pub fn emit(&self, task: crate::TaskId, step: Step, detail: std::fmt::Arguments<'_>) {
         crate::diagnostics::bt(
             task,
-            "peer_step",
+            if matches!(step, Step::Received) {
+                "peer_first_received"
+            } else {
+                "peer_step"
+            },
             false,
             format_args!("conn={} state={step:?} {detail}", self.conn),
         );

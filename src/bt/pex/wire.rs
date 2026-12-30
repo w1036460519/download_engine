@@ -28,7 +28,13 @@ fn fields<'a>(dict: &Value<'a>, key: &[u8]) -> Result<&'a [u8]> {
         .map(Option::unwrap_or_default)
 }
 
-fn decode(raw: &[u8], v6: bool, out: &mut BTreeSet<SocketAddr>, limit: usize) -> Result<()> {
+fn decode(
+    raw: &[u8],
+    v6: bool,
+    out: &mut BTreeSet<SocketAddr>,
+    limit: usize,
+    tolerant: bool,
+) -> Result<()> {
     let width = if v6 { 18 } else { 6 };
     if !raw.len().is_multiple_of(width) || out.len() + raw.len() / width > limit {
         return Err(Wire);
@@ -39,6 +45,9 @@ fn decode(raw: &[u8], v6: bool, out: &mut BTreeSet<SocketAddr>, limit: usize) ->
             let b: [u8; 16] = bytes.try_into().map_err(|_| Wire)?;
             let ip = Ipv6Addr::from(b);
             if ip.to_ipv4_mapped().is_some() {
+                if tolerant {
+                    continue;
+                }
                 return Err(Wire);
             }
             IpAddr::V6(ip)
@@ -47,7 +56,7 @@ fn decode(raw: &[u8], v6: bool, out: &mut BTreeSet<SocketAddr>, limit: usize) ->
             IpAddr::V4(Ipv4Addr::from(b))
         };
         let port = u16::from_be_bytes([entry[width - 2], entry[width - 1]]);
-        if !out.insert(SocketAddr::new(ip, port)) {
+        if !out.insert(SocketAddr::new(ip, port)) && !tolerant {
             return Err(Wire);
         }
     }
@@ -55,6 +64,12 @@ fn decode(raw: &[u8], v6: bool, out: &mut BTreeSet<SocketAddr>, limit: usize) ->
 }
 
 pub(super) fn parse(body: &[u8], initial: bool) -> Result<Delta> {
+    parse_delta(body, initial, false)
+}
+pub(super) fn additions(body: &[u8], initial: bool) -> Result<Delta> {
+    parse_delta(body, initial, true)
+}
+fn parse_delta(body: &[u8], initial: bool, additions_only: bool) -> Result<Delta> {
     if body.len() > MAX_BYTES {
         return Err(Wire);
     }
@@ -64,18 +79,40 @@ pub(super) fn parse(body: &[u8], initial: bool) -> Result<Delta> {
     }
     let limit = if initial { INITIAL } else { BATCH };
     let mut result = Delta::default();
+    let mut entries = 0;
     for (v6, added, flags, dropped) in [
         (false, &b"added"[..], &b"added.f"[..], &b"dropped"[..]),
         (true, &b"added6"[..], &b"added6.f"[..], &b"dropped6"[..]),
     ] {
+        if additions_only {
+            let Ok(list) = fields(&dict, added) else {
+                continue;
+            };
+            let width = if v6 { 18 } else { 6 };
+            if !list.len().is_multiple_of(width) {
+                continue;
+            }
+            entries += list.len() / width;
+            if entries > limit {
+                return Err(Wire);
+            }
+            decode(list, v6, &mut result.added, limit, true)?;
+            continue;
+        }
         let list = fields(&dict, added)?;
         if let Some(field) = dict.get(flags)
             && field.bytes().map_err(|_| Wire)?.len() != list.len() / if v6 { 18 } else { 6 }
         {
             return Err(Wire);
         }
-        decode(list, v6, &mut result.added, limit)?;
-        decode(fields(&dict, dropped)?, v6, &mut result.dropped, limit)?;
+        decode(list, v6, &mut result.added, limit, false)?;
+        decode(
+            fields(&dict, dropped)?,
+            v6,
+            &mut result.dropped,
+            limit,
+            false,
+        )?;
     }
     if ![&b"added"[..], b"added6", b"dropped", b"dropped6"]
         .iter()

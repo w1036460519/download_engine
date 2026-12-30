@@ -855,23 +855,35 @@ async fn shared_listener_refuses_private_torrent_even_with_matching_hash_and_con
 
 #[tokio::test]
 async fn metadata_tcp_peer_keeps_its_bitfield_and_unchoke_across_layout() {
-    metadata_layout_case(&[5, 0x80], false).await;
+    metadata_layout_case(&[5, 0x80], false, false).await;
 }
 #[tokio::test]
 async fn pause_releases_metadata_connection_waiting_for_layout() {
-    metadata_layout_case(&[4, 0, 0, 0, 0], true).await;
+    metadata_layout_case(&[4, 0, 0, 0, 0], true, false).await;
 }
 #[tokio::test]
 async fn invalid_bitfield_padding_discards_only_the_metadata_socket() {
-    metadata_layout_case(&[5, 0x81], false).await;
+    metadata_layout_case(&[5, 0x81], false, false).await;
 }
 #[tokio::test]
 async fn metadata_fast_handoff_preserves_have_all_and_grants_without_unchoke() {
-    metadata_layout_case(&[14], false).await;
+    metadata_layout_case(&[14], false, false).await;
 }
-async fn metadata_layout_case(availability: &[u8], pause: bool) {
+#[tokio::test]
+async fn scoped_pex_waits_for_public_metadata_and_reuses_the_tcp_stream() {
+    metadata_layout_case(&[5, 0x80], false, true).await;
+}
+async fn metadata_layout_case(availability: &[u8], pause: bool, exchange: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let app = open(&dir).await;
+    let mut cfg = settings();
+    let app = if exchange {
+        cfg.pex = Some(pex::settings());
+        Runtime::open_task_scoped(runtime_config(common::limits()), dir.path())
+            .await
+            .unwrap()
+    } else {
+        open(&dir).await
+    };
     let (site, peer) = (server().await, server().await);
     let raw = single(b"data", 4);
     let info = &raw[7..raw.len() - 1];
@@ -887,7 +899,7 @@ async fn metadata_layout_case(availability: &[u8], pause: bool) {
                 magnet: Magnet::parse(&link).unwrap(),
                 directory: dir.path().into(),
             },
-            Arc::new(settings()),
+            Arc::new(cfg),
             false,
         )
         .await
@@ -911,7 +923,15 @@ async fn metadata_layout_case(availability: &[u8], pause: bool) {
         send(&mut wire, &[1]).await;
         wire
     };
-    send(&mut wire, &magnet::wire::greeting(7, info.len())).await;
+    if exchange {
+        let greeting = format!(
+            "\x14\x00d1:md11:ut_metadatai7e6:ut_pexi9ee13:metadata_sizei{}ee",
+            info.len()
+        );
+        send(&mut wire, greeting.as_bytes()).await;
+    } else {
+        send(&mut wire, &magnet::wire::greeting(7, info.len())).await;
+    }
     assert_eq!(read(&mut wire).await, b"\x14\x07d8:msg_typei0e5:piecei0ee");
     send(&mut wire, &magnet::wire::body(0, info.len(), info)).await;
     wait(&mut task, BtState::AwaitingLayout).await;
@@ -938,8 +958,10 @@ async fn metadata_layout_case(availability: &[u8], pause: bool) {
             .is_err()
     );
     task.bind_files(files(&dir, 4)).await.unwrap();
-    // 仍是同一条连接。扩展握手仅更新本地元数据大小，不重复 BT 握手。
-    assert_eq!(&read(&mut wire).await[..2], &[20, 0]);
+    // 公开任务绑定后才在同一连接上声明 PEX。
+    let greeting = read(&mut wire).await;
+    assert_eq!(&greeting[..2], &[20, 0]);
+    assert_eq!(greeting.windows(6).any(|key| key == b"ut_pex"), exchange);
     assert_eq!(read(&mut wire).await, [2]);
     assert_eq!(read(&mut wire).await, request(6, 0, 0, 4));
     send(&mut wire, &piece(0, 0, b"data")).await;

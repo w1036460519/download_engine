@@ -69,7 +69,7 @@ async fn bad_data_is_rejected_with_or_without_an_optional_leaf_proof() {
         .await
         .unwrap();
         let state = f.h.snapshot(t.id()).await.unwrap().task;
-        assert_eq!(state.written, 0);
+        assert_eq!(state.written, LEAF as u64);
         assert_eq!(
             (state.verified, state.recoverable, state.shareable),
             (0, 0, 0)
@@ -77,7 +77,10 @@ async fn bad_data_is_rejected_with_or_without_an_optional_leaf_proof() {
         send(&mut s, &piece(0, LEAF as u32, &sample.data[LEAF..SIZE])).await;
         assert_eq!(job.await.unwrap(), Err(BtError::Integrity(0)));
         let state = f.h.snapshot(t.id()).await.unwrap().task;
-        assert_eq!((state.recoverable, state.shareable), (0, 0));
+        assert_eq!(
+            (state.written, state.recoverable, state.shareable),
+            (0, 0, 0)
+        );
         assert!(f.h.units(t.id()).await.unwrap().is_empty());
         f.close().await;
     }

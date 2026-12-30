@@ -220,12 +220,7 @@ async fn concurrent_owners_release_only_their_blocks() {
     assert_eq!(a.planned_range(), Some(4..5));
     assert_eq!(b.planned_range(), Some(5..6));
     queue_next(&mut b);
-    assert!(
-        !Arc::get_mut(&mut b)
-            .unwrap()
-            .received(Box::new([1]))
-            .unwrap()
-    );
+    assert!(!Arc::get_mut(&mut b).unwrap().written().unwrap());
     let last = t.claim(&remote, 3).unwrap();
     assert_eq!(last.planned_range(), Some(6..8));
     drop(a);
@@ -244,15 +239,25 @@ async fn failed_round_resets_all_blocks_and_delays_every_claimant() {
     let (h, worker) = open(&dir).await;
     let t = task(&h, &dir).await;
     let remote = offered(1);
-    let a = t.claim(&remote, 1).unwrap();
+    let first = t.source_id(([127, 0, 0, 1], 6881).into(), None);
+    let second = t.source_id(([127, 0, 0, 1], 6882).into(), None);
+    let third = t.source_id(([127, 0, 0, 1], 6883).into(), None);
+    let a = t.claim(&remote, first).unwrap();
     drop(a);
-    let b = t.claim(&remote, 2).unwrap();
+    let b = t.claim(&remote, second).unwrap();
+    let now = Instant::now();
     b.failed_check();
-    assert!(t.delayed(1).is_some() && t.delayed(2).is_some());
-    assert!(t.claim(&remote, 1).is_none());
+    for id in [first, second] {
+        let until = t.delayed(id).unwrap();
+        assert!(
+            until >= now + Duration::from_secs(60)
+                && until <= Instant::now() + Duration::from_secs(180)
+        );
+        assert!(t.claim(&remote, id).is_none());
+    }
     assert!(b.piece.lock().unwrap().claimed_peers.is_empty());
     assert!(b.piece.lock().unwrap().bitmap.is_empty());
-    assert_eq!(t.claim(&remote, 3).unwrap().planned_range(), Some(4..5));
+    assert_eq!(t.claim(&remote, third).unwrap().planned_range(), Some(4..5));
     h.shutdown().await.unwrap();
     worker.await.unwrap();
 }
@@ -271,8 +276,8 @@ fn out_of_order_bitmap_has_one_final_owner() {
             .collect::<Vec<_>>();
         assert!(p.take(0, 555).is_none());
         while let Some(b) = blocks.pop() {
-            assert_eq!(p.accept(b, Box::new([0])).unwrap(), blocks.is_empty());
-            assert!(p.accept(b, Box::new([0])).is_err());
+            assert_eq!(p.accept(b).unwrap(), blocks.is_empty());
+            assert!(p.accept(b).is_err());
         }
         assert_eq!(p.state, State::Verifying);
     }
@@ -299,7 +304,7 @@ async fn one_inflight_request_owns_one_deadline() {
         piece.stall_deadline(Duration::from_secs(60)),
         Some(first + Duration::from_secs(60))
     );
-    piece.received(Box::new([0])).unwrap();
+    piece.written().unwrap();
     assert_eq!(piece.stall_deadline(idle), None);
     h.shutdown().await.unwrap();
     worker.await.unwrap();
@@ -362,6 +367,30 @@ async fn resource_recheck_depends_only_on_missing_pieces() {
     assert!(t.claim(&remote, 2).is_none());
     drop(held);
     assert!(t.claim(&remote, 2).is_some());
+    h.shutdown().await.unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn forgotten_claimant_and_pex_snapshot_do_not_target_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, worker) = open(&dir).await;
+    let t = task(&h, &dir).await;
+    let addr = ([127, 0, 0, 1], 6881).into();
+    let old = crate::bt::resume::PeerRuntime::new(5, addr);
+    let weak = Arc::downgrade(&old);
+    let id = t.source_id(addr, Some(&old));
+    let block = t.claim(&offered(1), id).unwrap();
+    drop(old);
+    t.forget_peer(id);
+    assert!(weak.upgrade().is_none());
+    let new = crate::bt::resume::PeerRuntime::new(6, addr);
+    t.source_id(addr, Some(&new));
+    block.failed_check();
+    t.defer_peer(id, Duration::from_secs(60));
+    assert!(t.delayed(id).is_none() && new.next().is_none());
+    assert!(t.source_addresses(&[id]).is_empty());
+    assert_eq!(t.source_addresses(&[id, new.id]), [addr]);
     h.shutdown().await.unwrap();
     worker.await.unwrap();
 }

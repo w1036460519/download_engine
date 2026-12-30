@@ -85,7 +85,9 @@ impl StorageEvent {
             q.push_back(self);
         }
         // 宿主可能重定向或关闭标准错误流，输出时不持有队列锁。
-        if let Ok(line) = line {
+        if let Ok(line) = line
+            && !crate::diagnostics::storage(&line)
+        {
             let _ = writeln!(io::stderr().lock(), "[storage] {line}");
         }
     }
@@ -138,8 +140,8 @@ pub(super) fn sqlite(error: &rusqlite::ffi::Error) {
     .emit();
 }
 
-/// 仅批量 BT 写盘能用已校验的内存数据重新执行；其他调用保留原有错误码。
-pub(super) fn bt_save<T>(f: impl FnOnce() -> T) -> T {
+/// BT 写块和整片校验可重试临时磁盘错误；其他调用保留原有错误码。
+pub(crate) fn bt_save<T>(f: impl FnOnce() -> T) -> T {
     struct Reset(bool);
     impl Drop for Reset {
         fn drop(&mut self) {

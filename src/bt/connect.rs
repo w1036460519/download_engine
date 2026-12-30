@@ -20,6 +20,7 @@ pub(crate) struct Handoff {
     task: crate::TaskId,
     identity: super::InfoHash,
     pub(crate) address: SocketAddr,
+    local: Option<SocketAddr>,
     epoch: u64,
     pub(crate) expires: Instant,
     wire: std::sync::Mutex<Option<session::Established>>,
@@ -30,12 +31,14 @@ impl Handoff {
         identity: super::InfoHash,
         address: SocketAddr,
         epoch: u64,
+        local: Option<SocketAddr>,
         wire: session::Established,
     ) -> Box<Self> {
         Box::new(Self {
             task,
             identity,
             address,
+            local,
             epoch,
             expires: Instant::now() + std::time::Duration::from_secs(5),
             wire: std::sync::Mutex::new(Some(wire)),
@@ -57,6 +60,7 @@ impl Handoff {
         }
         let activity = origin.activity.clone().ok_or(BtError::Cancelled)?;
         let address = self.address;
+        let local = self.local;
         let target = Target {
             address,
             stream: None,
@@ -81,15 +85,20 @@ impl Handoff {
         link.main
             .register_bt(config.peer_id, wire.remote_id, wire.conn, status.clone())?;
         origin.established();
+        activity.peer.timing.lock().unwrap().connected();
+        let source_id = task.source_id(address, Some(&activity.peer));
+        let pex = local.and_then(|addr| {
+            super::pex::Channel::resumed(task, &config, &link, address, addr, wire.remote_id)
+        });
         let running = session::drive_established(
             task,
             config,
             link,
             session::Clock::Managed(Some(activity)),
-            task.source_id(address),
+            source_id,
             status,
             wire,
-            None,
+            pex,
             None,
             true,
         );
@@ -127,7 +136,7 @@ impl Protocol for Handoff {
 
 #[derive(Clone)]
 pub(super) struct Connector {
-    adaptive: Option<super::adaptive::AdaptiveTimeout>,
+    adaptive: Option<super::adaptive::PeerTiming>,
     punch: Option<std::sync::Arc<super::discovery::Activity>>, // 只有收到有效 Connect 的本次拨号允许匹配交叉 SYN
     utp: Option<UtpEndpoint>,                                  // 重拨继续使用已授权的传输端口
     workers: mse::Workers,                                     // 重拨共用引擎计算上限
@@ -164,7 +173,7 @@ impl Connector {
         })
     }
 
-    pub(super) fn timing(mut self, t: Option<super::adaptive::AdaptiveTimeout>) -> Self {
+    pub(super) fn timing(mut self, t: Option<super::adaptive::PeerTiming>) -> Self {
         self.adaptive = t;
         self
     }
@@ -530,7 +539,7 @@ impl Task {
             Connector::new(&self.h, self.torrent().identity(), config, stream.is_some())?.via(utp);
         let activity = origin.as_ref().and_then(|o| o.activity.clone());
         if self.h.network().task_scoped() {
-            protocol = protocol.timing(activity.as_ref().map(|a| *a.timeout.lock().unwrap()));
+            protocol = protocol.timing(activity.as_ref().map(|a| *a.peer.timing.lock().unwrap()));
         }
         if punch.is_some() {
             protocol.punch = Some(activity.clone().ok_or(BtError::Cancelled)?);

@@ -1,4 +1,4 @@
-//! 每条连接独立维护扩展编号、接收限频和已发送快照。与正文收发共用写锁和控制预算。
+//! App 由任务统一发起通告，独立连接 API 自行安排通告。两者共用正文写锁和控制预算。
 use super::{Core, Settings, book::Contact, reachable, wire};
 use crate::{
     bt::{BtError, Config, Result, Task, extension::Extensions, mse::Negotiated},
@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::time::{Instant, sleep_until};
 
-const MINUTE: Duration = Duration::from_secs(60);
+pub(super) const MINUTE: Duration = Duration::from_secs(60);
 
 pub(in crate::bt) struct Channel {
     pub(super) core: Arc<Core>,  // 保留注册表，关闭会话时由撤销信号终止交换
@@ -30,7 +30,10 @@ impl Drop for Channel {
         let mut book = self.core.book.lock().unwrap();
         book.punch.remove(self.id);
         book.live.remove(&self.id);
-        book.withdraw(self.id);
+        book.peer_changed = true;
+        if self.core.batches.is_none() {
+            book.withdraw(self.id);
+        }
         drop(book);
         self.core.topology.send_replace(());
         self.core.changed.send_replace(());
@@ -45,6 +48,49 @@ impl Channel {
         socket: &crate::network::direct::Stream,
         info: &Negotiated,
     ) -> Option<Self> {
+        Self::register(
+            task,
+            config,
+            link,
+            Contact {
+                remote: socket.peer_addr().ok()?,
+                local: socket.local_addr().ok()?,
+                identity: info.peer_id,
+                incoming: info.incoming,
+                port: None,
+                extension: None,
+                reset: false,
+                encrypted: false,
+                utp: socket.utp().is_some(),
+            },
+        )
+    }
+    pub(in crate::bt) fn resumed(
+        task: &Task,
+        config: &Config,
+        link: &Link,
+        remote: SocketAddr,
+        local: SocketAddr,
+        identity: [u8; 20],
+    ) -> Option<Self> {
+        Self::register(
+            task,
+            config,
+            link,
+            Contact {
+                remote,
+                local,
+                identity,
+                incoming: false,
+                port: None,
+                extension: None,
+                reset: false,
+                encrypted: false,
+                utp: false,
+            },
+        )
+    }
+    fn register(task: &Task, config: &Config, link: &Link, contact: Contact) -> Option<Self> {
         if task.torrent().is_private() {
             return None;
         }
@@ -53,18 +99,10 @@ impl Channel {
             return None;
         }
         let id = link.main.connection()?;
-        let contact = Contact {
-            remote: socket.peer_addr().ok()?,
-            local: socket.local_addr().ok()?,
-            identity: info.peer_id,
-            incoming: info.incoming,
-            port: None,
-            extension: None,
-            reset: false,
-            encrypted: false,
-            utp: socket.utp().is_some(),
-        };
-        core.book.lock().unwrap().live.insert(id, contact);
+        let mut book = core.book.lock().unwrap();
+        book.live.insert(id, contact);
+        book.peer_changed = true;
+        drop(book);
         core.topology.send_replace(());
         core.changed.send_replace(());
         Some(Self {
@@ -102,8 +140,11 @@ impl Channel {
         let moved = previous != contact.observed();
         if disabled {
             contact.reset = true;
-            book.withdraw(self.id);
+            if self.core.batches.is_none() {
+                book.withdraw(self.id);
+            }
         }
+        book.peer_changed = true;
         if moved {
             book.punch.endpoint_changed(self.id);
         }
@@ -146,7 +187,15 @@ impl Channel {
             self.strikes = 0;
         }
         // 外层帧已经完整读完。坏批次仍占用接收窗口，但不更新引荐表，也不打断正文。
-        let mut delta = match wire::parse(body, initial) {
+        let scoped = self.core.batches.is_some();
+        if scoped && paused {
+            return Ok(());
+        }
+        let mut delta = match if scoped {
+            wire::additions(body, initial)
+        } else {
+            wire::parse(body, initial)
+        } {
             Ok(delta) => delta,
             Err(BtError::Wire) => {
                 trace.mark(
@@ -191,13 +240,35 @@ impl Channel {
                 delta.dropped.len()
             ),
         );
-        self.core.book.lock().unwrap().apply(self.id, delta, limit);
+        {
+            let mut book = self.core.book.lock().unwrap();
+            if scoped {
+                let before = book.pending.len();
+                for addr in delta.added {
+                    if book.pending.len() >= limit {
+                        break;
+                    }
+                    if addr != sender.remote
+                        && Some(addr) != sender.endpoint()
+                        && !book.live.values().any(|c| c.local == addr)
+                    {
+                        book.pending.insert(addr);
+                    }
+                }
+                if book.pending.len() == before {
+                    return Ok(());
+                }
+            } else {
+                book.apply(self.id, delta, limit);
+            }
+        }
         self.core.changed.send_replace(());
         Ok(())
     }
 
     pub(in crate::bt) fn sender(&self, conn: u32) -> Sender {
         Sender {
+            batches: self.core.batches.as_ref().map(|tx| tx.subscribe()),
             conn,
             core: self.core.clone(),
             id: self.id,
@@ -206,6 +277,7 @@ impl Channel {
 }
 
 pub(in crate::bt) struct Sender {
+    batches: Option<tokio::sync::broadcast::Receiver<super::Batch>>,
     conn: u32,
     core: Arc<Core>,  // 只读连接快照，不持有 TCP 会话
     id: ConnectionId, // 当前接收者
@@ -233,7 +305,85 @@ impl Sender {
         Some((snapshot.code, live))
     }
 
-    async fn run(&self, writer: &Writer, mut gate: crate::bt::session::Gate) -> Result<()> {
+    fn shared_update(&self, batch: &super::Batch) -> Option<(Vec<u8>, usize, usize)> {
+        let (code, mut live) = self.current()?;
+        let to = *self.core.book.lock().unwrap().live.get(&self.id)?;
+        let current = batch.task.source_addresses(&batch.current);
+        live.retain(|addr, _| current.contains(addr));
+        let mut previous = BTreeSet::new();
+        for addr in batch.task.source_addresses(&batch.previous) {
+            // 尚在全局快照、但对此连接不可见的地址不能作为 dropped 泄漏。
+            if current.contains(&addr) {
+                if live.contains_key(&addr) {
+                    previous.insert(addr);
+                }
+            } else if addr != to.remote
+                && Some(addr) != to.endpoint()
+                && !to.is_local(addr, &self.core.settings)
+                && reachable(to.remote, addr)
+                && (self.core.settings.forward)(to.remote, addr)
+            {
+                previous.insert(addr);
+            }
+        }
+        let update = wire::diff(code, &previous, &live)?;
+        Some((
+            update.packet,
+            update.next.difference(&previous).count(),
+            previous.difference(&update.next).count(),
+        ))
+    }
+    async fn shared(
+        &self,
+        writer: &Writer,
+        gate: crate::bt::session::Gate,
+        mut batches: tokio::sync::broadcast::Receiver<super::Batch>,
+    ) -> Result<()> {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            let batch = tokio::select! {
+                biased;
+                _=self.core.stop.cancelled()=>return Ok(()),
+                result=batches.recv()=>match result{
+                    Ok(batch)=>batch,
+                    Err(RecvError::Lagged(_))=>continue,
+                    Err(RecvError::Closed)=>return Ok(()),
+                }
+            };
+            if gate.paused() {
+                continue;
+            }
+            let Some((packet, added, dropped)) = self.shared_update(&batch) else {
+                continue;
+            };
+            match writer
+                .optional_control(&packet, &self.core.stop, tokio::time::sleep(MINUTE), || {
+                    !gate.paused()
+                        && self
+                            .shared_update(&batch)
+                            .is_some_and(|new| new.0 == packet)
+                })
+                .await
+            {
+                Ok(true) => crate::diagnostics::bt(
+                    self.core.task,
+                    "peer_step",
+                    false,
+                    format_args!(
+                        "state=PexSent conn={} added={} dropped={}",
+                        self.conn, added, dropped
+                    ),
+                ),
+                Ok(false) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    async fn run(mut self, writer: &Writer, mut gate: crate::bt::session::Gate) -> Result<()> {
+        if let Some(rx) = self.batches.take() {
+            return self.shared(writer, gate, rx).await;
+        }
         let mut changes = self.core.topology.subscribe();
         let mut sent = BTreeSet::new();
         let mut due = Instant::now();

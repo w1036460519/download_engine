@@ -161,7 +161,14 @@ impl RequestLease {
     /// 收齐后归还在途请求名额，正文缓冲和文件区间由窗口继续持有。
     fn advance(&mut self, n: usize) {
         self.offset += n as u64;
-        if self.offset == self.demand.range.end {
+        if n != 0 && self.offset == self.demand.range.end {
+            // 一个 BT 下载窗口对应一个 Block。完整收到时计速，写盘排队和重试不重复计数。
+            if self.demand.download
+                && self.lease.run.protocol() == crate::Protocol::Bt
+                && let Some(disk) = &self.lease.run.managed
+            {
+                disk.bt_block_received(self.demand.bytes as u64);
+            }
             self.lease.pool.received(self.demand.task);
         }
     }

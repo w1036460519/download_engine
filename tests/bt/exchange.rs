@@ -105,7 +105,8 @@ async fn out_of_order_cross_file_blocks_are_projected_only_after_the_missing_hea
     assert_eq!(read(&mut other).await, request(6, 0, 2, 2));
     send(&mut other, &piece(0, 2, b"ab")).await;
     assert_eq!(read(&mut other).await, request(6, 0, 4, 2));
-    assert!(!f.dir.path().join(".parts").exists());
+    assert_eq!(&fs::read(parts_path(&f, 0)).unwrap()[2..], b"ab");
+    assert_eq!(f.h.snapshot(t.id()).await.unwrap().task.written, 0);
     send(&mut other, &piece(0, 4, b"UV")).await;
     expect_quiet(&other).await;
     drop(other);
@@ -117,7 +118,8 @@ async fn out_of_order_cross_file_blocks_are_projected_only_after_the_missing_hea
     })
     .await
     .unwrap();
-    assert!(!f.dir.path().join(".parts").exists());
+    assert_eq!(&fs::read(parts_path(&f, 0)).unwrap()[2..], b"abUV");
+    assert_eq!(f.h.snapshot(t.id()).await.unwrap().task.written, 2);
     assert!(fs::read(f.dir.path().join("c")).unwrap().is_empty());
     assert!(f.h.units(t.id()).await.unwrap().is_empty());
     send(&mut s, &piece(0, 0, b"XY")).await;
@@ -158,7 +160,8 @@ async fn corrupt_unselected_tail_blocks_selected_output_until_the_whole_piece_is
         // 已选 B 的全部字节都到了，仍须等待未选 C，并校验整个短尾片。
         assert_eq!(read(&mut s).await, request(6, 0, 4, 2));
         assert!(fs::read(&output).unwrap().is_empty());
-        assert_eq!(f.h.snapshot(t.id()).await.unwrap().task.written, 0);
+        let state = f.h.snapshot(t.id()).await.unwrap().task;
+        assert_eq!((state.written, state.verified, state.shareable), (2, 0, 0));
         send(&mut s, &piece(0, 4, if corrupt { b"U!" } else { b"UV" })).await;
         if corrupt {
             assert_eq!(job.await.unwrap(), Err(BtError::Integrity(0)));

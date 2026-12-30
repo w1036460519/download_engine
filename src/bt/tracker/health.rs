@@ -182,7 +182,7 @@ impl Plan {
                     break;
                 }
                 let site = &entry.site;
-                if site.source == TrackerSource::Manual
+                if (h.network().task_scoped() || site.source == TrackerSource::Manual)
                     && wire::valid(&site.url)
                     && seen.insert(site.url.clone())
                 {
@@ -268,9 +268,7 @@ impl Plan {
     }
 
     pub(crate) fn reset_schedules(&self) {
-        for peer in self.peers.lock().unwrap().retry.values_mut() {
-            peer.timeout = Default::default();
-        }
+        self.peers.lock().unwrap().reset();
         for row in self.schedules.lock().unwrap().rows.values() {
             let mut schedule = row.lock().unwrap();
             *schedule = TrackerAnnounce::unchecked();
@@ -279,7 +277,11 @@ impl Plan {
 
     /// 换网后重置可达性和等待期限，保留此前是否通告过的标记。
     pub(crate) fn network_changed(&self) {
-        *self.peers.lock().unwrap() = PeerPool::default();
+        {
+            let mut peers = self.peers.lock().unwrap();
+            peers.reset();
+            peers.peers.clear();
+        }
         for schedule in self.schedules.lock().unwrap().rows.values() {
             let mut schedule = schedule.lock().unwrap();
             let status = &mut *schedule;

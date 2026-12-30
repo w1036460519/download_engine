@@ -515,7 +515,7 @@ async fn selected_bytes_and_a_zero_filled_hole_cannot_verify_a_cross_file_piece(
     let s = h.snapshot(id).await.unwrap().task;
     assert_eq!(
         (s.written, s.verified, s.recoverable, s.shareable),
-        (0, 0, 0, 0)
+        (2, 0, 0, 0)
     );
 
     write(&h, &d, 0, b"\0\0").await.unwrap();
@@ -994,7 +994,8 @@ async fn short_last_piece_arrives_first_and_blocks_interleave_without_moving_rec
     }
     assert_eq!(fs::read(piece(&f, 0)).unwrap(), b"abcd");
     assert_eq!(fs::read(piece(&f, 1)).unwrap(), b"efg");
-    assert_eq!(h.snapshot(id).await.unwrap().task.written, 0);
+    let state = h.snapshot(id).await.unwrap().task;
+    assert_eq!((state.written, state.verified, state.shareable), (7, 0, 0));
     h.verify_unit(&d, v1(0, b"abcd")).await.unwrap();
     h.verify_unit(&d, v1(4, b"efg")).await.unwrap();
     h.complete(&d).await.unwrap();
@@ -1102,5 +1103,112 @@ async fn recovered_private_piece_is_read_without_rechecking_its_hash() {
     assert_eq!(h.units(id).await.unwrap().len(), 4);
     assert_eq!(h.snapshot(id).await.unwrap().task.recoverable, 16);
     assert_eq!(fs::read(f.path("b")).unwrap(), b"abcdefgh");
+    close(h, w).await;
+}
+
+#[tokio::test]
+async fn bt_speed_counts_complete_blocks_before_write_and_excludes_disk_replays() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let id = create(
+        &h,
+        add(
+            Bt,
+            "rate",
+            Layout::Torrent {
+                piece_length: 128,
+                entries: vec![f.selected("a", 64, true), Entry::Skip(64)],
+            },
+        ),
+    )
+    .await;
+    let lease = h.download_ready(id).await.unwrap();
+    let mut window = lease.try_reserve(DiskId(1), 0..64, deadline()).unwrap();
+    window.transfer(32, Ok).await.unwrap();
+    tokio::time::pause();
+    let tick = || async {
+        tokio::time::advance(Duration::from_millis(550)).await;
+        tokio::task::yield_now().await;
+    };
+    tick().await;
+    let view = h.snapshot(id).await.unwrap();
+    assert_eq!((view.task.written, view.rates.download_rate), (0, 0));
+    window.transfer(32, Ok).await.unwrap();
+    tick().await;
+    let view = h.snapshot(id).await.unwrap();
+    assert_eq!(view.task.written, 0);
+    assert!(view.rates.download_rate > 0);
+    for _ in 0..4 {
+        tick().await;
+    }
+    assert_eq!(h.snapshot(id).await.unwrap().rates.download_rate, 0);
+    tokio::time::resume();
+    h.write(window, vec![1; 64]).await.unwrap();
+    let view = h.snapshot(id).await.unwrap();
+    assert_eq!(
+        (view.task.written, view.task.shareable, view.task.verified),
+        (64, 0, 0)
+    );
+    tokio::time::pause();
+    tick().await;
+    assert_eq!(h.snapshot(id).await.unwrap().rates.download_rate, 0);
+    tokio::time::resume();
+    write(&h, &lease, 64, &[2; 64]).await.unwrap();
+    tokio::time::pause();
+    tick().await;
+    let view = h.snapshot(id).await.unwrap();
+    assert!(view.rates.download_rate > 0);
+    assert_eq!(view.task.written, 64);
+    tokio::time::resume();
+    let bytes = [vec![1; 64], vec![2; 64]].concat();
+    h.verify_unit(&lease, v1(0, &bytes)).await.unwrap();
+    let view = h.snapshot(id).await.unwrap();
+    assert_eq!(
+        (view.task.written, view.task.shareable, view.task.verified),
+        (64, 0, 64)
+    );
+    assert_eq!(fs::read(f.path("a")).unwrap(), vec![1; 64]);
+    drop(lease);
+    close(h, w).await;
+}
+
+#[tokio::test]
+async fn bad_middle_piece_rolls_back_only_its_own_progress() {
+    let f = Store::new();
+    let (h, w) = f.open().await;
+    let id = create(
+        &h,
+        add(
+            Bt,
+            "rollback",
+            Layout::Torrent {
+                piece_length: 4,
+                entries: vec![f.selected("a", 6, true), f.selected("b", 6, true)],
+            },
+        ),
+    )
+    .await;
+    let d = h.download_ready(id).await.unwrap();
+    for (at, data) in [(0, b"abcd"), (8, b"ijkl")] {
+        write(&h, &d, at, data).await.unwrap();
+        h.verify_unit(&d, v1(at, data)).await.unwrap();
+    }
+    write(&h, &d, 4, b"XXXX").await.unwrap();
+    assert_eq!(h.snapshot(id).await.unwrap().task.written, 12);
+    assert_eq!(
+        h.verify_unit(&d, v1(4, b"efgh")).await,
+        Err(Error::NotVerified)
+    );
+    let s = h.snapshot(id).await.unwrap().task;
+    assert_eq!((s.written, s.verified, s.shareable), (8, 8, 8));
+    assert_eq!(
+        h.upload_ready(id, 4..8).await.err(),
+        Some(Error::NotVerified)
+    );
+    write(&h, &d, 4, b"efgh").await.unwrap();
+    h.verify_unit(&d, v1(4, b"efgh")).await.unwrap();
+    assert_eq!(h.snapshot(id).await.unwrap().task.written, 12);
+    assert_buffer(buffer(&h, id, 5..7).await, b"fg").await;
+    drop(d);
     close(h, w).await;
 }

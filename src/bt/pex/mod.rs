@@ -11,6 +11,7 @@ mod wire;
 use super::{
     BtError, Peer, PeerPolicy, Result, Task,
     discovery::{Grant, Owner, Source},
+    resume::PeerId,
 };
 use crate::{Error, TaskId, network::Network};
 use book::Book;
@@ -50,8 +51,9 @@ struct Core {
     epoch: u64,            // 换网后原有会话不能继续转发
     stop: CancellationToken, // 撤销发现和从本会话建立的连接
     book: Mutex<Book>,     // 不持锁调用外部地址策略或等待网络
+    batches: Option<tokio::sync::broadcast::Sender<Batch>>,
     topology: watch::Sender<()>, // 连接和协商变化，唤醒通告发送端
-    changed: watch::Sender<()>, // 提示应用重新读取候选快照
+    changed: watch::Sender<()>,  // 提示应用重新读取候选快照
 }
 impl Core {
     fn capacity(&self) -> Result<usize> {
@@ -80,13 +82,14 @@ impl Session {
     /// 为已经绑定元数据的公开任务开启交换。私有种子、删除中的任务、网络策略拒绝
     /// 或同一任务已有活动会话时失败。需在建立初始连接前调用。
     pub async fn new(task: &Task, settings: Settings) -> Result<Self> {
-        Self::configured(Arc::new(task.clone()), settings, None).await
+        Self::configured(Arc::new(task.clone()), settings, None, false).await
     }
 
     pub(super) async fn configured(
         task: Arc<Task>,
         settings: Settings,
         punches: Option<bool>,
+        shared: bool,
     ) -> Result<Self> {
         if task.torrent().is_private() {
             return Err(BtError::Private);
@@ -113,6 +116,7 @@ impl Session {
             epoch,
             stop,
             book: Default::default(),
+            batches: shared.then(|| tokio::sync::broadcast::channel(1).0),
             topology: watch::channel(()).0,
             changed: tx,
         });
@@ -128,8 +132,43 @@ impl Session {
     /// 读取当前未连接的候选。每个候选在五分钟内可用于发起连接，
     /// 最后一条引荐被撤回或网络换代后提前失效。重复读取不自动发起连接。
     pub fn peers(&self) -> Result<Vec<Peer>> {
+        self.candidates(false)
+    }
+    pub(in crate::bt) fn candidates(&self, drain: bool) -> Result<Vec<Peer>> {
         let limit = self.core.capacity()?;
         let settings = &self.core.settings;
+        if self.core.batches.is_some() {
+            let pending = {
+                let mut book = self.core.book.lock().unwrap();
+                if drain {
+                    std::mem::take(&mut book.pending)
+                } else {
+                    book.pending.clone()
+                }
+            };
+            return Ok(pending
+                .into_iter()
+                .filter(|a| (settings.peer)(*a))
+                .take(limit)
+                .map(|addr| {
+                    Peer::new(
+                        Owner::Task(self.task.clone()),
+                        addr,
+                        self.core.epoch,
+                        settings.peer_id,
+                        Grant {
+                            invitation: None,
+                            source: Source::Pex,
+                            remote: None,
+                            until: None,
+                            session: self.core.stop.clone(),
+                            referral: None,
+                            allow: settings.peer.clone(),
+                        },
+                    )
+                })
+                .collect());
+        }
         let (list, invitations) = {
             let mut book = self.core.book.lock().unwrap();
             (book.candidates(), book.punch.invitations())
@@ -223,4 +262,59 @@ fn reachable(from: SocketAddr, endpoint: SocketAddr) -> bool {
     valid(endpoint)
         && (!ip.is_loopback() || src.is_loopback())
         && (!local(ip) || local(src) || src.is_loopback())
+}
+
+// 只把两个共享的来源编号切片交给现有连接，慢连接不阻塞任务调度。
+#[derive(Clone)]
+struct Batch {
+    task: Task,
+    previous: Arc<[PeerId]>,
+    current: Arc<[PeerId]>,
+}
+impl Task {
+    pub(crate) fn announce_pex(&self) -> Option<Instant> {
+        let core = self.pex().0.lock().unwrap().upgrade()?;
+        let tx = core.batches.as_ref()?;
+        let mut book = core.book.lock().unwrap();
+        if !book.peer_changed {
+            return None;
+        }
+        let now = Instant::now();
+        if let Some(at) = book.last_pex_at
+            && at + channel::MINUTE > now
+        {
+            return Some(at + channel::MINUTE);
+        }
+        book.peer_changed = false;
+        if !book.live.values().any(|c| c.extension.is_some()) || core.stop.is_cancelled() {
+            return None;
+        }
+        // 入站仅转发对方声明的监听端口。编号在本轮任务内稳定，已淘汰的编号在发送时跳过。
+        let mut ids: Vec<PeerId> = book
+            .live
+            .values()
+            .filter_map(|c| {
+                let addr = c.endpoint()?;
+                (valid(addr) && !c.is_local(addr, &core.settings))
+                    .then(|| self.source_id(addr, None))
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.as_slice() == book.last_pex_peers.as_ref()
+            || (book.live.len() == 1 && book.last_pex_peers.is_empty())
+        {
+            return None;
+        }
+        let current: Arc<[PeerId]> = ids.into();
+        let previous = std::mem::replace(&mut book.last_pex_peers, current.clone());
+        book.last_pex_at = Some(now);
+        drop(book);
+        let _ = tx.send(Batch {
+            task: self.clone(),
+            previous,
+            current,
+        });
+        None
+    }
 }

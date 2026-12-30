@@ -26,7 +26,7 @@ use tokio::{
 
 #[derive(Clone, Copy)]
 struct Destination<'a> {
-    adaptive: Option<crate::bt::adaptive::AdaptiveTimeout>,
+    adaptive: Option<crate::bt::adaptive::PeerTiming>,
     status: Option<&'a Arc<crate::network::PeerStatus>>,
     address: SocketAddr,          // 原始候选地址
     epoch: u64,                   // 重拨不可跨越网络版本
@@ -68,6 +68,7 @@ struct Initial {
 }
 
 struct Peer {
+    local: Option<SocketAddr>,
     initial: Initial,
     remote_id: [u8; 20],
     conn: u32,
@@ -123,6 +124,7 @@ impl Peer {
             identity,
             dest.address,
             dest.epoch,
+            self.local,
             crate::bt::session::Established {
                 reader: self.reader,
                 fast: initial.fast,
@@ -176,7 +178,10 @@ impl Peer {
                     Event::Choke(stop) => self.initial.unchoked = !stop,
                     Event::Interested(want) => self.initial.interested = want,
                     Event::Extended(0, body) => {
-                        self.extensions.update(&body, false)?;
+                        // 只记住对方声明的能力。公开性验证前不声明、不处理 PEX。
+                        if self.extensions.update(&body,true).is_err(){
+                            self.extensions.update(&body,false)?;
+                        }
                         if let Expected::Shared(_,Some((lease,id)))=expected && let Some(n)=self.extensions.size {
                             lease.observe(n,id);
                         }
@@ -236,14 +241,14 @@ impl Peer {
         a: &'a crate::bt::discovery::Activity,
         managed: bool,
         pool: &'a super::MetadataPool,
-        key: SocketAddr,
+
         id: crate::bt::InfoHash,
     ) -> Result<SharedResult<'a>> {
         use super::shared::Action;
         use crate::bt::adaptive::Operation;
         use tokio::io::AsyncReadExt;
         let handshake = if managed {
-            a.timeout.lock().unwrap().budget(Operation::Handshake)
+            a.peer.timing.lock().unwrap().budget(Operation::Handshake)
         } else {
             self.config.idle_timeout
         };
@@ -255,7 +260,7 @@ impl Peer {
         let mut reported = None;
         loop {
             change.borrow_and_update();
-            match pool.next(key, reported.or(self.extensions.size), id) {
+            match pool.next(a.peer.id, reported.or(self.extensions.size), id) {
                 Action::Handoff(count) => return Ok(SharedResult::Handoff(count)),
                 Action::Finish(bytes, winner) => {
                     a.state.running(crate::network::PeerOperation::Metadata);
@@ -274,7 +279,7 @@ impl Peer {
                     a.state.running(crate::network::PeerOperation::Metadata);
                     let index = lease.index;
                     let budget = if managed {
-                        a.timeout.lock().unwrap().budget(Operation::Metadata)
+                        a.peer.timing.lock().unwrap().budget(Operation::Metadata)
                     } else {
                         std::time::Duration::from_secs(5)
                     };
@@ -294,7 +299,7 @@ impl Peer {
                     };
                     let elapsed = sent.elapsed();
                     if lease.commit(total, data, id) {
-                        a.timeout.lock().unwrap().success(elapsed);
+                        a.peer.timing.lock().unwrap().success(elapsed);
                         reported = Some(total);
                     }
                 }
@@ -407,6 +412,7 @@ impl MagnetTask {
         let conn = crate::bt::diagnostics::connected(self.id, &negotiated, utp.is_some(), true);
         let remote_id = negotiated.peer_id;
         let mode = negotiated.mode;
+        let local = socket.local_addr().ok();
         let (input, output) = socket.into_split();
         let fast = negotiated.fast;
         let (input, encoder) = negotiated.split(input);
@@ -421,6 +427,7 @@ impl MagnetTask {
         };
         let writer = Writer::with_encoder(output, self.h.bandwidth(), config.idle_timeout, encoder);
         Ok(Peer {
+            local,
             initial: Initial {
                 fast: fast.then(Default::default),
                 ..Initial::default()
@@ -492,7 +499,7 @@ impl MagnetTask {
         let dest = Destination {
             adaptive: activity
                 .filter(|_| self.h.network().task_scoped())
-                .map(|a| *a.timeout.lock().unwrap()),
+                .map(|a| *a.peer.timing.lock().unwrap()),
             status,
             address,
             epoch,
@@ -515,6 +522,9 @@ impl MagnetTask {
                 return Err(Error::Paused.into());
             }
             let mut peer = self.open(dest, config, deadline).await?;
+            if let Some(a) = activity {
+                a.peer.timing.lock().unwrap().connected();
+            }
             bt_log!(
                 "metadata.handshake task={} utp={}",
                 self.id.1,
@@ -528,7 +538,7 @@ impl MagnetTask {
             {
                 let result = tokio::select! {
                   _=channel.cancelled()=>return Err(BtError::Cancelled),
-                  res=peer.shared(a,dest.adaptive.is_some(),pool,address,magnet.identity)=>res?,
+                  res=peer.shared(a,dest.adaptive.is_some(),pool,magnet.identity)=>res?,
                 };
                 match result {
                     SharedResult::Commit(v, g) => winner = Some((v, g)),

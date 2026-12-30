@@ -148,7 +148,14 @@ impl Sources {
                             },
                         ))
                     }),
-                    pex: None,
+                    pex: (!private).then(|| bt::pex::Settings {
+                        peer_id,
+                        port: s.bt_inbound.then_some(port),
+                        peer: peer.clone(),
+                        forward: Arc::new(move |to, addr| {
+                            allowed(local, to) && allowed(local, addr)
+                        }),
+                    }),
                     utp: Some(utp.clone()),
                     session_timeout: SESSION,
                 })
@@ -245,7 +252,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_bt_uses_direct_transports_without_pex() {
+    fn native_bt_enables_pex_only_for_public_tasks() {
         let dir = tempfile::tempdir().unwrap();
         for inbound in [false, true] {
             let config = serde_json::json!({
@@ -254,8 +261,12 @@ mod tests {
             });
             let settings = Settings::local(config.to_string().as_bytes()).unwrap();
             let sources = Sources::new(&settings).unwrap();
-            for cfg in [sources.public.unwrap(), sources.private.unwrap()] {
-                assert!(cfg.pex.is_none());
+            let public = sources.public.unwrap();
+            let private = sources.private.unwrap();
+            let pex = public.pex.as_ref().unwrap();
+            assert_eq!(pex.port, inbound.then_some(51413.try_into().unwrap()));
+            assert!(private.pex.is_none());
+            for cfg in [public, private] {
                 assert!(cfg.tracker.is_some() && cfg.utp.is_some());
             }
         }

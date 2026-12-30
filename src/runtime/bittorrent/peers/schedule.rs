@@ -24,6 +24,8 @@ impl Priority {
 pub(super) struct Entry {
     pub at: Instant,
     pub key: Key,
+    pub ipv6: bool,
+    pub new_pex: bool,
     pub priority: Priority,
 }
 
@@ -59,7 +61,7 @@ impl Schedule {
     }
 
     pub(super) fn insert(&mut self, entry: Entry) {
-        self.queues[entry.priority as usize][usize::from(entry.key.is_ipv6())].insert(entry);
+        self.queues[entry.priority as usize][usize::from(entry.ipv6)].insert(entry);
     }
 
     /// 只检查各队首。全部未到期时按最早截止时间唤醒，不能因等待协调而阻塞其他地址。
@@ -79,14 +81,14 @@ impl Schedule {
     }
 
     pub(super) fn discard(&mut self, entry: Entry) {
-        self.queues[entry.priority as usize][usize::from(entry.key.is_ipv6())].remove(&entry);
+        self.queues[entry.priority as usize][usize::from(entry.ipv6)].remove(&entry);
     }
 
     /// 只有提交拨号后才计入本轮。查询容量和丢弃过期候选都不占用机会。
     pub(super) fn dispatch(&mut self, entry: Entry, now: Instant) {
         self.discard(entry);
         let i = entry.priority as usize;
-        self.prefer[i] = Some(usize::from(entry.key.is_ipv4()));
+        self.prefer[i] = Some(usize::from(!entry.ipv6));
         if !self.queues.iter().enumerate().any(|(j, q)| {
             j != i
                 && q.iter()
@@ -111,7 +113,9 @@ mod tests {
 
     fn entry(port: u16, at: Instant, priority: Priority) -> Entry {
         Entry {
-            key: ([127, 0, 0, 1], port).into(),
+            key: port.into(),
+            ipv6: false,
+            new_pex: false,
             at,
             priority,
         }
@@ -130,9 +134,9 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_secs(3);
         let mut v6 = entry(4, now, Ordinary);
-        v6.key = "[::1]:4".parse().unwrap();
+        v6.ipv6 = true;
         let mut delayed = v6;
-        delayed.key.set_port(5);
+        delayed.key = 5;
         delayed.at = later;
         for item in [
             entry(1, now, Ordinary),
@@ -143,10 +147,10 @@ mod tests {
         ] {
             q.insert(item);
         }
-        assert_eq!(take(&mut q, now).key.port(), 1);
+        assert_eq!(take(&mut q, now).key, 1);
         assert_eq!(take(&mut q, now), v6);
-        assert_eq!(take(&mut q, now).key.port(), 2);
-        assert_eq!(take(&mut q, now).key.port(), 3);
+        assert_eq!(take(&mut q, now).key, 2);
+        assert_eq!(take(&mut q, now).key, 3);
         assert_eq!(q.first(now), Some(delayed));
         assert_eq!(take(&mut q, later), delayed);
     }

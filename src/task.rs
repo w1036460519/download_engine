@@ -91,6 +91,24 @@ impl Ranges {
             .is_some_and(|(_, &end)| range.end <= end)
     }
 
+    // 移除失败片，保留左右相邻片（即使此前已合并成一个区间）。
+    pub(crate) fn remove(&mut self, range: Range<u64>) {
+        while let Some((&start, &end)) = self.spans.range(..range.end).next_back() {
+            if end <= range.start {
+                break;
+            }
+            self.spans.remove(&start);
+            self.bytes -= end - start;
+            if end > range.end {
+                self.insert(range.end..end);
+            }
+            if start < range.start {
+                self.insert(start..range.start);
+                break;
+            }
+        }
+    }
+
     pub(crate) fn insert(&mut self, mut range: Range<u64>) {
         if let Some((&start, &end)) = self.spans.range(..=range.start).next_back()
             && end >= range.start

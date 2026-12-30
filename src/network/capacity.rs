@@ -15,7 +15,7 @@ impl Network {
             drop(s);
             crate::diagnostics::bt(
                 task,
-                "peer_step",
+                "peer_evicted",
                 false,
                 format_args!(
                     "state=IdleEvicted conn={conn} choked={choked} idle_ms={}",

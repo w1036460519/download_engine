@@ -73,6 +73,8 @@ struct Ledger {
 pub(crate) struct Managed {
     bt_proof: Option<crate::integrity::ProofKind>, // 由原始任务约束，早于协议会话重新绑定生效
     written: std::sync::atomic::AtomicU64,
+    // 本采样周期完整收到的 BT Block 字节，与写入进度独立。
+    bt_received_delta: std::sync::atomic::AtomicU64,
     pub manifest: Manifest,
     cross: Parts,
     snapshot: bool, // 仅从数据库加载，尚未检查下载目录。
@@ -89,6 +91,14 @@ impl Managed {
 
     pub fn written(&self) -> u64 {
         self.written.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_bt_received(&self) -> u64 {
+        self.bt_received_delta.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn bt_block_received(&self, bytes: u64) {
+        self.bt_received_delta.fetch_add(bytes, Ordering::Relaxed);
     }
 
     // 播放查询不得让控制器等待磁盘写锁。写入繁忙时由读取方稍后再查。
@@ -117,6 +127,7 @@ impl Managed {
             bt_proof: None,
             snapshot: true,
             written: Default::default(),
+            bt_received_delta: Default::default(),
             http: Default::default(),
             ledger: Default::default(),
         }
@@ -177,6 +188,7 @@ impl Managed {
             bt_proof,
             snapshot,
             written: Default::default(),
+            bt_received_delta: Default::default(),
             http: Default::default(),
             ledger: Mutex::new(Ledger {
                 pieces,
@@ -268,7 +280,7 @@ impl Managed {
                 return Err(Error::InvalidInput);
             }
             self.write_cross(&mut state, record, data, writers)?;
-            state.written.insert(range);
+            self.record_write(&mut state, range);
             return Ok(());
         }
         if self
@@ -438,15 +450,6 @@ impl Managed {
         unit: &Unit,
         writers: Option<&mut TaskWriters>,
     ) -> Result<(), Error> {
-        self.seal_unit(protocol, unit, writers, false)
-    }
-    fn seal_unit(
-        &self,
-        protocol: Protocol,
-        unit: &Unit,
-        writers: Option<&mut TaskWriters>,
-        buffered: bool,
-    ) -> Result<(), Error> {
         let recover = writers.is_none();
         let mut state = self.ledger.lock().map_err(|_| Error::Storage)?;
         if state
@@ -472,8 +475,19 @@ impl Managed {
             {
                 self.fill_padding(&mut state, &unit.range, writers)?;
             }
-            if buffered {
-                // 正文已在内存校验。保留跨文件私有区及输出文件的同步屏障。
+            if let Err(error) = self.check_content(&state, unit, recover) {
+                if protocol == Protocol::Bt
+                    && !recover
+                    && matches!(error, Error::NotVerified | Error::HashConflict)
+                {
+                    // 物理覆盖仍在，允许局部覆盖后重新校验。展示进度回退，分享仍只读封存区间。
+                    state.selected.remove(unit.range.clone());
+                    self.written.store(state.selected.bytes, Ordering::Release);
+                }
+                return Err(error);
+            }
+            // 只在整片校验通过后同步。跨文件片先同步私有源，再投影并同步选中输出。
+            if !recover && protocol == Protocol::Bt {
                 let sync = |file: &OwnedFile, offset: u64| {
                     file.open_at(offset, true)?
                         .sync_all()
@@ -488,15 +502,13 @@ impl Managed {
                         }
                     }
                 }
-            } else {
-                self.check_content(&state, unit, recover)?;
             }
         }
         if let Some((file, offset)) = &source {
             self.project(file, *offset, &unit.range, recover)?;
         }
         state.seal(unit)?;
-        if recover || source.is_some() {
+        if recover || protocol == Protocol::Bt {
             self.record_write(&mut state, unit.range.clone());
         }
         Ok(())
@@ -505,7 +517,12 @@ impl Managed {
     // 新下载的片和需要从私有文件补写到输出的片按协议校验。
     fn check_content(&self, state: &Ledger, unit: &Unit, recover: bool) -> Result<(), Error> {
         Self::check_chunks(unit, recover, |consume| {
-            self.scan(state, unit.range.clone(), !recover, consume)
+            self.scan(
+                state,
+                unit.range.clone(),
+                !recover && unit.evidence.protocol()? != Protocol::Bt,
+                consume,
+            )
         })
     }
 
@@ -625,71 +642,4 @@ fn read_chunks(
         offset += n as u64;
     }
     Ok(())
-}
-
-/// 只有已通过整片摘要的不可变块序列能进入批量写入接口。
-pub(crate) struct VerifiedBlocks {
-    unit: Unit,
-    blocks: Vec<(u32, Box<[u8]>)>,
-}
-impl VerifiedBlocks {
-    pub(crate) fn check(unit: Unit, blocks: Vec<(u32, Box<[u8]>)>) -> Result<Self, Error> {
-        Managed::check_chunks(&unit, false, |consume| {
-            let mut at = 0u64;
-            let len = unit.range.end - unit.range.start;
-            let zero = [0; 16384];
-            for (offset, data) in &blocks {
-                let begin = u64::from(*offset);
-                if begin < at || begin + data.len() as u64 > len {
-                    return Err(Error::InvalidInput);
-                }
-                while at < begin {
-                    let n = (begin - at).min(zero.len() as u64) as usize;
-                    consume(&zero[..n]);
-                    at += n as u64;
-                }
-                consume(data);
-                at += data.len() as u64;
-            }
-            while at < len {
-                let n = (len - at).min(zero.len() as u64) as usize;
-                consume(&zero[..n]);
-                at += n as u64;
-            }
-            Ok(())
-        })?;
-        Ok(Self { unit, blocks })
-    }
-    pub(crate) fn unit(&self) -> &Unit {
-        &self.unit
-    }
-    pub(crate) fn save(&self, disk: &Managed, writers: &mut TaskWriters) -> Result<(), Error> {
-        super::diagnostics::bt_save(|| self.write_verified(disk, writers))
-    }
-    fn write_verified(&self, disk: &Managed, writers: &mut TaskWriters) -> Result<(), Error> {
-        if disk.sealed_unit(self.unit.range.start)?.as_ref() == Some(&self.unit) {
-            return Ok(());
-        }
-        // 仅允许补零虚拟填充区，真实文件不可留下未写入的缺口。
-        let mut blocks = self.blocks.iter().peekable();
-        for (part, span) in disk.manifest.slices(self.unit.range.clone()) {
-            if !part.selected && !part.skipped {
-                continue;
-            }
-            let mut pos = span.start;
-            while pos < span.end {
-                let (begin, data) = blocks.next().ok_or(Error::InvalidInput)?;
-                let end = pos + data.len() as u64;
-                if self.unit.range.start + u64::from(*begin) != pos || end > span.end {
-                    return Err(Error::InvalidInput);
-                }
-                disk.write(pos..end, data, writers)?;
-                pos = end;
-            }
-        }
-        if blocks.next().is_some() {
-            return Err(Error::InvalidInput);
-        }
-        disk.seal_unit(Protocol::Bt, &self.unit, Some(writers), true)
-    }
 }

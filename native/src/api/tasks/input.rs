@@ -319,7 +319,7 @@ impl Service {
                 false
             }
             Err(error) => {
-                tracing::warn!(task = row.id.sequence(), ?error, "恢复任务来源失败");
+                download_kernel::diagnostics::restore_failed(row.id, error);
                 self.unavailable.lock().await.insert(row.id)
             }
             Ok(()) => self.unavailable.lock().await.remove(&row.id),

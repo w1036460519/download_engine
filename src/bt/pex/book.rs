@@ -48,6 +48,12 @@ pub(super) struct Outbound {
 
 #[derive(Default)]
 pub(super) struct Book {
+    // App 每个任务只有一份通告时间和历史快照，随发现会话回收。
+    // App 只缓存尚未交给调度器的一批地址，独立会话仍按引荐授权。
+    pub pending: std::collections::BTreeSet<SocketAddr>,
+    pub peer_changed: bool,
+    pub last_pex_at: Option<tokio::time::Instant>,
+    pub last_pex_peers: std::sync::Arc<[crate::bt::resume::PeerId]>,
     pub live: HashMap<ConnectionId, Contact>, // 完成握手且尚未退出的连接
     pub(super) punch: super::punch::State,
     pub(super) leads: HashMap<SocketAddr, Lead>, // 已筛选且未撤回的地址

@@ -94,7 +94,7 @@ async fn restart_preserves_verified_data_and_purge_removes_hashes() {
     assert_eq!(
         sql.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        10
+        11
     );
     let raw: Vec<u8> = sql
         .query_row(
