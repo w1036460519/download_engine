@@ -180,7 +180,7 @@ impl Runtime {
     }
 
     pub async fn open_trial(config: Config, app_data: impl Into<PathBuf>) -> Result<Self, Error> {
-        Self::open(config, app_data, false).await
+        Self::open(config, app_data, false, None).await
     }
 
     /// 宿主应用按任务分配连接、拨号和双向传输窗口。共享服务仍保留自身的保护。
@@ -188,13 +188,23 @@ impl Runtime {
         config: Config,
         app_data: impl Into<PathBuf>,
     ) -> Result<Self, Error> {
-        Self::open(config, app_data, true).await
+        Self::open_task_scoped_with_rebind(config, app_data, None).await
+    }
+
+    /// 仅移动沙盒的宿主需要提供输入记录转换器。转换随任务库事务一起提交。
+    pub async fn open_task_scoped_with_rebind(
+        config: Config,
+        app_data: impl Into<PathBuf>,
+        rebind: Option<crate::storage::RebindInput>,
+    ) -> Result<Self, Error> {
+        Self::open(config, app_data, true, rebind).await
     }
 
     async fn open(
         mut config: Config,
         app_data: impl Into<PathBuf>,
         task_scoped: bool,
+        rebind: Option<crate::storage::RebindInput>,
     ) -> Result<Self, Error> {
         config.retry.validate()?;
         if task_scoped {
@@ -203,7 +213,8 @@ impl Runtime {
             config.network.per_origin = usize::MAX;
             config.network.dialing = usize::MAX;
         }
-        let (handle, worker) = EngineHandle::open_trial(config.controller, app_data).await?;
+        let (handle, worker) =
+            EngineHandle::open_application(config.controller, app_data.into(), rebind).await?;
         if task_scoped {
             let slots = handle.management().session().await?.slots.downloads;
             handle.network().scope_by_task(slots);

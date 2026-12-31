@@ -65,9 +65,13 @@ fn receipt(r: Receipt) -> Result<Value, Error> {
 impl Service {
     pub async fn open(settings: Settings) -> Result<Self, i32> {
         let sources = Sources::new(&settings)?;
-        let mut kernel = Runtime::open_task_scoped(settings.runtime()?, &settings.document_path)
-            .await
-            .map_err(|_| -5)?;
+        let mut kernel = Runtime::open_task_scoped_with_rebind(
+            settings.runtime()?,
+            &settings.document_path,
+            settings.rebind_sandbox_paths.then_some(tasks::rebind_input),
+        )
+        .await
+        .map_err(|_| -5)?;
         if settings.start_offline {
             kernel.set_online(false).await.map_err(|_| -5)?;
         }

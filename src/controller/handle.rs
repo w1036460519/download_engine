@@ -55,7 +55,15 @@ impl EngineHandle {
         config: Config,
         app_data: impl Into<PathBuf>,
     ) -> Result<(Self, JoinHandle<()>), Error> {
-        Self::open_store(config, StorePath::Application(app_data.into())).await
+        Self::open_application(config, app_data.into(), None).await
+    }
+
+    pub(crate) async fn open_application(
+        config: Config,
+        root: PathBuf,
+        rebind: Option<crate::storage::RebindInput>,
+    ) -> Result<(Self, JoinHandle<()>), Error> {
+        Self::open_store(config, StorePath::Application(root, rebind)).await
     }
 
     /// 打开专属任务库并等待恢复完成。仅接受绝对路径，父目录须已存在。

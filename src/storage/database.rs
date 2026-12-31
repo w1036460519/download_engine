@@ -163,7 +163,16 @@ impl Database {
     }
 
     /// 与断点写入共用 Store 打开时确定的绝对路径。
+    #[cfg(test)]
     pub(super) fn open_at(path: &Path, application: bool) -> Result<Self, Error> {
+        Self::open_with_rebind(path, application, None)
+    }
+
+    pub(super) fn open_with_rebind(
+        path: &Path,
+        application: bool,
+        rebind: Option<super::RebindInput>,
+    ) -> Result<Self, Error> {
         let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_CREATE
@@ -221,8 +230,16 @@ impl Database {
         if namespace <= 0 {
             return Err(Error::InvalidStore);
         }
-        tx.commit()?;
         let parent = path.parent().ok_or(Error::InvalidInput)?;
+        if let Some(rebind) = rebind {
+            // application/db/tasks.sqlite3 的根目录已经过规范化。
+            let root = parent
+                .parent()
+                .and_then(Path::parent)
+                .ok_or(Error::InvalidInput)?;
+            super::sandbox::rebind_tasks(&tx, root, rebind)?;
+        }
+        tx.commit()?;
         let parts_root = if application {
             parent.parent().ok_or(Error::InvalidInput)?
         } else {

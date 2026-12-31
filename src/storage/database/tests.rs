@@ -671,3 +671,101 @@ fn legacy_completion_time_survives_missing_history() {
         Some(12345)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn sandbox_rebind_precedes_recovery_and_preserves_paused_bt_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = dir.path().canonicalize().unwrap();
+    let root = docs.join("download");
+    fs::create_dir(&root).unwrap();
+    let old = "/private/var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555/Documents/download";
+    let path = crate::storage::trial::application_database(&docs).unwrap();
+    let mut db = Database::open_at(&path, true).unwrap();
+    let id = TaskId(db.namespace, 1);
+    let (bytes, task, first) = partial_torrent(&root, id);
+    db.remember_metadata(bytes.into()).unwrap();
+    let mut state: TaskState = serde_json::from_str(
+        &serde_json::to_string(&task)
+            .unwrap()
+            .replace(root.to_str().unwrap(), old),
+    )
+    .unwrap();
+    state.uploaded = u128::MAX;
+    db.save(&[state]).unwrap();
+    db.conn
+        .execute(
+            "UPDATE tasks SET root=?1, paths=?2,input=?3 WHERE id=1",
+            params![old, encode(&vec![old]).unwrap(), old.as_bytes()],
+        )
+        .unwrap();
+    let bitmap = progress::encode_progress(&db.conn, id, vec![first]).unwrap();
+    progress::save(&db.conn, id, &bitmap).unwrap();
+    db.task_resume(id, Some(vec![0x19])).unwrap();
+    drop(db);
+    let db = Database::open_at(&path, true).unwrap();
+    assert_eq!(db.first_output(id).unwrap(), Path::new(old).join("x"));
+    drop(db);
+    for _ in 0..2 {
+        let mut db = Database::open_with_rebind(
+            &path,
+            true,
+            Some(|raw, docs| {
+                let mut p = PathBuf::from(std::str::from_utf8(raw).unwrap());
+                Ok(crate::storage::rebind_path(&mut p, docs)?
+                    .then(|| p.as_os_str().as_encoded_bytes().to_vec()))
+            }),
+        )
+        .unwrap();
+        assert_eq!(db.first_output(id).unwrap(), root.join("x"));
+        assert_eq!(
+            db.task_inputs(None).unwrap()[0].1,
+            root.as_os_str().as_encoded_bytes()
+        );
+        let (saved, paths): (String, Vec<u8>) = db
+            .conn
+            .query_row("SELECT root, paths FROM tasks WHERE id=1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(Path::new(&saved), root);
+        assert_eq!(decode::<Vec<PathBuf>>(paths).unwrap(), [root.clone()]);
+        let recovery = db.recover().unwrap();
+        let task = &recovery.tasks[0];
+        assert!(task.blocked.is_none() && task.state.paused);
+        assert_eq!(task.state.uploaded, u128::MAX);
+        assert_eq!(task.state.key.destination, root.join("x").to_str().unwrap());
+        assert_eq!(task.ranges.as_slice(), std::slice::from_ref(&(0..4)));
+        assert_eq!(db.task_resume(id, None).unwrap(), Some(vec![0x19]));
+        assert_eq!(fs::read(root.join("x")).unwrap(), b"abcd");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sandbox_rebind_rolls_back_on_conflicting_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let docs = dir.path().canonicalize().unwrap();
+    let path = crate::storage::trial::application_database(&docs).unwrap();
+    let mut db = Database::open_at(&path, true).unwrap();
+    let id = TaskId(db.namespace, 1);
+    let (bytes, mut first, _) = partial_torrent(&docs, id);
+    db.remember_metadata(bytes.into()).unwrap();
+    let old =
+        "/var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555/Documents";
+    let original = serde_json::to_string(&first)
+        .unwrap()
+        .replace(docs.to_str().unwrap(), old);
+    first.id.1 = 2;
+    db.save(&[serde_json::from_str(&original).unwrap(), first])
+        .unwrap();
+    drop(db);
+    assert!(Database::open_with_rebind(&path, true, Some(|_, _| Ok(None))).is_err());
+    let db = Database::open_at(&path, true).unwrap();
+    assert_eq!(db.first_output(id).unwrap(), Path::new(old).join("x"));
+    let saved: Vec<u8> = db
+        .conn
+        .query_row("SELECT state FROM tasks WHERE id=1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(saved, original.as_bytes());
+}

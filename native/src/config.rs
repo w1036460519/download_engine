@@ -22,6 +22,8 @@ use std::{
 pub struct Settings {
     pub client_id: String,
     pub document_path: PathBuf,
+    #[serde(default)]
+    pub rebind_sandbox_paths: bool,
     #[serde(default = "default_jobs")]
     pub max_concurrent_downloads: NonZeroUsize,
     #[serde(default)]

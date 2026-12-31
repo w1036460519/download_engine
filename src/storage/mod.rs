@@ -10,6 +10,8 @@ mod metrics;
 mod missing;
 mod parts;
 mod progress;
+mod sandbox;
+pub use sandbox::{RebindInput, rebind_path};
 mod selection;
 mod sparse;
 mod trial;
@@ -217,7 +219,7 @@ pub(crate) struct Commit {
 
 /// 只有应用固定位置允许替换已确认的旧引擎库。显式路径始终拒绝未知版本。
 pub(crate) enum StorePath {
-    Application(PathBuf),
+    Application(PathBuf, Option<RebindInput>),
     Explicit(PathBuf),
 }
 
@@ -229,11 +231,13 @@ impl Store {
         location: StorePath,
     ) -> Result<(Self, Recovery, Arc<std::path::Path>), Error> {
         tokio::task::spawn_blocking(move || {
-            let (database_path, application) = match location {
-                StorePath::Application(root) => (trial::application_database(&root)?, true),
-                StorePath::Explicit(path) => (files::canonical(&path)?, false),
+            let (database_path, application, rebind) = match location {
+                StorePath::Application(root, rebind) => {
+                    (trial::application_database(&root)?, true, rebind)
+                }
+                StorePath::Explicit(path) => (files::canonical(&path)?, false, None),
             };
-            let mut db = Database::open_at(&database_path, application)?;
+            let mut db = Database::open_with_rebind(&database_path, application, rebind)?;
             let recovery = db.recover()?;
             Ok((
                 Self(Arc::new(Mutex::new(db))),

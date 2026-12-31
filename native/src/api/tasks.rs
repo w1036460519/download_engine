@@ -29,6 +29,22 @@ enum Source<E = String, B = String> {
     PublicMagnet { uri: B, directory: PathBuf },
 }
 
+/// 只有宿主知道 input 的格式，不能直接替换链接、文件名或 Tracker 中的文本。
+pub(super) fn rebind_input(raw: &[u8], root: &std::path::Path) -> Result<Option<Vec<u8>>, Error> {
+    let mut record: Record = serde_json::from_slice(raw).map_err(|_| Error::InvalidStore)?;
+    let path = match &mut record.source {
+        Source::Http { output, .. } | Source::Ed2k { output, .. } => output,
+        Source::PublicMagnet { directory, .. } => directory,
+        Source::ImportedTorrent(request) => &mut request.directory,
+    };
+    if !download_kernel::storage::rebind_path(path, root)? {
+        return Ok(None);
+    }
+    serde_json::to_vec(&record)
+        .map(Some)
+        .map_err(|_| Error::InvalidStore)
+}
+
 pub(super) fn http_error(error: HttpError) -> Error {
     match error {
         HttpError::Kernel(e) => e,
@@ -283,3 +299,39 @@ impl Service {
 
 #[cfg(test)]
 mod bt_download;
+
+#[cfg(all(test, unix))]
+#[test]
+fn sandbox_rebind_changes_only_source_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let old =
+        "/var/mobile/Containers/Data/Application/11111111-2222-3333-4444-555555555555/Documents";
+    let output = format!("{old}/download");
+    let link = format!("https://example.invalid{output}");
+    for (mut source, field) in [
+        (json!({"kind":"http","url":link}), "output"),
+        (json!({"kind":"ed2k","link":link}), "output"),
+        (json!({"kind":"public_magnet","uri":link}), "directory"),
+        (
+            json!({"kind":"imported_torrent","fingerprint":"fp","request":"preview","name":"x","selected":[0]}),
+            "directory",
+        ),
+    ] {
+        source[field] = json!(output);
+        let mut record =
+            json!({"source":source,"created":12,"trackers":[link],"announce_after_complete":false});
+        let data = rebind_input(&serde_json::to_vec(&record).unwrap(), &root)
+            .unwrap()
+            .unwrap();
+        record["source"][field] = json!(root.join("download"));
+        assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(), record);
+        assert_eq!(rebind_input(&data, &root).unwrap(), None);
+    }
+    use download_kernel::storage::rebind_path;
+    assert!(!rebind_path(&mut PathBuf::from("/Volumes/share/Documents/x"), &root).unwrap());
+    assert!(!rebind_path(&mut PathBuf::from(format!("{old}2/x")), &root).unwrap());
+    assert!(rebind_path(&mut PathBuf::from(format!("{old}/../x")), &root).is_err());
+    std::os::unix::fs::symlink(temp.path(), root.join("alias")).unwrap();
+    assert!(rebind_path(&mut PathBuf::from(format!("{old}/alias/x")), &root).is_err());
+}
