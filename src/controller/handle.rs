@@ -17,6 +17,8 @@ use tokio::{
 pub struct EngineHandle {
     pub(crate) events: crate::task::TaskEvents,
     pub(crate) updates: tokio::sync::watch::Receiver<()>, // 管理意图变更提示，调度时重新读取
+    pub(crate) default_trackers: tokio::sync::watch::Sender<Vec<String>>,
+    pub(crate) ed_servers: tokio::sync::watch::Sender<Option<Vec<std::net::SocketAddrV4>>>,
     pub(crate) ed2k: crate::ed2k::Registry,
     pub(crate) crypto: crate::network::direct::CryptoWorkers, // BT 和 ED2K 共享握手计算上限
     pub(crate) bt: crate::bt::Registry,
@@ -94,6 +96,8 @@ impl EngineHandle {
         let handle = Self {
             events: engine.events.clone(),
             updates: listener,
+            default_trackers: tokio::sync::watch::channel(Vec::new()).0,
+            ed_servers: tokio::sync::watch::channel(None).0,
             ed2k: engine.ed2k.clone(),
             bt: engine.bt.clone(),
             crypto: Default::default(),

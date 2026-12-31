@@ -13,6 +13,7 @@ use crate::{
     },
 };
 use rc4::{Rc4, StreamCipher};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 const MAX_PAD: usize = 512;

@@ -75,7 +75,7 @@
 | 审查项 | 本次处理 | 保留的差异 |
 | --- | --- | --- |
 | 三套任务调度 | [TaskView](../src/controller/mod.rs)统一暂停与删除判断。[Snapshot](../src/model.rs)统一 BT、ED2K 和 Tracker 的分享结束条件。[运行时](../src/runtime/jobs.rs)统一方向、名额、网络及限速检查。 | HTTP 不分享。ED2K 完成后可只接收入站，BT 自动寻址仍需允许拨号。元数据批准和 ED2K 完成事务由各自驱动处理。 |
-| 连接池与拨号计划 | 将总量、回调预留、每 IP、每任务、握手和拨号速率检查归入[连接额度](../src/network/capacity.rs)。[连接池](../src/network/pool.rs)负责物理连接与逻辑通道的生命周期。[计划器](../src/network/planner.rs)负责选路和尝试。 | 仍在同一把网络锁中检查和登记。管理快照 `occupied` 采用准入所用的总数，`sources` 统计登记项。等待回调与匹配的入站握手不能相加。µTP 继续按会话占名额。 |
+| 连接池与拨号计划 | 将总量、回调预留、每 IP、每任务、握手和拨号速率检查归入[连接额度](../src/network/capacity.rs)。[连接池](../src/network/pool.rs)负责物理连接与逻辑通道的生命周期。[计划器](../src/network/planner.rs)负责选路和尝试。 | 仍在同一把网络锁中检查和登记。管理快照 `occupied` 采用准入所用的总数，`sources` 统计登记项。等待回调与匹配的入站握手不能相加。 |
 | ED2K 地址与回调 | Server 和 Kad 的 IPv4 审核复用 [PeerPolicy](../src/ed2k/mod.rs) 定义，独立传入策略。两个回调簿共用[静默期和容量判断](../src/ed2k/callback.rs)。 | Server 以服务器与 Low ID 为键，Kad 以用户及路径为键。不同渠道的授权和计时记录互相隔离。 |
 | 有效期与内存 | 网络来源、BT DHT 地址表、Kad 文件索引复用[最早过期时间](../src/network/expiry.rs)。新增时登记时刻，到期后的首次访问批量回收，同时重算下次时刻。 | 每张表独立维护期限和容量。续期允许提前检查一次。空闲时不启动额外计时任务，内存会保留到下一次相关访问或服务退出。 |
 | 同名协议类型 | 保留协议内的 `Hash`、`Config`、`Failure`、`MAX_CANDIDATES` 和包长上限。 | DHT 与 Kad 节点标识、候选数量、路由验证与超时处理不同。保持在协议模块内，避免由一个全局常量决定两种线格式。 |
@@ -152,7 +152,7 @@
 ## A1.2.3 ED2K 运行时复核
 
 - [P2P 驱动登记](../src/runtime/jobs.rs)统一处理 BT 和 ED2K 的实例复用、失败状态、控制通知和有序退出。协议各自维护发现会话、队列和分享状态。恢复时经过控制器[核对持久化实例](../src/controller/worker.rs)，缺失、错地址或错布局不会走新增分支。
-- [任务服务](../src/runtime/edonkey/services.rs)由运行时持有 Server 客户端，任务只通过弱引用调用查源接口，保留文件登记和状态通知。Kad 节点继续复用。最多同时推进 10 个 ED2K 下载任务。任务独立管理候选、完成位图和未完成片，每个 Peer 获得下载许可后才尝试独占一片。Server 或 Kad 配置冲突在创建文件前拒绝，系统端口绑定失败允许其他渠道继续。观察者只保留弱引用和通知，应用保留旧观察者不会阻止驱动收尾。
+- [任务服务](../src/runtime/edonkey/services.rs)由运行时持有 Server 客户端，任务只通过弱引用调用查源接口，保留文件登记和状态通知。Kad 节点继续复用。最多同时推进 10 个 ED2K 下载任务。任务独立管理候选、完成位图和未完成片，Peer 获得下载许可后独立领取 Block，同一 Part 可由多个 Peer 协作。Server 或 Kad 配置冲突在创建文件前拒绝，系统端口绑定失败允许其他渠道继续。观察者只保留弱引用和通知，应用保留旧观察者不会阻止驱动收尾。
 - [调度循环](../src/runtime/edonkey/driver.rs)复用管理、网络、带宽及来源变化通知。Kad 在途查源独立于 Peer 进度，旧网络的登记、请求与候选随换网撤销。下载完成后只停止补充下载连接，双向会话中已有的上传由协议层和分享策略收尾。
 - [来源选择](../src/runtime/edonkey/peers.rs)在连接准入前合并直连目标。重试表按本轮有效候选裁剪，断开的排位不占连接。无文件标识的回调由宿主显式指定等待任务。[上游问题与本机回归](upstream-regressions.md#a123-ed2k-查源与回调调度)包含同一用户切换回调路径和队列丢包后恢复下载。大规模任务同时唤醒时，仍需测量快照查询和候选合并的成本。
 
@@ -160,14 +160,14 @@
 
 - **限速和连接共用**　[应用混跑](../tests/mixed/runtime/traffic.rs)通过同一管理入口逐层核对任务、协议、方向和全局的流量。各驱动继续按实际需要竞争额度，无协议预留份额。连接满额只延后调度，不消耗 HTTP 失败重试预算。长时间运行下的公平性和大量等待者的唤醒成本仍需测量。
 - **重启和换网**　[恢复测试](../tests/mixed/runtime/lifecycle.rs)交叉使用三种任务实例号并重复绑定，验证错误发生后仍能正确恢复原任务。[HTTP 调度](../src/runtime/dispatch.rs)核对网络代次，区分换网撤销、同代失效与明确的地址拒绝。即使重试上限为零，换网后仍会重新审批来源。
-- **退出顺序**　运行时先并行撤销三协议驱动，给已启动的 Tracker 留出有界的通告时间。[Tracker 会话](../src/bt/tracker/session.rs)记录已获拨号准入、尚未读到结果的停止请求，防止退出分支重复发起通告。随后关闭控制器，等待磁盘作业和可靠状态提交，最后[等待共享服务释放](../src/network/mod.rs)。只有独占控制器的运行时在控制器退出后等待该通知。[µTP 端口](../src/network/utp/mod.rs)在套接字析构后才归还名额。[实测端口复用](../tests/mixed/runtime/discovery.rs)覆盖配置与观察者仍存活的情况。参见[上游复核](upstream-regressions.md#a124-三协议应用调度)。
+- **退出顺序**　运行时先并行撤销三协议驱动，给已启动的 Tracker 留出有界的通告时间。[Tracker 会话](../src/bt/tracker/session.rs)记录已获拨号准入、尚未读到结果的停止请求，防止退出分支重复发起通告。随后关闭控制器，等待磁盘作业和可靠状态提交，最后[等待共享服务释放](../src/network/mod.rs)。只有独占控制器的运行时在控制器退出后等待该通知。[实测端口复用](../tests/mixed/runtime/discovery.rs)覆盖配置与观察者仍存活的情况。参见[上游复核](upstream-regressions.md#a124-三协议应用调度)。
 
 ## 建议实施顺序
 
-已完成[上游验收与资源复核](upstream-regressions.md#资源和连接验收)。[多任务 TCP 与 µTP 入站分派](../src/runtime/inbound.rs)已完成本机联调。当前[添加与重启](task-loading.md#3-添加和重启)由 Rust 读取已保存的输入并重建驱动。外网可达性和跨设备互通仍需单独验收。
+已完成[上游验收与资源复核](upstream-regressions.md#资源和连接验收)。[多任务 TCP 入站分派](../src/runtime/inbound.rs)已完成本机联调。当前[添加与重启](task-loading.md#3-添加和重启)由 Rust 读取已保存的输入并重建驱动。外网可达性和跨设备互通仍需单独验收。
 
 1. A1.3 验证 Flutter 通过 API 5 读取任务变更、重启恢复及应用目录边界。
 2. 补测真实磁盘慢写、写命令排队和高频事件合并后的管理端负载。
 3. T2 前验证真实客户端、跨平台、长时间混跑和大规模来源表。先用数据决定索引与锁策略，再决定是否拆 crate。
 
-本机执行 `cargo test --offline --locked -- --include-ignored` 与 `cargo test --offline --locked --release -- --include-ignored`，各 600 项通过，包含 6 项独立 libtorrent 互通测试。新增 91 项见[源码覆盖率与回归测试](coverage.md)。前一轮新增 8 项[资源与连接回归](upstream-regressions.md#资源和连接验收)。A1.2.4 新增 10 项[三协议应用联测](../tests/mixed/runtime.rs)和 1 项[停止通告与退出重叠的回归](../tests/bt/runtime.rs)。A1.2.3 新增 13 项运行时回归，覆盖 [ED2K 任务管理](../tests/ed2k/runtime.rs)、[共享登录与回调](../tests/ed2k/server/runtime.rs)、[断线重询](../tests/ed2k/queue.rs)、[SX2 来源](../tests/ed2k/sources.rs)、[Kad 查源](../tests/ed2k/kad/files.rs)和[同一用户的备用路径](../tests/ed2k/kad/files/callback/runtime.rs)。A1.2.2 覆盖 [BT 应用调度](../tests/bt/runtime.rs)和[磁盘恢复、来源及传输](../tests/bt/runtime/transfer.rs)。A1.2.1 覆盖 [HTTP 自动调度与重启](../tests/http/runtime.rs)、[HTTP/2 拒绝与复用](../tests/http/multiplex.rs)和[重试边界](../src/runtime/retry.rs)。A1.1 覆盖[三协议限速和分享计时](../tests/controller.rs)、[连接归属](../tests/network.rs)及[试用库与配置恢复](../tests/persistence/management.rs)。ED2K 覆盖[身份与信用隔离](../tests/ed2k/ident.rs)、[Server 混淆](../tests/ed2k/server/obfuscation.rs)、[扩展查源](../tests/ed2k/server/extended.rs)、[Peer TCP 混淆](../tests/ed2k/obfuscation.rs)、[同服回调](../tests/ed2k/server/callback.rs)、[撤权与取消](../tests/ed2k/server/callback/lifecycle.rs)、[直接 UDP 与路径切换](../tests/ed2k/kad/files/callback.rs)、[Buddy 控制连接](../tests/ed2k/kad/files/callback/buddy.rs)、手工拼包、内核间互传与本机回环测试。真实 eMule、aMule、跨平台和公网 NAT 尚未验证。
+本机执行 `cargo test --offline --locked -- --include-ignored` 与 `cargo test --offline --locked --release -- --include-ignored`，各 600 项通过，包含 6 项独立 libtorrent 互通测试。新增 91 项见[源码覆盖率与回归测试](coverage.md)。前一轮新增 8 项[资源与连接回归](upstream-regressions.md#资源和连接验收)。A1.2.4 新增 10 项[三协议应用联测](../tests/mixed/runtime.rs)和 1 项[停止通告与退出重叠的回归](../tests/bt/runtime.rs)。A1.2.3 新增 13 项运行时回归，覆盖 [ED2K 任务管理](../tests/ed2k/runtime.rs)、[共享登录与回调](../tests/ed2k/server/runtime.rs)、[断线重询](../tests/ed2k/queue.rs)、[SX2 来源](../tests/ed2k/sources.rs)、[Kad 查源](../tests/ed2k/kad/files.rs)和[同一用户的备用路径](../tests/ed2k/kad/files/callback/runtime.rs)。A1.2.2 覆盖 [BT 应用调度](../tests/bt/runtime.rs)和[磁盘恢复、来源及传输](../tests/bt/runtime/transfer.rs)。A1.2.1 覆盖 [HTTP 自动调度与重启](../tests/http/runtime.rs)、[HTTP/2 拒绝与复用](../tests/http/multiplex.rs)和[重试边界](../src/runtime/http/retry.rs)。A1.1 覆盖[三协议限速和分享计时](../tests/controller.rs)、[连接归属](../tests/network.rs)及[试用库与配置恢复](../tests/persistence/management.rs)。ED2K 覆盖[身份与信用隔离](../tests/ed2k/ident.rs)、[Server 混淆](../tests/ed2k/server/obfuscation.rs)、[扩展查源](../tests/ed2k/server/extended.rs)、[Peer TCP 混淆](../tests/ed2k/obfuscation.rs)、[同服回调](../tests/ed2k/server/callback.rs)、[撤权与取消](../tests/ed2k/server/callback/lifecycle.rs)、[直接 UDP 与路径切换](../tests/ed2k/kad/files/callback.rs)、[Buddy 控制连接](../tests/ed2k/kad/files/callback/buddy.rs)、手工拼包、内核间互传与本机回环测试。真实 eMule、aMule、跨平台和公网 NAT 尚未验证。

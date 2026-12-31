@@ -387,11 +387,7 @@ impl Task {
             .filter_map(|&id| peers.iter().find(|p| p.id == id).map(|p| p.addr))
             .collect()
     }
-    pub(super) fn delayed_address(
-        &self,
-        addr: std::net::SocketAddr,
-        invited: bool,
-    ) -> Option<Instant> {
+    pub(super) fn delayed_address(&self, addr: std::net::SocketAddr) -> Option<Instant> {
         self.shared
             .sources
             .lock()
@@ -401,7 +397,7 @@ impl Task {
             .timing
             .lock()
             .unwrap()
-            .next(invited)
+            .next()
             .filter(|at| *at > Instant::now())
     }
     pub(super) fn defer_peer(&self, id: PeerId, delay: Duration) {

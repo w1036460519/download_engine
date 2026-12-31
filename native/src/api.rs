@@ -119,20 +119,6 @@ impl Service {
             ("GET", "/session") => {
                 let policy = self.network_policy.lock().await;
                 let view = m.session().await?;
-                let utp = if !self.settings.bt_inbound {
-                    "disabled"
-                } else if !view.online
-                    || view.global_paused
-                    || view
-                        .paused_protocols
-                        .contains(&download_kernel::Protocol::Bt)
-                {
-                    "waiting"
-                } else if self.kernel.bt_utp_addr().await.is_some() {
-                    "listening"
-                } else {
-                    "unavailable"
-                };
                 let online = view.online;
                 let mut session = value(view)?;
                 // 只发布 CI 提供的提交标识。本机构建缺少标识时明确返回 null。
@@ -170,7 +156,7 @@ impl Service {
                         });
                     }
                 }
-                session["inbound"]["bt_utp"] = json!(utp);
+                session["inbound"]["bt_utp"] = json!("disabled");
                 Ok(session)
             }
             ("GET", "/tasks") => self
@@ -232,6 +218,27 @@ impl Service {
             ("POST", "/bt/preview") => Self::describe(torrent.ok_or(Error::InvalidInput)?),
             ("POST", "/bt/selection") => self.selection(decode::<Task>(body)?.task_id).await,
             ("POST", "/bt/selection/update") => self.change_selection(body).await,
+            ("POST", "/discovery/update") => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Discovery {
+                    trackers: Vec<String>,
+                    ed2k_servers: Vec<std::net::SocketAddrV4>,
+                }
+                let req: Discovery = decode(body)?;
+                if (!req.ed2k_servers.is_empty() && self.sources.ed2k.is_none())
+                    || req
+                        .ed2k_servers
+                        .iter()
+                        .any(|a| !crate::config::allowed(self.settings.loopback_only, (*a).into()))
+                {
+                    return Err(Error::InvalidInput);
+                }
+                let _guard = self.adding.lock().await;
+                self.kernel
+                    .configure_discovery(req.trackers, req.ed2k_servers)?;
+                Ok(json!({}))
+            }
             ("POST", "/bt/trackers/update") => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]

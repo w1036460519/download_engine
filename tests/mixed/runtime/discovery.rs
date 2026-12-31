@@ -7,7 +7,7 @@ struct Discovery {
     dht: UdpSocket,
     kad: UdpSocket,
     server: TcpListener,
-    utp: UdpSocket,
+    peer: TcpListener,
 }
 
 fn local() -> SocketAddrV4 {
@@ -26,12 +26,12 @@ impl Discovery {
         let dht = UdpSocket::bind(local()).await.unwrap();
         let kad = UdpSocket::bind(local()).await.unwrap();
         let server = tracker::server().await;
-        let utp = UdpSocket::bind(local()).await.unwrap();
+        let peer = tracker::server().await;
         Self {
             dht,
             kad,
             server,
-            utp,
+            peer,
         }
     }
 
@@ -45,10 +45,6 @@ impl Discovery {
         };
         Arc::new(rt::BtConfig {
             dht: Some(Arc::new(rt::BtDht::new(local(), settings))),
-            utp: Some(Arc::new(rt::BtUtp::new(
-                local().into(),
-                Arc::new(|a| a.ip().is_loopback()),
-            ))),
             ..bt_config()
         })
     }
@@ -128,11 +124,10 @@ async fn p2p_off_blocks_all_discovery_and_ports_while_http_can_finish() {
         .await;
     let state = app.management().session().await.unwrap();
     let n = state.network;
-    assert!(!n.utp_bound && !n.dht_bound && !n.kad_bound && !n.ed2k_server);
+    assert!(!n.dht_bound && !n.kad_bound && !n.ed2k_server);
     assert_eq!((n.discoveries, n.kad_queries, n.dialing), (0, 0, 0));
     assert!(services.dht.try_recv_from(&mut [0]).is_err());
     assert!(services.kad.try_recv_from(&mut [0]).is_err());
-    assert!(services.utp.try_recv_from(&mut [0]).is_err());
     app.shutdown().await.unwrap();
     assert!(
         timeout(Duration::from_millis(50), async {
@@ -155,18 +150,18 @@ async fn shared_discovery_ports_are_reusable_after_shutdown_even_with_config_and
     let ed = services.ed(&sites);
     let mut tasks = add(&sites, &app, bt.clone(), ed.clone()).await;
     // 让 Tracker 返回回环对端。收到首包后，既能确认 started 已生效，也能取得实际绑定端口。
-    let peer = tracker::compact(services.utp.local_addr().unwrap());
-    let (dht, kad, utp, mut server, mut web, ()) = tokio::join!(
+    let peer = tracker::compact(services.peer.local_addr().unwrap());
+    let (dht, kad, _peer, mut server, mut web, ()) = tokio::join!(
         source(&services.dht),
         source(&services.kad),
-        source(&services.utp),
+        next(&services.peer),
         next(&services.server),
         sites.request(),
         sites.announce("started", &peer)
     );
     assert_eq!(ed::read(&mut server).await.1, 1);
     let n = app.management().session().await.unwrap().network;
-    assert!(n.utp_bound && n.dht_bound && n.kad_bound && n.ed2k_server);
+    assert!(n.dht_bound && n.kad_bound && n.ed2k_server);
     let (closed, ()) = timeout(TIME, async {
         tokio::join!(app.shutdown(), sites.announce("stopped", &[]))
     })
@@ -174,7 +169,7 @@ async fn shared_discovery_ports_are_reusable_after_shutdown_even_with_config_and
     .unwrap();
     closed.unwrap();
     // 返回后立即重绑，中间不让出执行权给监听任务。
-    for port in [dht, kad, utp] {
+    for port in [dht, kad] {
         std::net::UdpSocket::bind(port).unwrap_or_else(|e| panic!("未释放端口 {port}，{e}"));
     }
     tokio::join!(eof(&mut server), eof(&mut web));

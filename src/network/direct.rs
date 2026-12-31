@@ -3,8 +3,10 @@ pub(crate) mod cipher;
 mod crypto;
 pub(crate) use crypto::CryptoWorkers;
 pub(crate) mod dh;
-mod stream;
-pub(crate) use stream::{ReadHalf, Stream, WriteHalf};
+pub(crate) use tokio::net::{
+    TcpStream as Stream,
+    tcp::{OwnedReadHalf as ReadHalf, OwnedWriteHalf as WriteHalf},
+};
 mod writer;
 pub(crate) use writer::{Encoder, Writer};
 
@@ -24,17 +26,12 @@ use tokio::time::{Instant, timeout_at};
 pub(crate) trait Protocol: Send + Sync + 'static {
     type Data: Send;
     type Socket: Send;
-    fn path(&self) -> Path;
     fn attempt_budget(&self) -> Option<Duration> {
         None
     }
     /// Hybrid 任务的两种出站寻址版本分别计入候选额度。
     fn registration(&self) -> super::Registration {
         super::Registration::Standard
-    }
-    /// 一次性的会合授权不复用普通直连的失败记录，仍走统一的拨号与容量检查。
-    fn coordinated(&self) -> bool {
-        false
     }
     fn dial(
         &self,
@@ -98,47 +95,14 @@ impl<P: Protocol> Connector<P> {
         P::failure(error)
     }
 
-    async fn open(
-        self: &Arc<Self>,
-        main: &ChannelLease,
-        deadline: Instant,
-    ) -> Result<ConnectionId, P::Error> {
-        // 等待会合应答时不占拨号名额。应答到达恰遇本机额度用尽时，最多等一个
-        // 拨号滑窗加调度余量。仅重试尚未进入传输驱动的准入，不重复使用已发的 SYN。
-        let until = deadline.min(Instant::now() + Duration::from_millis(1100));
-        let mut delay = Duration::from_millis(25);
-        let result = loop {
-            let attempt = main
-                .connect_with_budget(self.clone(), None, self.protocol.attempt_budget())
-                .await;
-            if !matches!(attempt, Err(NetworkError::Capacity))
-                || !self.protocol.coordinated()
-                || !matches!(*self.phase.lock().unwrap(), Phase::Pending)
-            {
-                break attempt;
-            }
-            let retry = main
-                .slot
-                .net
-                .task_dial_retry(main.slot.source.task)
-                .unwrap_or_else(|| Instant::now() + delay);
-            if retry >= until {
-                break attempt;
-            }
-            tokio::select! {
-                biased;
-                _ = main.cancelled() => return Err(P::CANCELLED),
-                _ = tokio::time::sleep_until(retry) => {}
-            }
-            if Instant::now() >= until {
-                break attempt;
-            }
-            delay = (delay * 2).min(Duration::from_millis(200));
-        };
+    async fn open(self: &Arc<Self>, main: &ChannelLease) -> Result<ConnectionId, P::Error> {
+        let result = main
+            .connect_with_budget(self.clone(), None, self.protocol.attempt_budget())
+            .await;
         result.map_err(|error| {
             match (error, *self.phase.lock().unwrap()) {
                 (NetworkError::Failed(_), Phase::Failed(detail)) => P::report(detail),
-                // 还未进入拨号的等待不能累计对端失败，也不能触发协调。
+                // 还未进入拨号的等待不能累计对端失败。
                 (NetworkError::Failed(Failure::Timeout), Phase::Pending) => {
                     NetworkError::Capacity.into()
                 }
@@ -157,7 +121,7 @@ impl<P: Protocol> Transport for Connector<P> {
     fn connect(&self, plan: Dial) -> DriverFuture<'_, Handshake> {
         Box::pin(async move {
             if plan.proxy.is_some()
-                || plan.route.path != self.protocol.path()
+                || plan.route.path != Path::Tcp
                 || plan.route.address != self.address
             {
                 return Err(self.failed(NetworkError::Policy.into()));
@@ -233,7 +197,7 @@ async fn register<'a>(
     spec: SourceSpec,
     kind: super::Registration,
 ) -> Result<(ChannelLease, IncomingSource<'a>), NetworkError> {
-    let temporary = spec.scope & (1 | COORDINATED) != 0;
+    let temporary = spec.scope == 1;
     let source = h.register_at(id, phase, spec, kind).await?;
     let provisional = IncomingSource(network, temporary.then_some(source));
     Ok((h.channel(source, direction).await?, provisional))
@@ -245,12 +209,6 @@ pub(crate) struct Admission {
     pub epoch: u64,
     pub address: SocketAddr,
     pub deadline: Instant,
-}
-
-const COORDINATED: u64 = 1 << 2;
-
-fn direct_scope(incoming: bool, path: Path) -> u64 {
-    u64::from(incoming) | (u64::from(path == Path::Utp) << 1)
 }
 
 impl Admission {
@@ -272,7 +230,7 @@ impl Admission {
             SourceSpec {
                 epoch: self.epoch,
                 endpoint: endpoint.clone(),
-                scope: direct_scope(true, path),
+                scope: 1,
                 routes: vec![Route {
                     path,
                     address: self.address,
@@ -315,7 +273,7 @@ impl<S> Target<S> {
             idle,
         } = self;
         let net = h.network();
-        let path = protocol.path();
+        let path = Path::Tcp;
         let incoming = stream
             .map(|s| net.inbound(address, None).map(|p| (s, p)))
             .transpose()?;
@@ -328,12 +286,7 @@ impl<S> Target<S> {
             SourceSpec {
                 epoch,
                 endpoint: endpoint.clone(),
-                scope: direct_scope(incoming.is_some(), path)
-                    | if protocol.coordinated() {
-                        COORDINATED
-                    } else {
-                        0
-                    },
+                scope: u64::from(incoming.is_some()),
                 routes: vec![Route { path, address }],
                 expires: deadline,
                 private: phase == crate::controller::SourcePhase::PrivateTracker,
@@ -371,11 +324,11 @@ impl<S> Target<S> {
                 })
             };
             let mut connector = make(protocol);
-            let id = match connector.open(&main, deadline).await {
+            let id = match connector.open(&main).await {
                 Err(e) => {
                     let next = connector.protocol.fallback(&e).ok_or(e)?;
                     connector = make(next);
-                    connector.open(&main, deadline).await?
+                    connector.open(&main).await?
                 }
                 Ok(id) => id,
             };

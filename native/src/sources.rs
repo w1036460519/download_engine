@@ -4,12 +4,12 @@ use download_kernel::{
     Error,
     bt::{self, Torrent, dht, tracker},
     ed2k::{self, kad, server},
-    runtime::{BtConfig, BtDht, BtUtp, Ed2kConfig, Ed2kKad, Ed2kServer},
+    runtime::{BtConfig, BtDht, Ed2kConfig, Ed2kKad, Ed2kServer},
     storage::Entry,
     transfer::DiskId,
 };
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
+    net::{Ipv4Addr, SocketAddrV4},
     num::NonZeroU16,
     path::PathBuf,
     sync::Arc,
@@ -56,10 +56,6 @@ impl Sources {
         let mut bt = "disabled";
         let mut ed = "disabled";
         if settings.bt_inbound {
-            // TCP 与 UDP 使用同一个通告端口号，绑定失败互不影响。
-            if let Some(cfg) = &self.public {
-                let _ = kernel.listen_bt_utp(cfg.clone()).await;
-            }
             bt = "unavailable";
             if let (Some(cfg), Some(port)) = (&self.public, settings.bt_port) {
                 let addr = (ip, port.get()).into();
@@ -111,21 +107,6 @@ impl Sources {
                 peer: peer.clone(),
             })
             .map_err(|_| -3)?;
-            let ip6 = if local {
-                Ipv6Addr::LOCALHOST
-            } else {
-                Ipv6Addr::UNSPECIFIED
-            };
-            let utp = BtUtp::after_tcp_dual_stack(
-                bind(local),
-                SocketAddrV6::new(ip6, 0, 0, 0),
-                peer.clone(),
-            );
-            let utp = Arc::new(if s.bt_inbound {
-                utp.prefer_port(port)
-            } else {
-                utp
-            });
             let config = |private: bool| {
                 Arc::new(BtConfig {
                     connection: bt::Config {
@@ -156,7 +137,6 @@ impl Sources {
                             allowed(local, to) && allowed(local, addr)
                         }),
                     }),
-                    utp: Some(utp.clone()),
                     session_timeout: SESSION,
                 })
             };
@@ -177,7 +157,8 @@ fn ed_config(s: &Settings, port: NonZeroU16) -> Result<Ed2kConfig, i32> {
     user_hash[5] = 14;
     user_hash[14] = 111;
     let id = random()?;
-    let server = (!s.ed2k_servers.is_empty()).then(|| {
+    // 空列表仍保留本机身份，首次热添加时再启动共享登录。
+    let server = Some({
         Arc::new(Ed2kServer {
             settings: server::Settings {
                 user_hash,
@@ -252,12 +233,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_bt_enables_pex_only_for_public_tasks() {
+    fn native_bt_peers_use_tcp_only_and_keep_public_discovery() {
         let dir = tempfile::tempdir().unwrap();
         for inbound in [false, true] {
             let config = serde_json::json!({
                 "client_id": "bt-test", "document_path": dir.path(),
                 "bt_port": 51413, "bt_inbound": inbound,
+                "loopback_only": true, "bt_bootstrap": ["127.0.0.1:6881"],
             });
             let settings = Settings::local(config.to_string().as_bytes()).unwrap();
             let sources = Sources::new(&settings).unwrap();
@@ -265,9 +247,10 @@ mod tests {
             let private = sources.private.unwrap();
             let pex = public.pex.as_ref().unwrap();
             assert_eq!(pex.port, inbound.then_some(51413.try_into().unwrap()));
-            assert!(private.pex.is_none());
+            assert!(public.dht.is_some());
+            assert!(private.pex.is_none() && private.dht.is_none());
             for cfg in [public, private] {
-                assert!(cfg.tracker.is_some() && cfg.utp.is_some());
+                assert!(cfg.tracker.is_some());
             }
         }
     }

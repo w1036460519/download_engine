@@ -89,43 +89,6 @@
 
 在 macOS arm64 使用[独立 libtorrent 2.1.3 进程](../tests/interop/libtorrent.cpp)验证 [v1 双向交换](../tests/interop/reference.rs)。一个场景由参考端经 PEX 找到 Rust 做种端并用 MSE 下载文件，另一个场景由 Rust 接收参考端通告并验证断开后的候选清理。仅监听回环地址，无公共引导和外部 Tracker。纯 v2 完整下载由 Rust 三节点验证。独立客户端的 v2 PEX、IPv6 实际传输及大规模变化尚待验收。
 
-### B5.4.1 BEP 55 会合与 PEX 引荐
-
-[协议报文](https://www.bittorrent.org/beps/bep_0055.html)和 [libtorrent 2.1.3 的发送代码](https://github.com/arvidn/libtorrent/blob/v2.1.3/src/bt_peer_connection.cpp#L1588-L1625)存在长度差异。本地发送标准格式，接收端只为非错误消息额外接受省略零码的完整短帧。错误报文必须给出非零错误码。见[报文边界测试](../src/bt/pex/punch/wire.rs)。
-
-| 实际触发的问题 | 验收方法 |
-| --- | --- |
-| 重复引荐使同一地址跳过等待中的其他候选 | [单个空闲名额](../tests/bt/runtime/pex_priority.rs)验证 PEX 重复引荐的 Tracker 地址仍按原顺序获得连接。重复地址不重置已发生的失败退避。 |
-| 在直连失败、等待 B 答复时暂停，恢复后可能立即重拨 | [暂停并回放迟到响应](../tests/bt/runtime/holepunch.rs)，确认未因暂停丢失已发生的直连失败，未授权的地址收不到 SYN。 |
-| 两端同时发送 SYN，或先收到 STATE 后才收到对方的 SYN | [传输回归](../src/network/utp/punch/tests.rs)检查双方只保留一条通道、编号回绕、非授权源和取消回收。另用独立 libtorrent 进程交换带 MSE 的 49,191 字节样本，正常与乱序场景均双向核对内容。 |
-| 双方同时结束，正文已经确认，空 FIN 的确认仍可能丢失 | [交叉关闭回归](../src/network/utp/punch/tests.rs)核对有序 FIN、正文确认与末次 ACK 重放。曾在 28 轮互通里出现 2 次收尾超时，修复后 28 轮通过。 |
-| B 也可能持有数据，使任务完成不能证明 A 通过 C 获得正文 | [三个独立内核](../tests/bt/runtime/three_peers.rs)确认 A 与 C 完成握手后先让 B 离线，最后才让 C 从样本端读取数据。分别验证 TCP 直连和 BEP 55 协调的 µTP。 |
-| 等待 B 期间其他任务用完本秒拨号额度，CONNECT 到达后立即被本机拒绝 | [拨号准入测试](../tests/bt/runtime/holepunch.rs)让两次普通拨号恰好用完每秒两个名额。仅对尚未进入驱动的会合等待至多 1.1 秒，重查同一通道的限制。限时内禁网不得发送 SYN。 |
-| B 回复前后其他 Tracker、DHT 和直连争用拨号名额 | [会合登记](../src/bt/pex/punch.rs)到[驱动取得拨号许可](../src/bt/connect.rs)期间，[发现请求](../src/network/discovery.rs)和[普通 Peer](../src/runtime/bittorrent/peers.rs)扣除同任务当前等待数。无固定配额，其他任务仍可使用空位。真实验收须按轮次核对 CONNECT 后有无 SYN，容量不足单列。 |
-| 已绑定任务删除时按暂停处理，保存 Tracker 断点返回 Conflict、Missing | [暂停刷新](../src/runtime/bittorrent/driver.rs)先确认任务仍存在且未处于删除流程。只有核实删除后才能忽略对应回执，普通写入错误仍可见。 |
-| 多个同地址客户端声明相同监听端口，或在排队后撤回端口 | [B 的端点处理](../src/bt/pex/punch/relay.rs)优先采用 µTP 实际映射，拒绝相同可信度的歧义。用[真实套接字](../tests/bt/runtime/holepunch_relay.rs)验证撤销两侧排队中的 CONNECT，端口更新后允许新的请求。已交给操作系统的帧无法收回。 |
-| 重复 STATE 抢先确定连接方向，或旧方向 RESET 先于合法 SYN | [交叉拨号回归](../src/network/utp/punch/tests.rs)固定一次 100 毫秒仲裁窗口。先到的重复控制包不能延长等待，普通单向拨号不经过此逻辑。 |
-| A 和 C 都握手成功，C 从下载切换到做种时失去上传连接 | [独立 libtorrent 充当 B](../tests/bt/runtime/libtorrent_broker.rs)，先断开 B 再交付内容。只剩一个流名额时由控制器重新授权上传，[复测控制帧排队与禁分享](../tests/bt/runtime/peer_lifecycle.rs)。[多个会话同时提交完成](../tests/bt/metadata.rs)时，仅在同一任务已完成后接受过期回执。 |
-
-[libtorrent #5981](https://github.com/arvidn/libtorrent/issues/5981#issuecomment-779777975)与 [anacrolix #857](https://github.com/anacrolix/torrent/issues/857#issuecomment-1676281443)提示，发现地址和有共同在线引荐方是两个条件。结合 [BEP 11](https://www.bittorrent.org/beps/bep_0011.html) 与 [libtorrent 的应答代码](https://github.com/arvidn/libtorrent/blob/v2.1.3/src/bt_peer_connection.cpp#L1457-L1625)，应记录 B 的连接类型，不能假设它看到的 TCP 源端口就是 A 的 UDP 映射。返回 2 也可能代替非法端点错误，单凭这个码不能推断 NAT 类型。
-
-[libtorrent #6331](https://github.com/arvidn/libtorrent/issues/6331#issuecomment-885966150)建议对照三端日志和网络拓扑。[Transmission #3705](https://github.com/transmission/transmission/issues/3705)包含不同网络和角色的实测讨论。[anacrolix 更新记录](https://github.com/anacrolix/torrent/blob/master/CHANGELOG.md)也区分打洞阶段。本内核分别记录请求写出、应答、SYN、身份握手、同连接交付首个有效片。回环中直连失败由测试条件保证，不能推断公网 NAT 成功率。
-
-## B5.5 µTP 双向传输
-
-按 [BEP 29](https://www.bittorrent.org/beps/bep_0029.html) 实现 v1 包头、双向连接编号、选择确认和窗口。协议中的示意图容易让人误把纯 STATE 当成消耗序号的包。[libtorrent 2.1.3 的序号检查](https://github.com/arvidn/libtorrent/blob/v2.1.3/src/utp_stream.cpp#L2617-L2628)和[接入逻辑](https://github.com/arvidn/libtorrent/blob/v2.1.3/src/utp_stream.cpp#L2879-L2944)使用下一数据包的序号。已用[独立进程](../tests/interop/libtorrent.cpp)禁用 TCP，强制双向 MSE/RC4，核对两端 v1 文件内容。
-
-| 上游依据 | 内核处理及回归 |
-| --- | --- |
-| [libtorrent #7068](https://github.com/arvidn/libtorrent/issues/7068) 报告选择确认的实际长度可能不是 4 字节的倍数 | [编码器](../src/network/utp/wire.rs)发送 4 或 8 字节，接收时兼容非空短掩码，按低位优先提取本窗口内的位。[逐包测试](../src/network/utp/tests.rs)覆盖未知扩展、重复掩码、截断、超长链和跨零序号。 |
-| [等待可写时关闭引起停滞](https://github.com/arvidn/libtorrent/blob/v2.1.3/ChangeLog#L30-L34) | [流状态](../src/network/utp/stream.rs)在异常退出时同时唤醒读写端。手工 UDP 对端通告零窗口，收到单字节探测后暂停任务，验证拨号和令牌退出，后续没有继续发包。 |
-| [传输停滞及过早重传](https://github.com/arvidn/libtorrent/blob/v2.1.3/ChangeLog#L246-L255) | [发送窗口](../src/network/utp/flow.rs)从成功发包开始计时，重传不用于估算往返时间。同一轮快速重传只降低一次窗口。虚拟时钟验证超时退避、拥塞退让和时间戳回绕。真实回环中丢弃首个大数据包、重复投递后续包，两端正文用量和分享量各等于文件长度。 |
-| [连接关闭时正文受损](https://github.com/arvidn/libtorrent/blob/v2.1.3/ChangeLog#L192-L198)及[重复、乱序 FIN](https://github.com/arvidn/libtorrent/blob/v2.1.3/src/utp_stream.cpp#L2826-L2868) | [接收窗口](../src/network/utp/flow.rs)在缺口补全后才交付 EOF。[关闭逻辑](../src/network/utp/driver.rs)等待已获许可的末帧。终止确认丢失时，[端口](../src/network/utp/send.rs)在短期内只对匹配的 FIN 重发确认。 |
-
-[本机故障注入](../tests/bt/utp.rs)另复现并修正了两个独立问题。丢弃首个 FIN 和最终 ACK 曾使发起关闭的一端超时。配置三倍分享并连续上传三份文件时，达到目标的做种端可能先退出，导致下载端最后一条 HAVE 收不到确认。回归测试分别检查重传后双方正常结束、三份文件逐字节相等和分享量恰好达标。
-
-使用三个 Rust 实例从纯 `btmh` 经 DHT、µTP 和 MSE 取回完整身份、片层与正文，再保留原连接并给第三个实例供源。[独立纯 v2 互通](../tests/interop/reference.rs)使用两个仅启用 µTP 和强制 MSE 的 libtorrent 进程。Rust 从第一个进程下载完整文件，再在同一端口接收第二个进程的请求。核对 Rust 下载内容、第二个进程下载内容和实际上传计数。公网高延迟、持续拥塞、跨平台和长期资源用量留给 T2。该组用例直接连接，BEP 55 另见 B5.4.1。
-
 ## B5.6 联合发现和授权撤销
 
 [联合发现](../src/bt/discovery/session.rs)复用单来源会话的实际查询和授权。不会在跨任务或跨寻址版本时用地址推断身份。以下条目区分上游实际修复、功能建议和内核本地复现。
@@ -135,11 +98,11 @@
 | [libtorrent 2.1.3 对已有地址合并来源](https://github.com/arvidn/libtorrent/blob/v2.1.3/src/peer_list.cpp#L1090-L1103) 和 [按任务控制发现机制](https://github.com/arvidn/libtorrent/blob/v2.1.3/src/torrent.cpp#L1024-L1042) | [Peer](../src/bt/discovery.rs) 为每个来源保留独立的有效期、地址策略、会话撤销信号与可选的引荐信号。列表达到上限仍收集已入选地址的授权。多个快照只准一次拨号，撤销最后一个来源才关闭相关连接。 |
 | [BEP 11](https://www.bittorrent.org/beps/bep_0011.html) 的引荐增删和 [BEP 27](https://www.bittorrent.org/beps/bep_0027.html) 的私有来源限制 | [联合回归](../tests/bt/discovery.rs) 分别在握手前、握手后撤销引荐，并检查 Tracker 和 PEX 任一先关闭都不误断另一方的连接。私有任务拒绝 DHT 和 PEX，关闭并重建 Tracker 后旧候选仍无效。[私有故障切换](../tests/bt/tracker.rs) 检查旧连接和站点标识。 |
 | [libtorrent #8511](https://github.com/arvidn/libtorrent/issues/8511) 提出混合种子寻址偏好，属于功能建议 | [混合磁力测试](../tests/bt/discovery/metadata.rs) 让同一 IP 和端口经 v1、v2 分别出现，单独关闭 v1 后仍可选择 v2。没有依据提案推断当前使用率或自动改变握手顺序。 |
-| [暂停恢复后 Tracker 停滞的修复](https://github.com/arvidn/libtorrent/blob/v2.1.3/ChangeLog#L246-L255) 和 [libtorrent #4412](https://github.com/arvidn/libtorrent/issues/4412) 中的 VPN 重连问题。[PR #6338](https://github.com/arvidn/libtorrent/pull/6338) 修复 macOS 网络恢复时 DHT 未重启的一种情况 | 逐任务暂停与协议暂停叠加后仅恢复用户明确允许的任务。换网后淘汰旧候选，Tracker 从新的 started 开始，不携带原 tracker ID。应用负责通知内核网络变化并重新绑定 DHT 和 µTP。实际 VPN 切换和系统通知留给 T2。 |
+| [暂停恢复后 Tracker 停滞的修复](https://github.com/arvidn/libtorrent/blob/v2.1.3/ChangeLog#L246-L255) 和 [libtorrent #4412](https://github.com/arvidn/libtorrent/issues/4412) 中的 VPN 重连问题。[PR #6338](https://github.com/arvidn/libtorrent/pull/6338) 修复 macOS 网络恢复时 DHT 未重启的一种情况 | 逐任务暂停与协议暂停叠加后仅恢复用户明确允许的任务。换网后淘汰旧候选，Tracker 从新的 started 开始，不携带原 tracker ID。应用负责通知内核网络变化并重新绑定 DHT。实际 VPN 切换和系统通知留给 T2。 |
 
 **本机复现**　仅关闭 P2P 时需要保留 HTTP 连接，因此公共网络版本保持不变。初次实现中，重新启用 P2P 后旧 Tracker 授权仍可见。现在[网络管理器](../src/network/discovery.rs)单独撤销 BT 授权，Tracker、PEX 和端口都不能通过重新启用恢复旧授权。[开关测试](../tests/bt/discovery.rs)检查旧候选不可拨号、Tracker 重新通告及 HTTP 版本不变。[网络竞争测试](../tests/network/races.rs)另外验证 HTTP 通道仍有效。
 
-**本机联合验收**　[纯 v2 磁力](../tests/bt/discovery/metadata.rs)在绑定时同时保留 Tracker 和 DHT 的有效候选。加入 PEX 后，一个地址对应三条来源。先关闭 PEX，再分别关闭 Tracker 或 DHT，剩余来源均可完成 µTP 加密下载。保留 Tracker 时确认完成事件沿用原站点标识。独立客户端、外网和持续运行的验收边界同 T2。
+**本机联合验收**　[纯 v2 磁力](../tests/bt/discovery/metadata.rs)在绑定时同时保留 Tracker 和 DHT 的有效候选。加入 PEX 后，一个地址对应三条来源。先关闭 PEX，再分别关闭 Tracker 或 DHT，剩余来源均可完成 TCP 加密下载。保留 Tracker 时确认完成事件沿用原站点标识。独立客户端、外网和持续运行的验收边界同 T2。
 
 ## E2.1 ED2K Server 连接
 
@@ -317,7 +280,7 @@
 
 | 上游依据和失败条件 | 内核处理与回归 |
 | --- | --- |
-| [aria2 #1421](https://github.com/aria2/aria2/issues/1421) 讨论 429，[#1839](https://github.com/aria2/aria2/issues/1839) 记录多连接遇到 503 后的重试需求。对照 [1.37.0 的错误分支](https://github.com/aria2/aria2/blob/release-1.37.0/src/HttpSkipResponseCommand.cc#L216-L235)与 [retry-wait 文档](https://aria2.github.io/manual/en/html/aria2c.html#cmdoption-retry-wait)，502 和 503 要避免无延迟循环。 | [重试策略](../src/runtime/retry.rs)对可恢复的 GET 使用有上限的指数退避。首个请求与后续区间共用任务级重试次数。等待期间释放驱动并发名额、窗口、连接与正文许可。重复添加不重置次数。404、证书、地址策略、存储和表示校验错误保留给显式处理。 |
+| [aria2 #1421](https://github.com/aria2/aria2/issues/1421) 讨论 429，[#1839](https://github.com/aria2/aria2/issues/1839) 记录多连接遇到 503 后的重试需求。对照 [1.37.0 的错误分支](https://github.com/aria2/aria2/blob/release-1.37.0/src/HttpSkipResponseCommand.cc#L216-L235)与 [retry-wait 文档](https://aria2.github.io/manual/en/html/aria2c.html#cmdoption-retry-wait)，502 和 503 要避免无延迟循环。 | [重试策略](../src/runtime/http/retry.rs)对可恢复的 GET 使用有上限的指数退避。首个请求与后续区间共用任务级重试次数。等待期间释放驱动并发名额、窗口、连接与正文许可。重复添加不重置次数。404、证书、地址策略、存储和表示校验错误保留给显式处理。 |
 | [RFC 9110 第 10.2.3 节](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)给出秒数和 HTTP 日期两种等待格式。[curl #23838](https://github.com/curl/curl/issues/23838)与[变更记录](https://curl.se/changes.html)记录服务端等待超过本地限制时丢失错误的风险。 | [HTTP/1 与 HTTP/2 响应解析](../src/http/wire.rs)对可重试状态识别两种格式。相比本地退避取较长等待，超过上限保留状态码与等待值，绝不提前再发或报告下载完成。重复和畸形字段拒绝，超长数字不能变为短等待。[HTTP/2 测试](../tests/http/multiplex.rs)使用真实 TLS 回环。 |
 | [libtorrent #5112](https://github.com/arvidn/libtorrent/issues/5112) 涉及任务移除后的迟到通知。原应用接口还需自行在暂停、继续和重启后安排驱动。 | [调度器](../src/runtime/dispatch.rs)按 TaskId 关联任务，收到控制器通知后复查暂停、在线、限速、名额与优先级。观察者离开不撤销工作。重启后只接收与原实例和地址摘要匹配的绑定。校验通过的前缀可续传，缺少原地址时不启动。 |
 
@@ -331,7 +294,7 @@
 | --- | --- |
 | [libtorrent #6551](https://github.com/arvidn/libtorrent/issues/6551) 报告间隔内重复通告。讨论中区分了正常状态事件、不同地址和周期更新，报告没有证明单一根因。 | [发现会话](../src/bt/discovery/session/live.rs)按来源保留在途等待。重复添加、普通暂停后继续、磁力转文件和 PEX 到达不会重建已有 Tracker 会话。[混合种子与换网测试](../tests/bt/runtime/transfer.rs)检查每一代网络分别通告两个寻址值，旧站点 ID 不跨网络。 |
 | [libtorrent 1.2.3 变更记录](https://github.com/arvidn/libtorrent/blob/RC_2_0/ChangeLog#L453-L454) 修复检查文件时误发完成事件。[通告选择](https://github.com/arvidn/libtorrent/blob/RC_2_0/src/torrent.cpp#L3115-L3124)及[已有完整内容的处理](https://github.com/arvidn/libtorrent/blob/RC_2_0/src/torrent.cpp#L8216-L8226)区分开始即完整与本轮下载完成。 | [恢复入口](../src/runtime/bittorrent/mod.rs)验证原任务和布局，[选片表](../src/bt/pieces.rs)先装载已校验片。[磁力恢复做种](../tests/bt/runtime.rs)核对首次通告 left 为零，实际向 Peer 返回内容，停止前无额外 completed 通告。 |
-| [BEP 27](https://www.bittorrent.org/beps/bep_0027.html) 限定私有种子的来源。[既有联合发现复核](#b56-联合发现和授权撤销)要求授权与实际拨号处于同一网络。 | 私有种子公开发现配置在创建文件前被拒绝。公开任务的 DHT 端口被占用时仍能经批准的 Tracker 工作。另测纯 v2 磁力只经 DHT 获得候选、强制 MSE 和片层校验，以及独立 µTP 加密传输。 |
+| [BEP 27](https://www.bittorrent.org/beps/bep_0027.html) 限定私有种子的来源。[既有联合发现复核](#b56-联合发现和授权撤销)要求授权与实际拨号处于同一网络。 | 私有种子公开发现配置在创建文件前被拒绝。公开任务的 DHT 端口被占用时仍能经批准的 Tracker 工作。另测纯 v2 磁力只经 DHT 获得候选、强制 MSE 和片层校验。 |
 
 **本机复现**　4 字节内容按 3 倍策略上传 12 字节后，连接已经停传，Tracker 仍可能等待周期重询。原因是[上传结算](../src/task/run.rs)触发的停止没有经过管理命令，等待通告的会话错过了通知。现在由实际结算唤醒发现循环。[倍率测试](../tests/bt/runtime.rs)核对正文计费、停止事件与文件保留。[迟到停止回包](../tests/bt/runtime/transfer.rs)覆盖用户在旧回包到达前重新允许分享的顺序。
 
@@ -361,14 +324,13 @@
 
 运行 `cargo test --offline --locked --test mixed -- runtime::` 和 `cargo test --offline --locked --test bt -- runtime::shutdown_during_pending_stop`。另用[回环发现服务](../tests/mixed/runtime/discovery.rs)核对 P2P 禁用和退出后的端口复用。短时回环没有测量长期公平性、真实网络切换时延或公网可达性。
 
-## 共享 TCP 与 µTP 入站监听
+## 共享 TCP 入站监听
 
 沿用 [BT 通告和分享](#a122-bt-通告与分享调度)、[同服回调](#e25-ed2k-同服回调)、[Kad 回调](#e26-kad-直接-udp-与-buddy-回调)及[扩展查源](#e272-ed2k-server-混淆与扩展查源)的上游复核。以下是本项目针对共享端口增加的回归条件。
 
 | 条件 | 本机验收 |
 | --- | --- |
 | BT 私有任务与公开任务复用引擎，或节点只发送部分握手 | [公开任务分派](../tests/bt/runtime.rs)验证未知哈希和私有种子均不能接入，拆开的有效握手能下载并继续分享。[加密要求](../tests/bt/runtime/transfer.rs)验证启用强制模式后拒绝明文。 |
-| µTP 半握手遇到协议暂停、离线、换网或端口被占用 | [端口与握手](../tests/bt/runtime/transfer.rs)验证没有公开任务时不应答 SYN、暂停 ED2K 不影响 BT、暂停 BT 回收入站名额，切换网络后重新绑定。通告端口占用时临时端口只用于出站。 |
 | 两个 ED2K 文件同时分享 | [首个文件请求](../tests/ed2k/runtime.rs)决定本连接可读取的文件。逐一核对内容与两项任务的上传计数，暂停后连接关闭。 |
 | 同服 Low ID 缺少用户哈希，普通连接已满 | [回连分派](../tests/ed2k/server/runtime.rs)用四个普通连接占满非预留名额。错误 ID 无应答，正确 ID 在同一端口完成下载。未匹配的连接不能将预留名额转作普通上传。 |
 | Kad 信令和 TCP 回连的可达性不同 | [Kad 运行时回归](../tests/ed2k/kad/files/callback/runtime.rs)从重启恢复的文件获得实际入站握手证据，随后对另一个文件发起 UDP 回调请求。TCP 回连复核来源、端口和用户。独立用例继续覆盖直接路径失败后改走 Buddy。 |
@@ -391,19 +353,6 @@ macOS 调试应用内的 Rust 发布库通过 `scripts/smoke_native.py` 的 `tes
 
 本轮进程 RSS 净增 128 KiB，不能据此估计单条连接的成本或排除长时间传输中的泄漏。
 
-### µTP 端口重建
-
-在 macOS 调试应用包内加载 Rust 发布库，使用回环地址和 BT 入站开关。预热后空载执行 200 轮离线、网络变更和重新上线。每轮离线后都实际用另一个 UDP 套接字绑定原端口，释放后再上线，并核对 `inbound.bt_utp` 和 `network.utp_bound`。引擎停止后同一端口号的 TCP 和 UDP 均能重新绑定。
-
-| 轮次 | Python 及动态库进程 RSS（KiB） | 文件描述符 | 入站及总连接占用 |
-| --- | ---: | ---: | ---: |
-| 0 | 38,336 | 13 | 0 |
-| 1 | 38,368 | 13 | 0 |
-| 10 | 38,432 | 13 | 0 |
-| 50、100、150、200 | 38,480 | 13 | 0 |
-
-采样口径与上方半握手测试相同。这里模拟的是内核网络策略变更，尚未测试实体设备切换基站、跨 NAT 或系统后台休眠。
-
 ## 资源和连接验收
 
 这次从 BT 和 ED2K 各选取三份代码库。把发行说明和源码中可确认的修复，与用户报告和功能提议分开。后两者只提供测试场景。下表将场景映射到本项目的断言，不推断两个实现有相同根因。
@@ -412,7 +361,6 @@ macOS 调试应用内的 Rust 发布库通过 `scripts/smoke_native.py` 的 `tes
 | --- | --- | --- |
 | libtorrent | [1.2.14 变更](https://github.com/arvidn/libtorrent/blob/RC_2_0/ChangeLog#L354-L358)修复关闭 DHT 后仍积累候选的问题。[DHT 存储](https://github.com/arvidn/libtorrent/blob/RC_2_0/src/kademlia/dht_storage.cpp)会批量淘汰过期数据。[#4412](https://github.com/arvidn/libtorrent/issues/4412)报告重连问题。 | [关闭发现](../tests/mixed/runtime/discovery.rs)后无 P2P 端口和查源活动，HTTP 可完成。[DHT 过期](../src/bt/dht/store.rs)只保留仍有有效地址的种群。[换网恢复](../tests/mixed/runtime/lifecycle.rs)不花费 HTTP 重试次数。 |
 | Transmission | [4.1.5](https://github.com/transmission/transmission/releases/tag/4.1.5)与 [#9261](https://github.com/transmission/transmission/pull/9261)约束未收齐块的总内存。[#7507](https://github.com/transmission/transmission/issues/7507)报告路由器连接统计与客户端 Peer 上限不同，无法从该现象直接推断超限。 | [BT 断流](../tests/bt/control.rs)每轮检查正文窗口归零。[连接总量](../tests/network/churn.rs)覆盖尚未匹配的握手及不同协议争用。[预留回调](../tests/network/races.rs)确认同一份名额不会重复计入。 |
-| qBittorrent | [4.0.4 变更记录](https://github.com/qbittorrent/qBittorrent/blob/master/Changelog)和 [#7745](https://github.com/qbittorrent/qBittorrent/issues/7745)涉及 µTP 与局域网限速选项。[#25071](https://github.com/qbittorrent/qBittorrent/issues/25071)提议缓解集中激活时的连接压力。 | [纯 v2 和 µTP](../tests/bt/utp.rs)在回环地址仍服从动态全局额度。[集中恢复](../tests/network/churn.rs)时限制单秒拨号数，换网不重置窗口。 |
 | aMule | [3.1.0 的 #1424](https://github.com/amule-org/amule/releases/tag/3.1.0)清理已离开客户端的 EC 增量缓存。[#610](https://github.com/amule-org/amule/issues/610)报告队列满但缺少活跃用户。[3.2.0](https://github.com/amule-org/amule/releases/tag/3.2.0)与 [#2110](https://github.com/amule-org/amule/pull/2110)调整新任务查源优先级。[#2455](https://github.com/amule-org/amule/issues/2455)和 [#2464](https://github.com/amule-org/amule/issues/2464)涉及同一用户的备用路径丢失。 | 本项目没有 EC，取其断线回收场景。[入站分享](../tests/ed2k/peers.rs)后清理 Peer，[远端队列](../src/ed2k/queue.rs)保留必要冷却。[Server 查源](../tests/ed2k/server/discovery.rs)重登录后仍受原预算约束，新任务优先，同地址不同授权相互独立。[直接回调失败](../tests/ed2k/kad/files/callback/runtime.rs)后保留 Buddy。 |
 | eMule Community | [0.70b](https://github.com/irwir/eMule/releases/tag/eMule_v0.70b-community)修复文件散列回归并移除 PeerCache。[RemoveSource](https://github.com/irwir/eMule/blob/master/DownloadQueue.cpp#L667-L722)展示了删除来源时需要处理的多处引用。 | [独立散列向量和损坏块](../tests/ed2k/integrity.rs)检查错误正文计费但不分享，重试后可覆盖。[入站重连](../tests/ed2k/peers.rs)保证临时地址移除后，已验证文件仍可分享。未引入 PeerCache。 |
 | MLDonkey | [历史更新 2.02-22](https://github.com/ygrek/mldonkey/blob/master/docs/ChangeLog.old#L4524-L4526)修复 eDonkey 单文件来源上限。仅用作容量边界的历史参考。 | [来源容量](../tests/network/churn.rs)设为每任务一条。双向通道及克隆存续期间不抢占，最后一份释放后允许登记新来源。 |

@@ -1,5 +1,5 @@
 //! 握手只选择当前连接的协议版本。任务身份始终绑定完整的元数据摘要。
-use super::{BtError, Config, Result, Task, UtpEndpoint, mse, session};
+use super::{BtError, Config, Result, Task, mse, session};
 pub(super) use crate::network::direct::Link;
 use crate::{
     Bandwidth,
@@ -99,7 +99,6 @@ impl Handoff {
             status,
             wire,
             pex,
-            None,
             true,
         );
         tokio::select! {biased; _=origin.closed()=>Err(BtError::Cancelled),result=running=>result}
@@ -113,9 +112,6 @@ impl Protocol for Handoff {
     const TIMEOUT: BtError = BtError::Timeout;
     fn registration(&self) -> Registration {
         Registration::Bt
-    }
-    fn path(&self) -> Path {
-        Path::Tcp
     }
     fn failure(e: BtError) -> Failure {
         Connector::failure(e)
@@ -137,11 +133,9 @@ impl Protocol for Handoff {
 #[derive(Clone)]
 pub(super) struct Connector {
     adaptive: Option<super::adaptive::PeerTiming>,
-    punch: Option<std::sync::Arc<super::discovery::Activity>>, // 只有收到有效 Connect 的本次拨号允许匹配交叉 SYN
-    utp: Option<UtpEndpoint>,                                  // 重拨继续使用已授权的传输端口
-    workers: mse::Workers,                                     // 重拨共用引擎计算上限
-    retry: bool,                                               // 仅初次允许协商回退
-    config: Config,                                            // 本端与预期对端身份
+    workers: mse::Workers, // 重拨共用引擎计算上限
+    retry: bool,           // 仅初次允许协商回退
+    config: Config,        // 本端与预期对端身份
 
     address_hash: [u8; 20],
     budget: Bandwidth, // 共享控制预算
@@ -163,8 +157,6 @@ impl Connector {
 
         Ok(Self {
             adaptive: None,
-            punch: None,
-            utp: None,
             workers: mse::Workers(h.crypto.clone()),
             retry: !incoming && config.encryption.policy == mse::Policy::Allowed,
             address_hash: identity.wire_hash(),
@@ -177,12 +169,8 @@ impl Connector {
         self.adaptive = t;
         self
     }
-    pub(super) fn via(mut self, endpoint: Option<&UtpEndpoint>) -> Self {
-        self.utp = endpoint.cloned();
-        self
-    }
 }
-// 只在建立传输时识别可协调的网络故障。握手和正文期间同名的 I/O 错误不能触发打洞。
+// 仅将 TCP 拨号阶段的错误归为连接失败。
 fn dial_error(error: io::Error) -> BtError {
     use io::ErrorKind;
     match error.kind() {
@@ -208,31 +196,17 @@ impl Protocol for Connector {
     fn registration(&self) -> Registration {
         Registration::Bt
     }
-    fn coordinated(&self) -> bool {
-        self.punch.is_some()
-    }
     fn attempt_budget(&self) -> Option<std::time::Duration> {
         use super::adaptive::Operation;
         self.adaptive
             .map(|t| t.budget(Operation::Connect) + t.budget(Operation::Handshake))
     }
-    fn path(&self) -> Path {
-        if self.utp.is_some() {
-            Path::Utp
-        } else {
-            Path::Tcp
-        }
-    }
     async fn dial(&self, address: SocketAddr) -> Result<Stream> {
-        // 驱动启动前已扣除实际拨号名额。现在可解除对本任务其他新请求的让位要求。
-        if let Some(activity) = &self.punch {
-            activity.dialing();
-        }
         let map_error = |e: io::Error| {
             if e.kind() == io::ErrorKind::PermissionDenied {
                 super::bt_log!(
                     "peer.policy stage=dial reason=permission path={:?} ipv6={}",
-                    self.path(),
+                    Path::Tcp,
                     address.is_ipv6()
                 );
             }
@@ -241,30 +215,14 @@ impl Protocol for Connector {
         let dial = self
             .adaptive
             .map(|t| t.budget(super::adaptive::Operation::Connect));
-        let stream = match &self.utp {
-            Some(ep) if self.punch.is_some() => ep.punch(address).map(Stream::Utp),
-            Some(ep) => ep.outgoing(address).map(Stream::Utp),
-            // 只限制 TCP 建连，给同一会话的 µTP 回退留出时间。握手和正文仍使用原期限。
-            None => tokio::time::timeout(
-                dial.unwrap_or(std::time::Duration::from_secs(5)),
-                TcpStream::connect(address),
-            )
-            .await
-            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
-            .map(Stream::Tcp),
-        }
+        let stream = tokio::time::timeout(
+            dial.unwrap_or(std::time::Duration::from_secs(5)),
+            TcpStream::connect(address),
+        )
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
         .map_err(map_error)?;
-        // µTP 创建字节流时还未收到 SYN 的响应。等它就绪后才进入 BT 握手阶段。
-        if let Some(limit) = dial
-            && self.utp.is_some()
-        {
-            tokio::time::timeout(limit, stream.start())
-                .await
-                .map_err(|_| dial_error(io::ErrorKind::TimedOut.into()))?
-                .map_err(map_error)?;
-        } else {
-            stream.start().await.map_err(map_error)?;
-        }
+        stream.set_nodelay(true).map_err(map_error)?;
         Ok(stream)
     }
     type Error = BtError;
@@ -305,11 +263,8 @@ impl Protocol for Connector {
         until: Instant,
     ) -> Result<Self::Data> {
         if incoming {
-            stream.start().await?;
+            stream.set_nodelay(true)?;
         }
-        // 交叉 SYN 可能让本端变成应答方，只改变握手方向，不扩大原候选授权。
-        let incoming =
-            incoming || self.punch.is_some() && stream.utp().is_some_and(|s| s.accepted_syn());
         // 首次握手预留重试时间。策略拒绝、身份错误、无效协商字段都不能触发回落。
         let now = Instant::now();
         let end = if self.retry && self.adaptive.is_none() {
@@ -417,10 +372,9 @@ impl Connector {
     }
 }
 
-pub(super) enum Route<'a> {
-    Dial(SocketAddr, Option<&'a UtpEndpoint>),
-    Punch(SocketAddr, &'a UtpEndpoint, &'a super::pex::Invitation),
-    Incoming(Stream, Option<&'a UtpEndpoint>),
+pub(super) enum Route {
+    Dial(SocketAddr),
+    Incoming(Stream),
 }
 impl Task {
     /// 使用任务确定的网络地址建立连接。
@@ -434,7 +388,7 @@ impl Task {
         if self.torrent().is_private() {
             return Err(BtError::Unsupported);
         }
-        self.drive(Route::Dial(address, None), config, deadline, None)
+        self.drive(Route::Dial(address), config, deadline, None)
             .await
     }
 
@@ -444,74 +398,14 @@ impl Task {
         if self.torrent().is_private() {
             return Err(BtError::Unsupported);
         }
-        self.drive(
-            Route::Incoming(Stream::Tcp(stream), None),
-            config,
-            deadline,
-            None,
-        )
-        .await
-    }
-
-    /// 从本引擎已绑定的 µTP 端口连接公开种子的指定地址。不会自动尝试 TCP。
-    pub async fn connect_utp(
-        &self,
-        endpoint: &UtpEndpoint,
-        address: SocketAddr,
-
-        config: Config,
-        deadline: Instant,
-    ) -> Result<()> {
-        if self.torrent().is_private() {
-            return Err(BtError::Unsupported);
-        }
-        self.drive(Route::Dial(address, Some(endpoint)), config, deadline, None)
+        self.drive(Route::Incoming(stream), config, deadline, None)
             .await
-    }
-
-    /// 等待一条 µTP 入站连接。入口归本次调用独占一个 SYN，随后按当前任务执行完整握手。
-    /// 仅适用于公开种子，暂停、删除、换网或截止时间到达时停止等待。
-    pub async fn accept_utp(
-        &self,
-        endpoint: &UtpEndpoint,
-        config: Config,
-        deadline: Instant,
-    ) -> Result<()> {
-        if self.torrent().is_private() {
-            return Err(BtError::Unsupported);
-        }
-        endpoint.check(&self.h.network())?;
-        let stream = tokio::select! {
-            biased;
-            result=self.revoked()=>return result,
-            stream=endpoint.incoming(deadline)=>stream?,
-        };
-        self.drive(
-            Route::Incoming(Stream::Utp(stream), Some(endpoint)),
-            config,
-            deadline,
-            None,
-        )
-        .await
-    }
-
-    // 等待 SYN 以及正常关闭时没有可依赖的下载租约，单独监听管理命令。
-    pub(super) async fn revoked(&self) -> Result<()> {
-        let mut changes = self.h.network().changes();
-        loop {
-            changes.borrow_and_update();
-            let view = self.h.snapshot(self.id).await?;
-            if view.paused_or_deleting() {
-                return Err(BtError::Cancelled);
-            }
-            changes.changed().await.map_err(|_| BtError::Cancelled)?;
-        }
     }
 
     pub(super) async fn drive(
         &self,
 
-        route: Route<'_>,
+        route: Route,
         config: Config,
         deadline: Instant,
         mut origin: Option<super::discovery::Origin<'_>>,
@@ -519,31 +413,18 @@ impl Task {
         if deadline <= Instant::now() {
             return Err(BtError::Timeout);
         }
-        let punch = if let Route::Punch(_, _, ticket) = &route {
-            Some(*ticket)
-        } else {
-            None
+        let (address, stream) = match route {
+            Route::Dial(address) => (address, None),
+            Route::Incoming(stream) => (stream.peer_addr()?, Some(stream)),
         };
-        let (address, stream, utp) = match route {
-            Route::Punch(address, ep, _) => (address, None, Some(ep)),
-            Route::Dial(address, utp) => (address, None, utp),
-            Route::Incoming(stream, utp) => (stream.peer_addr()?, Some(stream), utp),
-        };
-        if let Some(ep) = utp {
-            ep.check(&self.h.network())?;
-        }
         let epoch = origin
             .as_ref()
             .map_or_else(|| self.h.network().epoch(), |peer| peer.epoch);
         let mut protocol =
-            Connector::new(&self.h, self.torrent().identity(), config, stream.is_some())?.via(utp);
+            Connector::new(&self.h, self.torrent().identity(), config, stream.is_some())?;
         let activity = origin.as_ref().and_then(|o| o.activity.clone());
         if self.h.network().task_scoped() {
             protocol = protocol.timing(activity.as_ref().map(|a| *a.peer.timing.lock().unwrap()));
-        }
-        if punch.is_some() {
-            protocol.punch = Some(activity.clone().ok_or(BtError::Cancelled)?);
-            protocol.retry = false;
         }
         let managed = activity.is_some();
         let transfer = async {
@@ -579,21 +460,12 @@ impl Task {
                 tokio::select! {
                     biased;
                     _=auth.withdrawn()=>return Err(BtError::Cancelled),
-                    _=async{if let Some(ticket)=punch{ ticket.valid.cancelled().await; }},if punch.is_some()=>return Err(BtError::Cancelled),
                     result=opening=>result?,
                 }
             } else {
                 opening.await?
             };
-            if let Some(ticket) = punch {
-                super::bt_log!(
-                    "punch.connected task={} round={} via={:?} conn={:?}",
-                    self.id.1,
-                    ticket.round,
-                    ticket.via,
-                    link.main.connection()
-                );
-            } else if let Some(auth) = origin.as_ref() {
+            if let Some(auth) = origin.as_ref() {
                 super::bt_log!(
                     "peer.direct task={} conn={:?} sources={:?}",
                     self.id.1,
@@ -627,13 +499,11 @@ impl Task {
             }
         };
         if !managed {
-            return super::utp::run_until(utp, deadline, transfer).await;
+            return timeout_at(deadline, transfer)
+                .await
+                .map_err(|_| BtError::Timeout)?;
         }
-        if let Some(ep) = utp {
-            tokio::select! {biased; _=ep.cancelled()=>Err(BtError::Cancelled), result=transfer=>result}
-        } else {
-            transfer.await
-        }
+        transfer.await
     }
 }
 
@@ -664,10 +534,7 @@ pub(crate) async fn accept_shared(
     if targets.is_empty() {
         return Err(BtError::Handshake);
     }
-    let path = match &stream {
-        Stream::Tcp(_) => Path::Tcp,
-        Stream::Utp(_) => Path::Utp,
-    };
+    let path = Path::Tcp;
     let until = admission
         .permit
         .deadline()
@@ -675,7 +542,7 @@ pub(crate) async fn accept_shared(
     let cancel = admission.permit.cancellation();
 
     let opening = async {
-        stream.start().await?;
+        stream.set_nodelay(true)?;
         let budget = h.bandwidth();
         let workers = mse::Workers(h.crypto.clone());
         let mut channel = mse::Channel::new(&mut stream, &budget, &workers);

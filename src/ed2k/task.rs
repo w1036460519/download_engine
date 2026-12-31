@@ -1,4 +1,4 @@
-//! 每个任务单独持有可信哈希集、整片所有权和来源提示。相同内容的不同链接互不授权。
+//! 每个任务单独持有可信哈希集、Block 领取记录和来源提示。相同内容的不同链接互不授权。
 use super::{
     Hash, IdentState, Link, PART_SIZE, Result,
     link::{File, MAX_SOURCES},
@@ -17,7 +17,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
+use tokio::sync::watch;
 
 /// 当前连接的远端下载阶段。排队期间只保留控制连接，不占下载名额。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +81,7 @@ struct FileState {
     parts: Option<Arc<[Hash]>>,
     done: Vec<bool>,
     // 只登记领过且未验完的片。Peer 离开后，下一位可继续填补空缺。
-    pieces: HashMap<usize, Arc<AsyncMutex<Piece>>>,
+    pieces: HashMap<usize, Piece>,
     peers: HashMap<Source, (PeerState, IdentState)>,
 }
 
@@ -343,7 +343,13 @@ impl Task {
             .copied()
             .unwrap_or(false)
     }
-    pub(super) fn claim(&self, remote: &[bool], cursor: &mut usize) -> Option<Part> {
+    pub(super) fn claim(
+        &self,
+        remote: &[bool],
+        cursor: &mut usize,
+        source: Source,
+        limit: u64,
+    ) -> Option<(Part, Range<u64>)> {
         let mut b = self.shared.state.lock().unwrap();
         let count = b.done.len().min(remote.len());
         for step in 0..count {
@@ -352,22 +358,25 @@ impl Task {
                 continue;
             }
             let expected = *b.parts.as_ref()?.get(i)?;
-            let entry = b
+            let span = self.file.span(i);
+            let piece = b
                 .pieces
                 .entry(i)
-                .or_insert_with(|| Arc::new(AsyncMutex::new(Piece::new(self.file.span(i)))));
-            // 持有任务锁时只尝试领取，不能等待另一个 Peer 写盘或校验。
-            let Ok(piece) = entry.clone().try_lock_owned() else {
+                .or_insert_with(|| Piece::new(span.clone()));
+            let Some(block) = piece.reserve(source, limit, span.end) else {
                 continue;
             };
             *cursor = (i + 1) % count;
-            return Some(Part {
-                revision: b.revision,
-                shared: self.shared.clone(),
-                index: i,
-                expected,
-                piece: Some(piece),
-            });
+            return Some((
+                Part {
+                    revision: b.revision,
+                    shared: self.shared.clone(),
+                    index: i,
+                    expected,
+                    source,
+                },
+                block,
+            ));
         }
         None
     }
@@ -441,21 +450,52 @@ impl Drop for Peer {
 /// 缺口按文件绝对偏移排列。只有完整写盘的区间才能从这里移除。
 pub(super) struct Piece {
     missing: Vec<Range<u64>>,
+    // 排序的在途区间。空区间只在校验期间独占整片。
+    held: Vec<(Source, Range<u64>)>,
+    repairing: bool,
 }
 
 impl Piece {
     fn new(span: Range<u64>) -> Self {
         Self {
             missing: std::iter::once(span).collect(),
+            held: Vec::new(),
+            repairing: false,
         }
     }
 
-    pub fn next(&self, after: u64, limit: u64) -> Option<Range<u64>> {
-        let gap = self.missing.iter().find(|r| r.end > after)?;
-        let start = gap.start.max(after);
-        Some(start..gap.end.min(start + limit))
+    fn reserve(&mut self, source: Source, limit: u64, end: u64) -> Option<Range<u64>> {
+        if self.full() {
+            if !self.held.is_empty() {
+                return None;
+            }
+            self.held.push((source, end..end));
+            return Some(end..end);
+        }
+        for gap in &self.missing {
+            let mut start = gap.start;
+            for (_, busy) in &self.held {
+                if busy.end <= start {
+                    continue;
+                }
+                if busy.start > start {
+                    break;
+                }
+                start = busy.end;
+            }
+            if start >= gap.end {
+                continue;
+            }
+            let pos = self.held.partition_point(|(_, r)| r.start < start);
+            let mut stop = gap.end.min(start.saturating_add(limit));
+            if let Some((_, next)) = self.held.get(pos) {
+                stop = stop.min(next.start);
+            }
+            self.held.insert(pos, (source, start..stop));
+            return Some(start..stop);
+        }
+        None
     }
-
     pub fn written(&mut self, range: Range<u64>) -> Result<()> {
         let i = self.missing.partition_point(|gap| gap.end <= range.start);
         let gap = self.missing.get(i).ok_or(super::Ed2kError::Wire)?.clone();
@@ -490,38 +530,75 @@ impl Piece {
         }
         ranges
     }
-
-    pub fn retry(&mut self, inherited: Vec<Range<u64>>, span: Range<u64>) -> bool {
-        if inherited.is_empty() {
-            *self = Self::new(span);
-            return false;
-        }
-        self.missing = inherited;
-        true
-    }
 }
 
+// 凭证随窗口进入磁盘作业。会话退出时，仍在写入的区间要等作业退出才会归还。
 pub(super) struct Part {
     revision: u64,
     pub index: usize,
     pub expected: Hash,
     shared: Arc<Registered<Shared>>,
-    piece: Option<OwnedMutexGuard<Piece>>,
-}
-
-impl std::ops::Deref for Part {
-    type Target = Piece;
-    fn deref(&self) -> &Piece {
-        self.piece.as_deref().unwrap()
-    }
-}
-impl std::ops::DerefMut for Part {
-    fn deref_mut(&mut self) -> &mut Piece {
-        self.piece.as_deref_mut().unwrap()
-    }
+    source: Source,
 }
 
 impl Part {
+    fn update<T>(&self, f: impl FnOnce(&mut Piece) -> Result<T>) -> Result<T> {
+        let mut state = self.shared.state.lock().unwrap();
+        if state.revision != self.revision {
+            return Err(super::Ed2kError::Cancelled);
+        }
+        let piece = state
+            .pieces
+            .get_mut(&self.index)
+            .ok_or(super::Ed2kError::Cancelled)?;
+        f(piece)
+    }
+
+    pub fn inherited(&self, span: Range<u64>) -> Result<Vec<Range<u64>>> {
+        self.update(|p| {
+            Ok(if p.repairing {
+                Vec::new()
+            } else {
+                p.inherited(span)
+            })
+        })
+    }
+    pub fn reserve(&self, limit: u64, end: u64) -> Result<Option<Range<u64>>> {
+        self.update(|p| Ok(p.reserve(self.source, limit, end)))
+    }
+
+    pub fn written(&self, range: Range<u64>) -> Result<bool> {
+        self.update(|p| {
+            let pos = p
+                .held
+                .iter()
+                .position(|(who, r)| *who == self.source && *r == range)
+                .ok_or(super::Ed2kError::Wire)?;
+            p.written(range.clone())?;
+            if p.full() {
+                p.held[pos].1 = range.end..range.end;
+                return Ok(true);
+            }
+            p.held.remove(pos);
+            Ok(false)
+        })
+    }
+    pub fn retry(&self, inherited: Vec<Range<u64>>, span: Range<u64>) -> Result<bool> {
+        self.update(|p| {
+            if !p.full() || p.held.len() != 1 || p.held[0].0 != self.source {
+                return Err(super::Ed2kError::Cancelled);
+            }
+            if inherited.is_empty() || p.repairing {
+                *p = Piece::new(span);
+                return Ok(false);
+            }
+            p.held.clear();
+            p.missing = inherited;
+            p.repairing = true;
+            Ok(true)
+        })
+    }
+
     pub fn verified(&self) -> bool {
         let mut b = self.shared.state.lock().unwrap();
         if b.revision != self.revision {
@@ -534,8 +611,10 @@ impl Part {
 }
 impl Drop for Part {
     fn drop(&mut self) {
-        // 写盘作业也持有 Part，最后一个引用释放后再通知等待中的 Peer。
-        drop(self.piece.take());
+        let _ = self.update(|p| {
+            p.held.retain(|(who, _)| *who != self.source);
+            Ok(())
+        });
         self.shared.changed.send_replace(());
     }
 }

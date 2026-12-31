@@ -9,6 +9,13 @@ use super::{
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::collections::VecDeque;
+use tokio::time::{Instant, sleep_until};
+
+struct Deferred {
+    at: Instant,
+    index: usize,
+    reason: HttpError,
+}
 
 type Lane = (ChannelLease, Wire);
 type First = (Lane, Framing);
@@ -53,6 +60,7 @@ impl<'a> Plan<'a> {
         index: usize,
         piece: HttpPiece,
         first: Option<First>,
+        failures: u8,
     ) -> Result<Reply> {
         let span = piece.remaining();
         let (channel, mut wire, framing) = match first {
@@ -60,7 +68,10 @@ impl<'a> Plan<'a> {
             None => {
                 wait_enabled(&self.job.h.bandwidth(), &owner.run).await?;
                 self.client.check_target(self.url)?;
-                let (channel, wire) = self.client.open(self.job, self.url, self.epoch).await?;
+                let (channel, wire) = self
+                    .client
+                    .open(self.job, self.url, self.epoch, failures)
+                    .await?;
                 (channel, wire, None)
             }
         };
@@ -170,7 +181,7 @@ impl<'a> Plan<'a> {
                 next: 0,
                 written: 0,
             };
-            self.fetch(&lease, 0, probe, first.take()).await?;
+            self.fetch(&lease, 0, probe, first.take(), 0).await?;
             layout.pieces[0].next = end;
         }
         match self.pipeline(&lease, layout, first).await? {
@@ -200,6 +211,8 @@ impl<'a> Plan<'a> {
         layout: HttpLayout,
         mut first: Option<First>,
     ) -> Result<Reply> {
+        let mut failures = vec![0u8; layout.pieces.len()];
+        let mut delayed: Vec<Deferred> = Vec::new();
         let mut queue: VecDeque<_> = layout
             .pieces
             .into_iter()
@@ -215,16 +228,47 @@ impl<'a> Plan<'a> {
                     break;
                 };
                 let response = first.take();
+                let count = failures[index];
                 pending.push(async move {
                     (
                         index,
                         piece,
-                        self.fetch(lease, index, piece, response).await,
+                        self.fetch(lease, index, piece, response, count).await,
                     )
                 });
             }
-            let Some((index, piece, result)) = pending.next().await else {
-                return error.map_or(Ok(Reply::Done), Err);
+            // 所有分片都在等待时，由任务层释放下载名额并统一重试。
+            if pending.is_empty() {
+                return error
+                    .or_else(|| delayed.first().map(|d| d.reason))
+                    .map_or(Ok(Reply::Done), Err);
+            }
+            let due = delayed
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, d)| d.at)
+                .map(|(i, d)| (i, d.at));
+            let (index, piece, result) = tokio::select! {
+                Some(completed) = pending.next() => completed,
+                Some(i) = async {
+                    let (i, at) = due?;
+                    sleep_until(at).await;
+                    Some(i)
+                }, if !constrained && due.is_some() && pending.len() < self.client.parallelism.get() => {
+                    let retry = delayed.swap_remove(i);
+                    let index = retry.index;
+                    // 游标在收包失败后已经独立同步。末帧尚未确认时，交还任务重建布局。
+                    let pieces = self.job.h.http_pieces(self.job.id).await?;
+                    let piece = pieces.get(index).copied().ok_or(crate::Error::Stale)?;
+                    let cooling = matches!(retry.reason,HttpError::Network(NetworkError::RetryAt(_)));
+                    if piece.written != piece.next || (!cooling && !self.job.attempt.charge()) {
+                        error.get_or_insert(retry.reason);
+                        continue;
+                    }
+                    if !cooling { failures[index] = failures[index].saturating_add(1); }
+                    queue.push_back((index, piece));
+                    continue;
+                }
             };
             constrained = false;
             match result {
@@ -256,7 +300,15 @@ impl<'a> Plan<'a> {
                     if matches!(e, HttpError::RetryAfter { .. }) {
                         return Err(e);
                     }
-                    error.get_or_insert(e);
+                    if let Some(at) = self.job.attempt.retry_at(e, failures[index]) {
+                        delayed.push(Deferred {
+                            index,
+                            at,
+                            reason: e,
+                        });
+                    } else {
+                        error.get_or_insert(e);
+                    }
                 }
             }
         }

@@ -16,6 +16,7 @@ mod session;
 mod sources;
 mod sx;
 mod task;
+pub(crate) mod timing;
 mod upload;
 mod wire;
 

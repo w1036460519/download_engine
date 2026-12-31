@@ -28,7 +28,6 @@ pub(in crate::bt) struct Channel {
 impl Drop for Channel {
     fn drop(&mut self) {
         let mut book = self.core.book.lock().unwrap();
-        book.punch.remove(self.id);
         book.live.remove(&self.id);
         book.peer_changed = true;
         if self.core.batches.is_none() {
@@ -61,7 +60,6 @@ impl Channel {
                 extension: None,
                 reset: false,
                 encrypted: false,
-                utp: socket.utp().is_some(),
             },
         )
     }
@@ -86,7 +84,6 @@ impl Channel {
                 extension: None,
                 reset: false,
                 encrypted: false,
-                utp: false,
             },
         )
     }
@@ -120,24 +117,18 @@ impl Channel {
             return;
         }
         let mut book = self.core.book.lock().unwrap();
-        let changed = book.punch.negotiate(self.id, ext.holepunch);
         let Some(contact) = book.live.get_mut(&self.id) else {
             return;
         };
         let disabled = contact.extension.is_some() && ext.pex.is_none();
-        if !changed
-            && (contact.extension, contact.port, contact.encrypted)
-                == (ext.pex, ext.port, ext.encrypted)
+        if (contact.extension, contact.port, contact.encrypted)
+            == (ext.pex, ext.port, ext.encrypted)
         {
             return;
         }
-        let previous = contact.observed();
         contact.extension = ext.pex;
         contact.port = ext.port;
         contact.encrypted = ext.encrypted;
-        // 入站 TCP 使用 p。出站 TCP 和 µTP 仍使用已连接的真实端点，
-        // 对端补充监听端口不能撤销这种情况下仍有效的 CONNECT。
-        let moved = previous != contact.observed();
         if disabled {
             contact.reset = true;
             if self.core.batches.is_none() {
@@ -145,9 +136,6 @@ impl Channel {
             }
         }
         book.peer_changed = true;
-        if moved {
-            book.punch.endpoint_changed(self.id);
-        }
         drop(book);
         self.core.topology.send_replace(());
         self.core.changed.send_replace(());

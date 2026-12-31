@@ -421,3 +421,52 @@ async fn retry_after_overrides_a_broken_piece_and_releases_other_requests() {
     );
     f.close().await;
 }
+
+#[tokio::test]
+async fn runtime_retries_the_failed_range_while_another_range_is_still_running() {
+    use download_kernel::runtime::{HttpState, Runtime};
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = runtime::settings();
+    cfg.controller.windows.bytes = 384 * 1024;
+    cfg.controller.windows.disk_high = MIB;
+    cfg.controller.windows.disk_low = MIB / 2;
+    cfg.http = Client::new(HttpConfig {
+        block_size: WINDOW.try_into().unwrap(),
+        ..config()
+    })
+    .unwrap()
+    .with_parallelism(2.try_into().unwrap());
+    let app = Runtime::open_task_scoped(cfg, dir.path()).await.unwrap();
+    let (listener, addr) = listen().await;
+    let path = dir.path().join("out");
+    let mut task = app
+        .add_http(&format!("http://{addr}/file"), path.clone(), DISK, false)
+        .await
+        .unwrap();
+    let next = async |probe| {
+        let (span, socket) = ranges::read_range(&listener, probe).await;
+        Request {
+            span,
+            socket,
+            total: 2 * MIB,
+        }
+    };
+    next(true).await.finish().await;
+    let (a, b) = (next(false).await, next(false).await);
+    let (slow, mut broken) = if a.span.start == MIB { (b, a) } else { (a, b) };
+    broken.send_prefix(8192).await;
+    drop(broken);
+    let retry = timeout(TIME, next(false)).await.unwrap();
+    assert_eq!(retry.span, MIB + 8192..2 * MIB);
+    retry.finish().await;
+    slow.finish().await;
+    timeout(TIME, task.wait_for(|s| *s == HttpState::Completed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read(path).unwrap(),
+        [vec![b'a'; MIB], vec![b'b'; MIB]].concat()
+    );
+    app.shutdown().await.unwrap();
+}

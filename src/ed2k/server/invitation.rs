@@ -237,7 +237,7 @@ impl CallbackOffer<'_> {
         };
         timeout_at(
             deadline,
-            task.run_peer(config, deadline, connection, epoch, None),
+            task.run_peer(config, deadline.into(), connection, epoch, None),
         )
         .await
         .map_err(|_| Ed2kError::Timeout)?

@@ -1,4 +1,4 @@
-//! 路径有各自的授权、限期和退避，来源额度只认同任务、同版本、同端点的候选。
+//! TCP 来源按任务和地址去重，独立授权分别计费。
 use super::*;
 use Registration::{Bt, Standard};
 
@@ -49,16 +49,18 @@ async fn route_cooldown_is_fixed_and_builtin_bt_never_exceeds_the_first_retry_st
 }
 
 #[tokio::test(start_paused = true)]
-async fn shares_only_quota_not_route_authority_or_retry_deadlines() {
+async fn tcp_registration_deduplicates_only_within_the_same_task_and_scope() {
     let net = fixture::isolated(1, 3, TIME);
     let add = |spec, kind| net.register(A, Protocol::Bt, spec, false, kind);
     let tcp = spec(&net, Path::Tcp, 0);
-    let direct = spec(&net, Path::Utp, 2);
-    let punch = spec(&net, Path::Utp, 6);
     let a = add(tcp.clone(), Bt).unwrap();
     assert_eq!(add(tcp.clone(), Bt), Ok(a));
     assert_eq!(add(tcp.clone(), Standard), Err(NetworkError::Capacity));
 
+    assert_eq!(
+        add(spec(&net, Path::Tcp, 1), Bt),
+        Err(NetworkError::Capacity)
+    );
     let mut other = tcp.clone();
     other.routes[0].address.set_port(6882);
     assert_eq!(add(other, Bt), Err(NetworkError::Capacity));
@@ -69,23 +71,6 @@ async fn shares_only_quota_not_route_authority_or_retry_deadlines() {
     };
     assert_eq!(add(foreign, Bt), Err(NetworkError::Capacity));
 
-    let b = add(direct.clone(), Bt).unwrap();
-    let c = add(punch.clone(), Bt).unwrap();
-    assert_eq!(net.sources(A), [a, b, c]);
-    assert_eq!(a.peer(), b.peer());
-    assert_eq!(a.peer(), c.peer());
-    assert_eq!(net.usage().sources, 1);
-    {
-        let mut s = net.inner.lock().unwrap();
-        let f = s.sources.get_mut(&b).unwrap();
-        f.fail(direct.routes[0], TIME);
-        assert_eq!(f.cooldowns.len(), 1);
-        for (source, expected) in [(a, tcp.routes[0]), (c, punch.routes[0])] {
-            let grant = s.sources.get(&source).unwrap();
-            assert!(grant.cooldowns.is_empty());
-            assert!(grant.spec.routes.as_slice() == [expected]);
-        }
-    }
     // 另一任务的完全相同地址不能推断为可信的跨任务身份。
     let other = net
         .register(B, Protocol::Bt, tcp.clone(), false, Bt)
@@ -94,12 +79,10 @@ async fn shares_only_quota_not_route_authority_or_retry_deadlines() {
     assert_eq!(net.usage().sources, 2);
     net.suspend(a.peer().unwrap(), Instant::now() + TIME)
         .unwrap();
-    for source in [a, b, c] {
-        assert!(matches!(
-            net.claim(source, Direction::Download, None),
-            Err(NetworkError::RetryAt(_))
-        ));
-    }
+    assert!(matches!(
+        net.claim(a, Direction::Download, None),
+        Err(NetworkError::RetryAt(_))
+    ));
     drop(net.claim(other, Direction::Download, None).unwrap());
     net.network_changed().unwrap();
     assert_eq!(net.usage().sources, 0);
@@ -108,27 +91,17 @@ async fn shares_only_quota_not_route_authority_or_retry_deadlines() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn temporary_grant_and_held_expired_route_release_one_candidate_once() {
+async fn held_expired_route_releases_capacity_on_drop() {
     let net = fixture::isolated(1, 2, TIME);
     let add = |spec, kind| net.register(A, Protocol::Bt, spec, false, kind);
     let a = add(spec(&net, Path::Tcp, 0), Bt).unwrap();
-    let b = add(spec(&net, Path::Utp, 2), Bt).unwrap();
-    assert_eq!(
-        add(spec(&net, Path::Utp, 6), Bt),
-        Err(NetworkError::Capacity)
-    );
-    let held = net.claim(b, Direction::Download, None).unwrap();
+    let held = net.claim(a, Direction::Download, None).unwrap();
     tokio::time::advance(TIME).await;
-    assert_eq!(net.sources(A), [b]);
-    assert!(net.stats(a).is_none());
+    assert_eq!(net.sources(A), [a]);
     assert_eq!(
-        net.claim(b, Direction::Download, None).err(),
+        net.claim(a, Direction::Download, None).err(),
         Some(NetworkError::Stale)
     );
-    let c = add(spec(&net, Path::Utp, 6), Bt).unwrap();
-    assert_eq!(net.usage().sources, 1);
-    net.retire_incoming(c);
-    assert!(net.stats(c).is_none());
     assert_eq!(
         add(spec(&net, Path::Tcp, 0), Standard),
         Err(NetworkError::Capacity)

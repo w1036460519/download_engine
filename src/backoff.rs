@@ -4,7 +4,6 @@ use std::time::Duration;
 pub(crate) const BT_TRANSPORT: Linear = Linear::seconds(10, 1800);
 pub(crate) const TRACKER: Linear = Linear::seconds(30, 1800);
 pub(crate) const DHT_LOOKUP: Linear = Linear::seconds(15, 300);
-pub(crate) const ED2K_SERVER: Linear = Linear::seconds(15, 300);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Linear {
@@ -41,7 +40,6 @@ mod tests {
             (BT_TRANSPORT, 10, 1800),
             (TRACKER, 30, 1800),
             (DHT_LOOKUP, 15, 300),
-            (ED2K_SERVER, 15, 300),
         ] {
             let mut failures = 0;
             assert_eq!(policy.delay(failures), Duration::ZERO);

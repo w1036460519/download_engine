@@ -111,7 +111,7 @@ async fn exercise(change: Change) -> Result<()> {
         peer.write_all(&data).await.unwrap();
     };
     let receive = async {
-        let mut socket = crate::network::direct::Stream::Tcp(socket);
+        let mut socket = socket;
         let mut channel = Channel::new(&mut socket, &budget, &workers);
         let got = channel
             .exchange(&hello, true, [Some(hash), None], Encryption::default())

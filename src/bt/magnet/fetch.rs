@@ -6,7 +6,7 @@ use crate::{
     bt::{
         BLOCK,
         BtError::{self, MetadataRejected, Wire},
-        Config, Result, UtpEndpoint, bt_log,
+        Config, Result, bt_log,
         connect::{Connector, Link},
         extension::{self, Extensions, Message},
         merkle::Hash,
@@ -28,9 +28,8 @@ use tokio::{
 struct Destination<'a> {
     adaptive: Option<crate::bt::adaptive::PeerTiming>,
     status: Option<&'a Arc<crate::network::PeerStatus>>,
-    address: SocketAddr,          // 原始候选地址
-    epoch: u64,                   // 重拨不可跨越网络版本
-    utp: Option<&'a UtpEndpoint>, // 片层补取也使用相同传输
+    address: SocketAddr, // 原始候选地址
+    epoch: u64,          // 重拨不可跨越网络版本
 }
 
 #[derive(Clone, Copy)]
@@ -73,12 +72,11 @@ struct Peer {
     remote_id: [u8; 20],
     conn: u32,
     mode: crate::bt::mse::Mode,
-    utp: Option<crate::network::utp::Stream>, // 在退出前确认已发出的字节
-    reader: Reader,                           // 控制帧与 MSE 解密状态共用原有会话编解码器
-    writer: Writer,                           // 与正文连接共用控制预算
-    extensions: Extensions,                   // 按本次连接而非任务分配编号
-    link: Link,                               // 持有通道直到所有解析工作完成
-    config: Config,                           // 仅本次会话有效的超时及握手选项
+    reader: Reader,         // 控制帧与 MSE 解密状态共用原有会话编解码器
+    writer: Writer,         // 与正文连接共用控制预算
+    extensions: Extensions, // 按本次连接而非任务分配编号
+    link: Link,             // 持有通道直到所有解析工作完成
+    config: Config,         // 仅本次会话有效的超时及握手选项
 }
 
 enum SharedResult<'a> {
@@ -138,17 +136,6 @@ impl Peer {
                 remote_id: self.remote_id,
             },
         ))
-    }
-
-    async fn finish(&self) -> Result<()> {
-        if let Some(s) = &self.utp {
-            tokio::select! {
-                biased;
-                _=self.link.main.cancelled()=>return Err(BtError::Cancelled),
-                res=timeout(self.config.idle_timeout,s.close())=>res.map_err(|_|BtError::Timeout)??,
-            }
-        }
-        Ok(())
     }
 
     async fn send(&self, bytes: &[u8]) -> Result<()> {
@@ -376,9 +363,8 @@ impl Peer {
 
 impl MagnetTask {
     async fn open(&self, dest: Destination<'_>, config: Config, deadline: Instant) -> Result<Peer> {
-        let connector = Connector::new(&self.h, self.magnet.identity, config, false)?
-            .via(dest.utp)
-            .timing(dest.adaptive);
+        let connector =
+            Connector::new(&self.h, self.magnet.identity, config, false)?.timing(dest.adaptive);
         let target = Target {
             address: dest.address,
             stream: None,
@@ -403,13 +389,12 @@ impl MagnetTask {
             return Err(MetadataRejected);
         }
 
-        let utp = socket.utp();
         if let Some(status) = dest.status {
             link.main
                 .register_bt(config.peer_id, negotiated.peer_id, 0, status.clone())?;
             status.running(crate::network::PeerOperation::Metadata);
         }
-        let conn = crate::bt::diagnostics::connected(self.id, &negotiated, utp.is_some(), true);
+        let conn = crate::bt::diagnostics::connected(self.id, &negotiated, true);
         let remote_id = negotiated.peer_id;
         let mode = negotiated.mode;
         let local = socket.local_addr().ok();
@@ -435,7 +420,6 @@ impl MagnetTask {
             conn,
             remote_id,
             mode,
-            utp,
             reader,
             writer,
             link,
@@ -453,38 +437,10 @@ impl MagnetTask {
         config: Config,
         deadline: Instant,
     ) -> Result<Metadata> {
-        self.fetch_at(
-            address,
-            config,
-            deadline,
-            self.h.network().epoch(),
-            None,
-            None,
-        )
-        .await
+        self.fetch_at(address, config, deadline, self.h.network().epoch(), None)
+            .await
     }
 
-    /// 通过授权的 µTP 地址获取完整元数据。
-    pub async fn fetch_utp(
-        &self,
-        endpoint: &UtpEndpoint,
-        address: SocketAddr,
-
-        config: Config,
-        deadline: Instant,
-    ) -> Result<Metadata> {
-        self.fetch_at(
-            address,
-            config,
-            deadline,
-            self.h.network().epoch(),
-            Some(endpoint),
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::bt) async fn fetch_at(
         &self,
         address: SocketAddr,
@@ -492,7 +448,6 @@ impl MagnetTask {
         config: Config,
         deadline: Instant,
         epoch: u64,
-        utp: Option<&UtpEndpoint>,
         activity: Option<&Arc<crate::bt::discovery::Activity>>,
     ) -> Result<Metadata> {
         let status = activity.map(|a| &a.state);
@@ -503,11 +458,7 @@ impl MagnetTask {
             status,
             address,
             epoch,
-            utp,
         };
-        if let Some(ep) = utp {
-            ep.check(&self.h.network())?;
-        }
         if deadline <= Instant::now() {
             return Err(BtError::Timeout);
         }
@@ -525,11 +476,7 @@ impl MagnetTask {
             if let Some(a) = activity {
                 a.peer.timing.lock().unwrap().connected();
             }
-            bt_log!(
-                "metadata.handshake task={} utp={}",
-                self.id.1,
-                utp.is_some()
-            );
+            bt_log!("metadata.handshake task={}", self.id.1);
             let channel = peer.link.main.clone();
             let magnet = Arc::clone(&self.magnet);
             let mut winner = None;
@@ -543,9 +490,7 @@ impl MagnetTask {
                 match result {
                     SharedResult::Commit(v, g) => winner = Some((v, g)),
                     SharedResult::Handoff(count) => {
-                        if utp.is_none()
-                            && let Some(h) = peer.handoff(dest, count, self.id, magnet.identity)
-                        {
+                        if let Some(h) = peer.handoff(dest, count, self.id, magnet.identity) {
                             pool.retain(h)
                         }
                         return Err(BtError::Cancelled);
@@ -572,12 +517,11 @@ impl MagnetTask {
                 _ = channel.cancelled()=>Err(BtError::Cancelled),
                 result = async {
                     peer.layers(&mut plan).await?;
-                    peer.finish().await?;
                     let mut metadata = tokio::task::spawn_blocking(move || {
                         let _permit=permit;
                         plan.finish(&magnet)
                     }).await.map_err(|_|BtError::Cancelled)??;
-                    if status.is_some() && utp.is_none() && !metadata.torrent().is_private() {
+                    if status.is_some() && !metadata.torrent().is_private() {
                         let count = metadata.torrent().hashes.len();
                         metadata.handoff.extend(peer.handoff(dest,count,self.id,metadata.torrent().identity()));
                     }
@@ -585,6 +529,8 @@ impl MagnetTask {
                 }=>result,
             }
         };
-        crate::bt::utp::run_until(utp, deadline, transfer).await
+        tokio::time::timeout_at(deadline, transfer)
+            .await
+            .map_err(|_| BtError::Timeout)?
     }
 }

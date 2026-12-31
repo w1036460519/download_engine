@@ -33,7 +33,7 @@ python3 scripts/coverage.py --include-ignored
 
 | 按 Cargo 测试目标分组 | 原有 | 当前 | 主要新增内容 |
 | --- | ---: | ---: | --- |
-| 模块内单元测试 | 44 | 50 | [µTP](../src/network/utp/tests.rs) 的乱序 FIN、重传耗尽、丢包和时延窗口，[HTTP 退避](../src/runtime/retry.rs) 的计数上限和本地撤销 |
+| 模块内单元测试 | 44 | 50 | 历史 µTP 测试 的乱序 FIN、重传耗尽、丢包和时延窗口，[HTTP 退避](../src/runtime/http/retry.rs) 的计数上限和本地撤销 |
 | 带宽 | 10 | 15 | [并发预留、短写、越界回报、取消等待者和跨协议额度竞争](../tests/bandwidth/settlement.rs) |
 | BT | 147 | 156 | [私有标志、混合种子路径和填充](../tests/bt/hybrid/boundaries.rs)、[DHT 失败应答](../tests/bt/dht/wire/rejected.rs)、[私有 Tracker 信息脱敏](../tests/bt/tracker.rs) |
 | 控制器 | 14 | 18 | [暂停后等待者退出、跨实例许可、删除期间阻塞的 I/O、关闭时排队的上下行](../tests/controller/withdrawal.rs) |
@@ -71,4 +71,4 @@ HTTP/1.1 分块响应先发送 `abc`，再在尾部添加 `Content-Encoding: gzi
 
 总计仍有 1,360 行可执行代码未覆盖。表中按模块列举主要项目，总数另包含公共模型、任务和传输窗口等文件。重点改善的文件包括 [ED2K 能力协商](../src/ed2k/hello.rs) 82.05% → 97.80%、[Kad 来源解码](../src/ed2k/kad/wire/source.rs) 84.32% → 98.38% 和当时的文件发布与恢复模块 `src/storage/manifest.rs` 86.73% → 90.48%。
 
-后续优先补 [µTP 端点](../src/network/utp/mod.rs)和 [BT DHT 请求](../src/bt/dht/rpc.rs)的异常退出、[BT 运行时](../src/runtime/bittorrent/driver.rs)并发撤销、磁盘真实短写及满盘恢复。现有本机回环无法替代独立 eMule 或 aMule 互通、跨平台文件系统和长时间高并发验收。
+后续优先补 [BT DHT 请求](../src/bt/dht/rpc.rs)的异常退出、[BT 运行时](../src/runtime/bittorrent/driver.rs)并发撤销、磁盘真实短写及满盘恢复。现有本机回环无法替代独立 eMule 或 aMule 互通、跨平台文件系统和长时间高并发验收。

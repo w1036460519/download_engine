@@ -7,7 +7,6 @@ pub mod dht;
 pub(crate) mod diagnostics;
 pub(crate) use diagnostics::bt_log;
 pub mod discovery;
-pub use crate::network::utp::Endpoint as UtpEndpoint;
 pub use discovery::{Peer, PeerPolicy};
 mod extension;
 mod fast;
@@ -29,7 +28,6 @@ mod session;
 pub(crate) use connect::Handoff;
 pub mod tracker;
 mod upload;
-mod utp;
 mod wire;
 
 pub use magnet::{Magnet, MagnetTask, Metadata};

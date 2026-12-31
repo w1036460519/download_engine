@@ -4,7 +4,6 @@ use super::*;
 use download_kernel::{
     Direction, Limit, Scope,
     controller::{Command, Target},
-    runtime::BtUtp,
 };
 use serde_json::json;
 use std::{env, net::SocketAddr};
@@ -255,7 +254,7 @@ async fn observe(
     Ok(())
 }
 
-async fn probe(case: Case, nodes: &[SocketAddr], utp: bool, duration: Duration) -> Result<()> {
+async fn probe(case: Case, nodes: &[SocketAddr], duration: Duration) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path().canonicalize()?;
     let raw = json!({"client_id":"bt-sample","document_path":dir,"bt_port":51413,
@@ -272,12 +271,6 @@ async fn probe(case: Case, nodes: &[SocketAddr], utp: bool, duration: Duration) 
             .map_err(|_| "配置失败")?
             .public
             .ok_or("BT 未启用")?;
-        if utp {
-            let cfg = Arc::get_mut(&mut cfg).ok_or("配置被共享")?;
-            let local = settings.loopback_only;
-            let allow = Arc::new(move |addr| crate::config::allowed(local, addr));
-            cfg.utp = Some(Arc::new(BtUtp::new("0.0.0.0:0".parse()?, allow)));
-        }
         let window = if phase == Phase::Reopen {
             Arc::get_mut(&mut cfg)
                 .ok_or("配置被共享")?
@@ -307,9 +300,8 @@ async fn public_samples() -> Result<()> {
     if cases.is_empty() {
         return Err("样本目录为空".into());
     }
-    let utp = match env::var("KERNEL_BT_PUBLIC").as_deref() {
-        Ok("default") => false,
-        Ok("utp") => true,
+    match env::var("KERNEL_BT_PUBLIC").as_deref() {
+        Ok("default") => {}
         Err(_) => return Ok(()),
         _ => return Err("未知网络模式".into()),
     };
@@ -338,18 +330,18 @@ async fn public_samples() -> Result<()> {
     let nodes = bootstrap().await;
     println!(
         "BT_MODE {}",
-        json!({"utp_only":utp, "bootstrap":nodes.len(),"seconds":seconds})
+        json!({"transport":"tcp", "bootstrap":nodes.len(),"seconds":seconds})
     );
     while let Some(first) = cases.next() {
         if let Some(second) = cases.next() {
             let (a, b) = tokio::join!(
-                probe(first, &nodes, utp, duration),
-                probe(second, &nodes, utp, duration)
+                probe(first, &nodes, duration),
+                probe(second, &nodes, duration)
             );
             a?;
             b?;
         } else {
-            probe(first, &nodes, utp, duration).await?;
+            probe(first, &nodes, duration).await?;
         }
     }
     Ok(())

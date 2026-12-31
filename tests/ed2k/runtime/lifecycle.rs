@@ -199,3 +199,110 @@ async fn concurrent_peer_churn_hands_off_stalled_parts_and_drains_on_pause() {
     assert_eq!(fs::read(dir.path().join("out")).unwrap(), data);
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn task_scoped_two_peers_share_a_part_and_the_last_block_commits_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut runtime = runtime_config();
+    runtime.controller.windows.bytes = 384 * 1024;
+    let app = Runtime::open_task_scoped(runtime, dir.path())
+        .await
+        .unwrap();
+    let sites = [site().await, site().await];
+    let mut cfg = settings();
+    cfg.direct = sites.iter().map(addr).collect();
+    const N: usize = 64 * 1024;
+    let data = [vec![1; N], vec![2; N]].concat();
+    let hash = digest(&data);
+    let file = dir.path().join("out");
+    let mut task = app
+        .add_ed2k(link(&data), file.clone(), Arc::new(cfg), false)
+        .await
+        .unwrap();
+    let (mut a, mut b) = tokio::join!(join_queue(&sites[0], hash), join_queue(&sites[1], hash));
+    let admit = packet(BASE, 0x55, &[]);
+    a.write_all(&admit).await.unwrap();
+    assert_eq!(read(&mut a).await.2, ranges(hash, 0, N as u32));
+    b.write_all(&admit).await.unwrap();
+    assert_eq!(read(&mut b).await.2, ranges(hash, N as u32, 2 * N as u32));
+    assert_eq!(
+        app.management().session().await.unwrap().windows.requests,
+        2
+    );
+    b.write_all(&response(hash, N as u32, &data[N..]))
+        .await
+        .unwrap();
+    timeout(TIME, async {
+        while app
+            .management()
+            .snapshot(task.id())
+            .await
+            .unwrap()
+            .task
+            .written
+            != N as u64
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        app.management()
+            .snapshot(task.id())
+            .await
+            .unwrap()
+            .task
+            .shareable,
+        0
+    );
+    a.write_all(&response(hash, 0, &data[..N])).await.unwrap();
+    wait(&mut task, State::Sharing).await;
+    assert_eq!(fs::read(file).unwrap(), data);
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scheduled_peer_advances_past_the_original_deadline_with_valid_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Runtime::open_task_scoped(runtime_config(), dir.path())
+        .await
+        .unwrap();
+    let listener = site().await;
+    let mut cfg = settings();
+    cfg.direct = vec![addr(&listener)];
+    cfg.session_timeout = Duration::from_secs(3);
+    cfg.connection.idle_timeout = Duration::from_secs(5);
+    let data = b"abcd";
+    let hash = digest(data);
+    let file = dir.path().join("out");
+    let mut task = app
+        .add_ed2k(link(data), file.clone(), Arc::new(cfg), false)
+        .await
+        .unwrap();
+    let mut a = join_queue(&listener, hash).await;
+    a.write_all(&packet(BASE, 0x55, &[])).await.unwrap();
+    assert_eq!(read(&mut a).await.2, ranges(hash, 0, 4));
+    for (i, c) in data.iter().enumerate() {
+        advance(1).await;
+        a.write_all(&response(hash, i as u32, &[*c])).await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while app.task_transferred(task.id(), Down) < (i + 1) as u128 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "frame {i} bytes={} state={:?} error={:?} peers={:?}",
+                app.task_transferred(task.id(), Down),
+                task.state(),
+                task.last_error(),
+                task.peers()
+            )
+        });
+    }
+    wait(&mut task, State::Sharing).await;
+    assert_eq!(fs::read(file).unwrap(), data);
+    app.shutdown().await.unwrap();
+}

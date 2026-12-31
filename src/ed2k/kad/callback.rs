@@ -18,10 +18,7 @@ use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
-use tokio::{
-    net::TcpStream,
-    time::{Instant, timeout_at},
-};
+use tokio::{net::TcpStream, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 /// 只可用于原查源任务的回调。目标可能是代转信令的 Buddy，不提供直连授权。
@@ -262,7 +259,7 @@ impl Tracking {
         deadline: Instant,
         incoming: impl Future<Output = io::Result<TcpStream>>,
     ) -> Result<()> {
-        self.callback_via(c, config, deadline, |_| async {
+        self.callback_via(c, config, deadline.into(), |_| async {
             incoming.await.map(Inbound::raw)
         })
         .await
@@ -272,9 +269,10 @@ impl Tracking {
         &self,
         c: &Callback,
         mut config: Config,
-        deadline: Instant,
+        budget: crate::ed2k::timing::Budget<'_>,
         incoming: impl FnOnce(AttemptId) -> F,
     ) -> Result<()> {
+        let deadline = budget.deadline;
         if !Arc::ptr_eq(&self.owner, &c.owner)
             || config.user_hash != self.user
             || config.port.get() != self.node.0.local.tcp_port
@@ -330,12 +328,8 @@ impl Tracking {
         };
         let (stream, caps) = callback::finish(attempt, sent, result)?;
         drop(core);
-        timeout_at(
-            deadline,
-            self.task
-                .run_peer(config, deadline, (link, stream, caps), epoch, None),
-        )
-        .await
-        .map_err(|_| Ed2kError::Timeout)?
+        self.task
+            .run_peer(config, budget, (link, stream, caps), epoch, None)
+            .await
     }
 }

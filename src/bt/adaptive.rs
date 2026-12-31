@@ -15,33 +15,18 @@ pub(crate) struct PeerTiming {
     connect_error_secs: u16,
     request_error_secs: u16,
     request: AdaptiveTimeout,
-    next_schedule_at: Option<Deadline>,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Deadline {
-    /// 仅限直连。已授权的协调邀请可以提前尝试一次。
-    Direct(tokio::time::Instant),
-    All(tokio::time::Instant),
+    next_schedule_at: Option<tokio::time::Instant>,
 }
 impl PeerTiming {
     const RETRY_STEP: u16 = 10;
     const RETRY_MAX: u16 = 600;
 
-    pub fn next(self, invited: bool) -> Option<tokio::time::Instant> {
-        match self.next_schedule_at? {
-            Deadline::Direct(_) if invited => None,
-            Deadline::Direct(t) | Deadline::All(t) => Some(t),
-        }
-    }
-    pub fn allow_invitation(&mut self) {
-        self.next_schedule_at = self.next(false).map(Deadline::Direct);
+    pub fn next(self) -> Option<tokio::time::Instant> {
+        self.next_schedule_at
     }
     pub fn connected(&mut self) {
         self.connect_timeouts = 0;
         self.connect_error_secs = 0;
-        if matches!(self.next_schedule_at, Some(Deadline::Direct(_))) {
-            self.next_schedule_at = None;
-        }
     }
     pub fn success(&mut self, elapsed: Duration) {
         self.request_error_secs = 0;
@@ -61,9 +46,7 @@ impl PeerTiming {
         }
     }
     pub fn defer(&mut self, until: tokio::time::Instant) {
-        self.next_schedule_at = Some(Deadline::All(
-            self.next(false).map_or(until, |t| t.max(until)),
-        ));
+        self.next_schedule_at = Some(self.next().map_or(until, |t| t.max(until)));
     }
     pub fn timeout(&mut self, now: tokio::time::Instant, connecting: bool) {
         let count = if connecting {
@@ -183,7 +166,7 @@ mod tests {
                     _ => 600,
                 };
                 now += Duration::from_secs(expected);
-                assert_eq!(t.next(false), Some(now), "attempt {n}");
+                assert_eq!(t.next(), Some(now), "attempt {n}");
                 if n >= 5 {
                     assert_eq!(t.budget(Connect).as_secs(), if connecting { 12 } else { 2 });
                     assert_eq!(t.budget(Block).as_secs(), if connecting { 6 } else { 60 });
@@ -195,7 +178,7 @@ mod tests {
                 t.success(Duration::from_secs(1))
             }
             t.timeout(now, connecting);
-            assert_eq!(t.next(false), Some(now + Duration::from_secs(10)));
+            assert_eq!(t.next(), Some(now + Duration::from_secs(10)));
         }
     }
 }

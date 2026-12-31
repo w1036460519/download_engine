@@ -16,7 +16,6 @@ pub(super) struct Contact {
     pub port: Option<u16>,     // 入站对端在扩展握手中声明的监听端口
     pub extension: Option<u8>, // 对端指定的发送编号
     pub reset: bool,           // 禁用后重新协商需要新的初始快照
-    pub utp: bool,             // 仅标注亲自建立的 µTP 连接
     pub encrypted: bool,       // 仅转发对端的偏好
 }
 impl Contact {
@@ -55,13 +54,11 @@ pub(super) struct Book {
     pub last_pex_at: Option<tokio::time::Instant>,
     pub last_pex_peers: std::sync::Arc<[crate::bt::resume::PeerId]>,
     pub live: HashMap<ConnectionId, Contact>, // 完成握手且尚未退出的连接
-    pub(super) punch: super::punch::State,
     pub(super) leads: HashMap<SocketAddr, Lead>, // 已筛选且未撤回的地址
 }
 
 impl Book {
     pub fn withdraw(&mut self, id: ConnectionId) {
-        self.punch.withdraw(id, None);
         self.leads.retain(|_, lead| {
             lead.reporters.remove(&id);
             if lead.reporters.is_empty() {
@@ -78,7 +75,6 @@ impl Book {
         };
 
         for addr in delta.dropped {
-            self.punch.withdraw(id, Some(addr));
             let key = addr;
             if let Some(lead) = self.leads.get_mut(&key) {
                 lead.reporters.remove(&id);
@@ -125,11 +121,7 @@ impl Book {
     }
 
     pub fn candidates(&self) -> Vec<(SocketAddr, CancellationToken)> {
-        let active: HashSet<_> = self
-            .live
-            .values()
-            .flat_map(|c| [c.endpoint(), c.observed()].into_iter().flatten())
-            .collect();
+        let active: HashSet<_> = self.live.values().filter_map(Contact::endpoint).collect();
         let mut result: Vec<_> = self
             .leads
             .iter()
@@ -144,18 +136,11 @@ impl Book {
         let to = self.live.get(&id)?;
         let extension = to.extension?;
         let mut list = Vec::new();
-        for (peer_id, peer) in &self.live {
+        for peer in self.live.values() {
             if peer.identity == to.identity {
                 continue;
             }
-            // 协调时 B 必须能按同一 UDP 映射反查 C，不能改用握手里不同的 TCP 端口。
-            let punch = self.punch.supports(peer_id);
-            let endpoint = if punch {
-                peer.observed()
-            } else {
-                peer.endpoint()
-            };
-            let Some(addr) = endpoint else {
+            let Some(addr) = peer.endpoint() else {
                 continue;
             };
             if Some(addr) == to.endpoint()
@@ -166,10 +151,7 @@ impl Book {
             {
                 continue;
             }
-            let flags = u8::from(peer.encrypted)
-                | (u8::from(peer.utp) << 2)
-                | (u8::from(punch) << 3)
-                | if peer.incoming { 0 } else { 0x10 };
+            let flags = u8::from(peer.encrypted) | if peer.incoming { 0 } else { 0x10 };
             list.push((addr, flags));
         }
         Some(Outbound {

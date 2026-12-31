@@ -74,6 +74,8 @@ pub struct UpdateResult {
 pub(super) struct Options {
     /// 按站点编号排列，原始地址在前，手动追加的地址在后。
     pub sites: Vec<TrackerSite>,
+    // 全局补充的站点只在此 Plan 中生效，避免删除偏好后通过恢复快照永久复活。
+    defaults: HashSet<Arc<Url>>,
     /// 控制完成后的定期通告，独立于 Peer 上传策略。
     pub announce: bool,
 }
@@ -141,7 +143,12 @@ impl Plan {
         Self {
             private,
             client,
-            options: watch::channel(Options { sites, announce }).0,
+            options: watch::channel(Options {
+                sites,
+                announce,
+                defaults: HashSet::new(),
+            })
+            .0,
             schedules: Default::default(),
             volatile_schedules: false,
             peers: Default::default(),
@@ -302,6 +309,9 @@ impl Plan {
 
         let mut trackers = Vec::with_capacity(options.sites.len());
         for (i, site) in options.sites.iter().enumerate() {
+            if options.defaults.contains(&site.url) {
+                continue;
+            }
             if self.volatile_schedules {
                 trackers.push(Tracker {
                     site: site.clone(),
@@ -374,6 +384,29 @@ impl Plan {
         urls: Vec<String>,
         announce: Option<bool>,
     ) -> Result<UpdateResult, Error> {
+        self.merge(h, id, urls, announce, false).await
+    }
+
+    pub(crate) async fn apply_defaults(
+        &self,
+        h: &EngineHandle,
+        id: TaskId,
+        urls: Vec<String>,
+    ) -> Result<(), Error> {
+        if self.private || urls.is_empty() {
+            return Ok(());
+        }
+        self.merge(h, id, urls, None, true).await.map(|_| ())
+    }
+
+    async fn merge(
+        &self,
+        h: &EngineHandle,
+        id: TaskId,
+        urls: Vec<String>,
+        announce: Option<bool>,
+        defaults: bool,
+    ) -> Result<UpdateResult, Error> {
         if self.private && !urls.is_empty() {
             return Err(Error::Blocked);
         }
@@ -384,12 +417,16 @@ impl Plan {
         let mut options = self.options.borrow().clone();
         let mut result = UpdateResult::default();
         let mut seen: HashSet<_> = options.sites.iter().map(|site| site.url.clone()).collect();
+        let mut promoted = false;
         for raw in urls {
             let Some(url) = wire::parse_url(&raw).filter(wire::valid) else {
                 result.invalid += 1;
                 continue;
             };
             if seen.contains(&url) {
+                if !defaults {
+                    promoted |= options.defaults.remove(&url);
+                }
                 result.duplicated += 1;
                 continue;
             }
@@ -407,14 +444,19 @@ impl Plan {
             }
             let site = TrackerSite::manual(url);
             seen.insert(site.url.clone());
+            if defaults {
+                options.defaults.insert(site.url.clone());
+            }
             options.sites.push(site);
             result.added += 1;
         }
         result.total = options.sites.len();
         result.announce_after_complete = announce.unwrap_or(options.announce);
-        if result.added > 0 || result.announce_after_complete != options.announce {
+        if promoted || result.added > 0 || result.announce_after_complete != options.announce {
             options.announce = result.announce_after_complete;
-            self.save(h, id, &options, &mut persisted).await?;
+            if !defaults {
+                self.save(h, id, &options, &mut persisted).await?;
+            }
             {
                 let mut schedules = self.schedules.lock().unwrap();
                 let first = result.total - result.added + 1;
@@ -551,6 +593,7 @@ mod tests {
         let old = plan(&[A, B]);
         old.schedule(2).lock().unwrap().consecutive_failures = 4;
         let saved = old.resume(&Options {
+            defaults: HashSet::new(),
             sites: vec![
                 TrackerSite::manual(Url::parse(A).unwrap()),
                 TrackerSite::manual(Url::parse(B).unwrap()),
@@ -691,6 +734,7 @@ mod tests {
         let old = plan(&[]);
         old.schedule(1).lock().unwrap().consecutive_failures = 9;
         let saved = old.resume(&Options {
+            defaults: HashSet::new(),
             sites: vec![TrackerSite::manual(Url::parse(A).unwrap())],
             announce: false,
         });

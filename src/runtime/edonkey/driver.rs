@@ -98,7 +98,7 @@ impl Driver {
                 false,
                 format_args!(
                     "state={state:?} server={} kad={} direct={}",
-                    self.config.server.is_some(),
+                    files.server.is_some(),
                     self.config.kad.is_some(),
                     self.config.direct.len()
                 ),
@@ -161,6 +161,7 @@ impl Driver {
     async fn drive(&self) -> Result<()> {
         let mut changed = Changes::new(&self.h);
         let mut sources = self.task.changes();
+        let mut servers = self.h.ed_servers.subscribe();
         let mut epoch = self.h.network().epoch();
         let mut files = Files::default();
         let mut run: Option<crate::network::DownloadSlot> = None;
@@ -262,6 +263,10 @@ impl Driver {
                 files.server = None;
                 retry = None;
             }
+            if servers.has_changed().unwrap_or(false) {
+                servers.borrow_and_update();
+                retry = None;
+            }
             if retry.is_none_or(|t| t <= Instant::now()) {
                 retry = self
                     .services
@@ -303,6 +308,7 @@ impl Driver {
             tokio::select! {
                 r = changed.changed() => r?,
                 _ = sources.changed() => {},
+                _ = servers.changed(), if files.server.is_none() => { retry = None; },
                 _ = server_change(&mut files) => {},
                 _ = timer(wake.into_iter().chain(retry).min()) => {},
                 r = kad_result(&mut next) => {

@@ -5,7 +5,6 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-socket2 = "0.6"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 bytes = "1"
 crypto-bigint = { version = "0.7", default-features = false, features = ["zeroize"] }

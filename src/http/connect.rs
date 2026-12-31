@@ -86,6 +86,7 @@ impl Client {
         job: &Transfer<'_>,
         url: &Url,
         epoch: u64,
+        failures: u8,
     ) -> Result<(ChannelLease, Wire)> {
         let net = job.h.network();
         let (current, limits) = net.direct_http()?;
@@ -102,7 +103,8 @@ impl Client {
             Host::Ipv6(ip) => ip.to_string(),
         };
         let port = url.port_or_known_default().ok_or(HttpError::Address)?;
-        let resolved = timeout(self.config.idle_timeout, lookup_host((host.as_str(), port)))
+        let idle = job.attempt.idle(self.config.idle_timeout, failures);
+        let resolved = timeout(idle, lookup_host((host.as_str(), port)))
             .await
             .map_err(|_| HttpError::Timeout)
             .and_then(|r| r.map_err(HttpError::from))
@@ -141,7 +143,7 @@ impl Client {
             scope: 0,
             private: false,
             invitation: None,
-            expires: job.deadline,
+            expires: job.attempt.deadline,
             routes: approved
                 .iter()
                 .map(|&address| Route {
@@ -158,7 +160,7 @@ impl Client {
             connected: Mutex::new(None),
             block: self.config.block_size.get(),
             budget: job.h.bandwidth(),
-            idle: self.config.idle_timeout,
+            idle,
         });
         let id = channel.connect(connector.clone(), None).await?;
         if channel.is_cancelled() {

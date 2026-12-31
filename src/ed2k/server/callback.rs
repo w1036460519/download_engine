@@ -12,10 +12,7 @@ use std::{
     net::{SocketAddr, SocketAddrV4},
     sync::{Arc, OnceLock},
 };
-use tokio::{
-    net::TcpStream,
-    time::{Instant, timeout_at},
-};
+use tokio::{net::TcpStream, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -240,7 +237,7 @@ impl Tracking {
         deadline: Instant,
         incoming: impl Future<Output = io::Result<TcpStream>>,
     ) -> Result<()> {
-        self.callback_via(peer, config, deadline, |_| async {
+        self.callback_via(peer, config, deadline.into(), |_| async {
             incoming.await.map(Pending::raw)
         })
         .await
@@ -250,9 +247,10 @@ impl Tracking {
         &self,
         peer: &Peer,
         config: Config,
-        deadline: Instant,
+        budget: crate::ed2k::timing::Budget<'_>,
         incoming: impl FnOnce(AttemptId) -> F,
     ) -> Result<()> {
+        let deadline = budget.deadline;
         self.identity(config)?;
         if deadline <= Instant::now() {
             return Err(Ed2kError::Timeout);
@@ -298,12 +296,8 @@ impl Tracking {
         };
         let (stream, caps) = callback::finish(attempt, request.sent.get().is_some(), result)?;
         // 保留登记直到本轮文件会话结束，同一 Low ID 不会同时为两个文件申请回连。
-        timeout_at(
-            deadline,
-            self.task
-                .run_peer(config, deadline, (link, stream, caps), epoch, None),
-        )
-        .await
-        .map_err(|_| Ed2kError::Timeout)?
+        self.task
+            .run_peer(config, budget, (link, stream, caps), epoch, None)
+            .await
     }
 }

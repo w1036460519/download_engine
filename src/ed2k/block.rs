@@ -83,6 +83,7 @@ pub(super) fn response(
 }
 
 pub(super) struct Pending {
+    pub sent: tokio::time::Instant,
     pub window: RequestLease,
     pub data: Vec<u8>,
     z: Option<Packed>,
@@ -96,6 +97,7 @@ impl Pending {
         let range = window.interval();
         Self {
             window,
+            sent: tokio::time::Instant::now(),
             data: vec![0; (range.end - range.start) as usize],
             z: None,
         }

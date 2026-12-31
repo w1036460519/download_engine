@@ -1,117 +1,22 @@
 //! 地址入队和结果归档由调度器串行处理，网络和分块操作由每个地址独立执行。
 mod schedule;
-use super::{BtConfig, BtUtp};
+use super::BtConfig;
 use crate::{
     EngineHandle, TaskId,
     bt::{
-        BtError, Config, Metadata, Peer, UtpEndpoint, bt_log,
+        BtError, Metadata, Peer, bt_log,
         discovery::{Activity, Live},
         resume::{PeerId as Key, PeerPool, PeerRuntime},
         tracker::Plan,
     },
     network::{Failure, Limits, NetworkError},
 };
-use schedule::{Entry, Priority, Schedule};
+use schedule::{Entry, Schedule};
 use std::{collections::HashMap, io::ErrorKind, sync::Arc, time::Duration};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 type Outcome = Result<Option<Metadata>, BtError>;
-
-async fn attempt(
-    peer: &Peer,
-    resolving: bool,
-    endpoint: Option<&UtpEndpoint>,
-    config: Config,
-    deadline: Instant,
-) -> Outcome {
-    match (resolving, endpoint) {
-        (true, None) => peer.fetch(config, deadline).await.map(Some),
-        (true, Some(ep)) => peer.fetch_utp(ep, config, deadline).await.map(Some),
-        (false, None) => peer.connect(config, deadline).await.map(|()| None),
-        (false, Some(ep)) => peer.connect_utp(ep, config, deadline).await.map(|()| None),
-    }
-}
-
-#[derive(Clone)]
-pub(super) enum Transport {
-    Tcp,
-    Utp(UtpEndpoint),
-    TcpFirst(Arc<BtUtp>, Arc<EngineHandle>),
-}
-
-// 本地限流、容量不足、身份错误和协议拒绝均不能触发打洞。
-fn connection_failed(result: &Outcome) -> bool {
-    matches!(
-        result,
-        Err(BtError::Network(NetworkError::Failed(
-            Failure::Refused | Failure::Timeout | Failure::Unreachable
-        )))
-    )
-}
-
-impl Transport {
-    async fn run(
-        &self,
-        peer: &Peer,
-        invited: bool,
-        resolving: bool,
-        config: Config,
-        deadline: Instant,
-        epoch: u64,
-    ) -> Outcome {
-        // 调度后邀请可能失效。凭邀请提前出队的地址绝不能改走仍在冷却的直连。
-        if invited && (resolving || matches!(self, Self::Tcp) || !peer.invited()) {
-            return Err(BtError::Cancelled);
-        }
-        let ep = match self {
-            Self::Tcp => return attempt(peer, resolving, None, config, deadline).await,
-            Self::Utp(ep) => ep.clone(),
-            Self::TcpFirst(port, h) => {
-                let v6 = peer.address().is_ipv6();
-                if !invited {
-                    let result = attempt(peer, resolving, None, config, deadline).await;
-                    if !connection_failed(&result)
-                        || Instant::now() >= deadline
-                        || h.network().epoch() != epoch
-                    {
-                        return result;
-                    }
-                    match port.endpoint_for(h, v6).await {
-                        Ok(ep) => ep,
-                        Err(BtError::Io(kind)) => {
-                            // 本机 UDP 不可用时保留已经发生的 TCP 结果，只结算一次。
-                            bt_log!("peer.route stage=bind path=Utp ipv6={v6} reason={kind:?}");
-                            return result;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                } else {
-                    let ep = port.endpoint_for(h, v6).await?;
-                    if !port.accepts(&ep) {
-                        return Err(BtError::Cancelled);
-                    }
-                    ep
-                }
-            }
-        };
-        // C 已收到一次性邀请，直接从共享 UDP 端口建连，避免浪费会合窗口。
-        if invited {
-            return peer.punch(&ep, config, deadline, None).await.map(|()| None);
-        }
-        let result = attempt(peer, resolving, Some(&ep), config, deadline).await;
-        if !resolving
-            && connection_failed(&result)
-            && let Some(reply) = peer.rendezvous(deadline).await
-        {
-            return peer
-                .punch(&ep, config, deadline, Some(&reply))
-                .await
-                .map(|()| None);
-        }
-        result
-    }
-}
 
 impl PeerPool {
     fn yield_to_tracker(&self, now: Instant, dialing_limit: usize) -> usize {
@@ -120,17 +25,9 @@ impl PeerPool {
 }
 
 impl PeerRuntime {
-    /// 同一轮 TCP、µTP 和协议回退只在最终失败处结算一次。
-    fn finish(&self, now: Instant, result: &Outcome, connected: bool, coordinated: bool) {
+    fn finish(&self, now: Instant, result: &Outcome, connected: bool) {
         let mut t = self.timing.lock().unwrap();
-        let cooling = t.next(false).is_some_and(|at| at > now);
-        if coordinated && let Some(at) = t.next(false) {
-            t.defer(at);
-        }
         Self::settle(&mut t, now, result, connected);
-        if !cooling && !connected && !coordinated && connection_failed(result) {
-            t.allow_invitation();
-        }
     }
 
     fn settle(
@@ -147,7 +44,7 @@ impl PeerRuntime {
                 | BtError::Network(NetworkError::Failed(Failure::Timeout)),
             ) => {
                 // 保活会话已就地处理过的超时不因取消帧写入失败重复累计。
-                if t.next(false).is_none_or(|at| at <= now) {
+                if t.next().is_none_or(|at| at <= now) {
                     t.timeout(now, !connected);
                 }
                 return;
@@ -167,7 +64,7 @@ impl PeerRuntime {
                 | BtError::Encryption,
             ) => 300,
             Err(BtError::Integrity(_)) => {
-                if t.next(false).is_none_or(|at| at <= now) {
+                if t.next().is_none_or(|at| at <= now) {
                     t.defer(
                         now + Duration::from_secs(
                             60 + u64::from(getrandom::u32().unwrap_or_default() % 121),
@@ -205,7 +102,6 @@ pub(super) struct Peers<'a> {
     task: TaskId,
     limits: &'a Limits,
     epoch: u64,
-    transport: Transport,
     resolving: bool,
     sessions: HashMap<Key, Arc<Activity>>,
     candidates: HashMap<Key, Peer>,
@@ -221,7 +117,6 @@ impl<'a> Peers<'a> {
         task: TaskId,
         limits: &'a Limits,
         epoch: u64,
-        transport: Transport,
         resolving: bool,
         plan: &'a Plan,
         slots: &'a Arc<tokio::sync::Semaphore>,
@@ -231,7 +126,6 @@ impl<'a> Peers<'a> {
             task,
             limits,
             epoch,
-            transport,
             resolving,
             sessions: HashMap::new(),
             scheduled: Default::default(),
@@ -335,14 +229,7 @@ impl<'a> Peers<'a> {
                     return None;
                 }
 
-                let priority = Priority::from_invitation(peer.invited());
-                let at = pool
-                    .get(key)?
-                    .timing
-                    .lock()
-                    .unwrap()
-                    .next(priority == Priority::Invited)
-                    .unwrap_or(now);
+                let at = pool.get(key)?.timing.lock().unwrap().next().unwrap_or(now);
                 let new_pex = fresh.contains(&key);
                 let at = if (new_pex || Some(key) == pool.preferred) && at <= now {
                     now.checked_sub(Duration::from_secs(1)).unwrap_or(now)
@@ -352,14 +239,13 @@ impl<'a> Peers<'a> {
                 Some(Entry {
                     at,
                     key,
-                    priority,
                     ipv6: peer.address().is_ipv6(),
                     new_pex,
                 })
             }));
     }
 
-    /// 等待期间引荐可能已撤回，或协调窗口已经过期。旧提示失效时保留其他来源的授权。
+    /// 重新核对排队期间可能发生的来源撤销和退避。
     fn next_candidate(&mut self, now: Instant) -> Option<Entry> {
         loop {
             let entry = self.scheduled.first(now)?;
@@ -374,23 +260,16 @@ impl<'a> Peers<'a> {
                 self.scheduled.discard(entry);
                 continue;
             }
-            let invited = peer.invited();
             let next = self
                 .plan
                 .peers
                 .lock()
                 .unwrap()
                 .get(entry.key)
-                .and_then(|p| p.timing.lock().unwrap().next(invited));
-            if let Some(at) = next.max(peer.piece_delay(invited)).filter(|at| *at > now) {
+                .and_then(|p| p.timing.lock().unwrap().next());
+            if let Some(at) = next.max(peer.piece_delay()).filter(|at| *at > now) {
                 self.scheduled.discard(entry);
                 self.scheduled.insert(Entry { at, ..entry });
-                continue;
-            }
-            let priority = Priority::from_invitation(invited);
-            if priority != entry.priority {
-                self.scheduled.discard(entry);
-                self.scheduled.insert(Entry { priority, ..entry });
                 continue;
             }
             return Some(entry);
@@ -451,10 +330,6 @@ impl<'a> Peers<'a> {
             if let Some(at) = network.dial_retry() {
                 return Some(at);
             }
-            // Tracker、DHT 和其他任务也在争用全局额度。等待 B 或正在申请协调拨号
-            // 的候选还没有进入 usage.dialing，不能给本任务的普通直连重复分配这份余量。
-            // 只限制本轮新增数，实际拨号仍需重新准入。驱动启动后由网络层计数。
-            let free = free.saturating_sub(network.pending_introductions(self.task, self.epoch));
             let free = free.saturating_sub(
                 self.plan
                     .peers
@@ -482,9 +357,8 @@ impl<'a> Peers<'a> {
             let Ok(permit) = self.slots.clone().try_acquire_owned() else {
                 return Some(now + Duration::from_millis(250));
             };
-            self.scheduled.dispatch(entry, now);
+            self.scheduled.dispatch(entry);
             let k = entry.key;
-            let invited = entry.priority == Priority::Invited;
             let Some(runtime) = self.plan.peers.lock().unwrap().get(k).cloned() else {
                 continue;
             };
@@ -498,15 +372,13 @@ impl<'a> Peers<'a> {
             self.sessions.insert(k, Arc::clone(&activity));
             peer.activity = Some(activity);
             let connection = config.connection;
-            let transport = self.transport.clone();
             let deadline = now + config.session_timeout;
             let resolving = self.resolving;
-            let epoch = self.epoch;
             // 先登记地址再派发，重复发现不会创建第二个执行者。JoinSet 随任务退出取消子任务。
             let handoff = self
                 .handoff
                 .iter()
-                .position(|w| !invited && w.address == peer.address() && w.expires > Instant::now())
+                .position(|w| w.address == peer.address() && w.expires > Instant::now())
                 .map(|i| self.handoff.swap_remove(i));
             self.pending.spawn(async move {
                 let _permit = permit;
@@ -516,21 +388,14 @@ impl<'a> Peers<'a> {
                     peer.resume_tcp(wire, connection, deadline)
                         .await
                         .map(|()| None)
+                } else if resolving {
+                    peer.fetch(connection, deadline).await.map(Some)
                 } else {
-                    transport
-                        .run(&peer, invited, resolving, connection, deadline, epoch)
-                        .await
+                    peer.connect(connection, deadline).await.map(|()| None)
                 };
-                let coordinated = invited
-                    || activity
-                        .coordinated
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                activity.peer.finish(
-                    Instant::now(),
-                    &result,
-                    activity.state.connected(),
-                    coordinated,
-                );
+                activity
+                    .peer
+                    .finish(Instant::now(), &result, activity.state.connected());
                 activity.state.disconnect();
                 (entry, result)
             });
@@ -559,7 +424,7 @@ impl<'a> Peers<'a> {
             self.plan.peers.lock().unwrap().preferred = Some(key);
         }
         let timing = *activity.peer.timing.lock().unwrap();
-        let until = timing.next(false).unwrap_or(now);
+        let until = timing.next().unwrap_or(now);
         if result.is_err()
             && !matches!(
                 result,
@@ -587,11 +452,9 @@ impl<'a> Peers<'a> {
             );
         }
         if let Some(peer) = self.candidates.get(&key).filter(|p| p.current()) {
-            let priority = Priority::from_invitation(peer.invited());
             self.scheduled.insert(Entry {
-                at: timing.next(priority == Priority::Invited).unwrap_or(now),
+                at: timing.next().unwrap_or(now),
                 key,
-                priority,
                 ipv6: peer.address().is_ipv6(),
                 new_pex: false,
             });
@@ -639,7 +502,6 @@ mod tests {
                 now,
                 &Err(BtError::Network(NetworkError::Failed(Failure::Timeout))),
                 false,
-                false,
             );
             now += Duration::from_secs(delay);
             assert_eq!(peer.next(), Some(now));
@@ -650,7 +512,7 @@ mod tests {
             let t = *peer.timing.lock().unwrap();
             assert_eq!(t.budget(Connect).as_secs(), 2);
             assert_eq!(t.budget(Block).as_secs(), budget);
-            peer.finish(now, &Err(BtError::Timeout), true, false);
+            peer.finish(now, &Err(BtError::Timeout), true);
             now += Duration::from_secs(delay);
             assert_eq!(peer.next(), Some(now));
             peer.timing.lock().unwrap().connected();
@@ -675,7 +537,7 @@ mod tests {
             (BtError::Identity, 300),
             (BtError::MetadataSize, 600),
         ] {
-            peer.finish(now, &Err(reason), false, false);
+            peer.finish(now, &Err(reason), false);
             assert_eq!(peer.next(), Some(now + Duration::from_secs(delay)));
         }
         for reason in [
@@ -683,27 +545,10 @@ mod tests {
             BtError::Network(NetworkError::Capacity),
             BtError::Network(NetworkError::RetryAt(now + Duration::from_secs(10))),
         ] {
-            peer.finish(now, &Err(reason), false, false);
+            peer.finish(now, &Err(reason), false);
             assert_eq!(peer.next(), Some(now + Duration::from_secs(600)));
         }
         assert_eq!(peer.timing.lock().unwrap().counts(), [0, 0]);
-    }
-
-    #[test]
-    fn invitation_can_only_bypass_a_direct_dial_failure_once() {
-        let peer = PeerRuntime::new(1, ([127, 0, 0, 1], 6881).into());
-        let now = Instant::now();
-        let failure = Err(BtError::Network(NetworkError::Failed(Failure::Timeout)));
-        peer.finish(now, &failure, false, false);
-        assert_eq!(peer.timing.lock().unwrap().next(true), None);
-        let until = peer.next();
-        peer.finish(now, &Err(BtError::Cancelled), false, true);
-        assert_eq!(peer.timing.lock().unwrap().next(true), until);
-        peer.finish(now, &Err(BtError::Wire), false, false);
-        assert_eq!(
-            peer.timing.lock().unwrap().next(true),
-            Some(now + Duration::from_secs(300))
-        );
     }
 
     #[test]
@@ -711,7 +556,7 @@ mod tests {
         let peer = PeerRuntime::new(1, ([127, 0, 0, 1], 6881).into());
         let mut now = Instant::now();
         let mut step = |connected, reason, seconds| {
-            peer.finish(now, &Err(reason), connected, false);
+            peer.finish(now, &Err(reason), connected);
             now += Duration::from_secs(seconds);
             assert_eq!(peer.next(), Some(now));
         };

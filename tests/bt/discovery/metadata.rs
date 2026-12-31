@@ -43,14 +43,24 @@ async fn pure_v2_magnet_promotes_both_sessions_and_either_can_supply_the_file_al
         );
         let (seed, data) = v2::dht_seed(&a).await;
         let hash = seed.torrent().identity().sha256().unwrap();
-        let server = utp::bind(&a).await;
-        let port = utp::bind(&b).await;
+        let server = tracker::server().await;
+        let port = tracker::server().await;
         let relay = dht::node(&c, vec![], 6100).await;
-        let publisher = dht::node(&a, vec![relay.local_addr()], server.local_addr().port()).await;
+        let publisher = dht::node(
+            &a,
+            vec![relay.local_addr()],
+            server.local_addr().unwrap().port(),
+        )
+        .await;
         let mut publication = publisher.session(&seed).unwrap();
         let deadline = Instant::now() + TIME;
         assert_eq!(publication.next(deadline).await.unwrap().announced, 1);
-        let lookup = dht::node(&b, vec![publisher.local_addr()], port.local_addr().port()).await;
+        let lookup = dht::node(
+            &b,
+            vec![publisher.local_addr()],
+            port.local_addr().unwrap().port(),
+        )
+        .await;
         let site = tracker::server().await;
         let endpoint = tracker::endpoint(&site);
         let encoded = url::form_urlencoded::byte_serialize(endpoint.as_bytes()).collect::<String>();
@@ -67,13 +77,13 @@ async fn pure_v2_magnet_promotes_both_sessions_and_either_can_supply_the_file_al
         );
         let tracker = Client::new(download_kernel::bt::tracker::Settings {
             peer_id: THEIR,
-            port: port.local_addr().port().try_into().unwrap(),
+            port: port.local_addr().unwrap().port().try_into().unwrap(),
             ..tracker::settings()
         })
         .unwrap();
         s.enable_tracker(&tracker).unwrap();
         s.enable_dht(&lookup).unwrap();
-        publish(&mut s, &site, server.local_addr()).await;
+        publish(&mut s, &site, server.local_addr().unwrap()).await;
         assert!(matches!(
             s.next(dht_source, deadline).await,
             Ok(Report::Dht { announced: 0, .. })
@@ -86,8 +96,11 @@ async fn pure_v2_magnet_promotes_both_sessions_and_either_can_supply_the_file_al
             ..mse::required()
         };
         let (send, metadata) = tokio::join!(
-            Box::pin(seed.accept_utp(&server, mse::required(), deadline)),
-            Box::pin(p.fetch_utp(&port, cfg, deadline))
+            Box::pin(async {
+                seed.accept(server.accept().await.unwrap().0, mse::required(), deadline)
+                    .await
+            }),
+            Box::pin(p.fetch(cfg, deadline))
         );
         send.unwrap();
         let task = s
@@ -104,9 +117,9 @@ async fn pure_v2_magnet_promotes_both_sessions_and_either_can_supply_the_file_al
         assert_eq!(before_pex.sources(), [tracker_source, dht_source]);
         let mut settings = pex::settings();
         settings.peer_id = THEIR;
-        settings.port = port.local_addr().port().try_into().ok();
+        settings.port = port.local_addr().unwrap().port().try_into().ok();
         s.enable_pex(settings).await.unwrap();
-        let (intro, job) = introduce_v2(&task, server.local_addr()).await;
+        let (intro, job) = introduce_v2(&task, server.local_addr().unwrap()).await;
         let promoted = single_peer(&s).await;
         assert_eq!(
             promoted.sources(),
@@ -126,8 +139,11 @@ async fn pure_v2_magnet_promotes_both_sessions_and_either_can_supply_the_file_al
         assert_eq!(s.next(disabled, deadline).await, Err(Failure::Disabled));
         stop_on_completion(&task, &b.h).await;
         let (send, recv) = tokio::join!(
-            Box::pin(seed.accept_utp(&server, mse::required(), deadline)),
-            Box::pin(promoted.connect_utp(&port, cfg, deadline))
+            Box::pin(async {
+                seed.accept(server.accept().await.unwrap().0, mse::required(), deadline)
+                    .await
+            }),
+            Box::pin(promoted.connect(cfg, deadline))
         );
         assert_eq!((send, recv), (Ok(()), Ok(())));
         assert_eq!(fs::read(b.dir.path().join("out")).unwrap(), data);
@@ -155,8 +171,6 @@ async fn pure_v2_magnet_promotes_both_sessions_and_either_can_supply_the_file_al
             );
         }
         drop(s);
-        port.shutdown().await;
-        server.shutdown().await;
         lookup.shutdown().await;
         publisher.shutdown().await;
         relay.shutdown().await;

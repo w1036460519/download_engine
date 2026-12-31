@@ -121,14 +121,14 @@ class NativeTest(LoopbackApi):
         for _ in range(2):
             session = self.call("session")
             self.assertFalse(session["online"])
-            self.assertEqual(set(session["inbound"].values()), {"waiting"})
+            self.assertEqual(session["inbound"], {"bt": "waiting", "bt_utp": "disabled", "ed2k": "waiting"})
             for addr in ports:
                 with socket.socket() as probe:
                     probe.bind(addr)
             with socket.socket(type=socket.SOCK_DGRAM) as probe:
                 probe.bind(ports[0])
             self.call("online", {"online": True})
-            self.assertEqual(set(self.call("session")["inbound"].values()), {"listening"})
+            self.assertEqual(self.call("session")["inbound"], {"bt": "listening", "bt_utp": "disabled", "ed2k": "listening"})
             self.call("online", {"online": False})
 
     def test_inbound_handshake_capacity_and_recovery(self):
@@ -187,7 +187,7 @@ class NativeTest(LoopbackApi):
             addr = free.getsockname()
             free.close()
             self.port = self.launch()
-            self.assertEqual(self.call("session")["inbound"], {"bt": "unavailable", "bt_utp": "listening", "ed2k": "listening"})
+            self.assertEqual(self.call("session")["inbound"], {"bt": "unavailable", "bt_utp": "disabled", "ed2k": "listening"})
             with socket.create_connection(addr, timeout=3) as peer:
                 self.stop()
                 try:
@@ -196,42 +196,38 @@ class NativeTest(LoopbackApi):
                     pass
         self.config.update(ed2k_inbound=False)
         self.port = self.launch()
-        self.assertEqual(self.call("session")["inbound"], {"bt": "listening", "bt_utp": "listening", "ed2k": "disabled"})
+        self.assertEqual(self.call("session")["inbound"], {"bt": "listening", "bt_utp": "disabled", "ed2k": "disabled"})
         self.stop()
         self.config.update(ed2k_inbound=True, ed2k_port=self.config["bt_port"])
         self.assertEqual(self.start(), 0)
         self.port = self.get_port()
         self.call("engine/init", self.config, code=3)
 
-    def test_bt_udp_busy_does_not_disable_tcp_and_rebinds_after_network_change(self):
+    def test_bt_peer_tcp_only_across_network_and_pause(self):
         self.stop()
-        with socket.socket(type=socket.SOCK_DGRAM) as busy:
-            busy.bind(("127.0.0.1", 0))
-            addr = busy.getsockname()
-            self.config.update(bt_inbound=True, bt_port=addr[1])
-            with ExitStack() as stack:
-                if socket.has_ipv6:
-                    busy6 = stack.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_DGRAM))
-                    busy6.bind(("::1", addr[1]))
-                self.port = self.launch()
-                self.assertEqual(self.call("session")["inbound"],
-                                 {"bt": "listening", "bt_utp": "unavailable", "ed2k": "disabled"})
-                self.call("online", {"online": False})
-                self.assertEqual(self.call("session")["inbound"]["bt_utp"], "waiting")
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            addr = free.getsockname()
+        self.config.update(bt_inbound=True, bt_port=addr[1])
+        self.port = self.launch()
+
+        def check_tcp_only():
+            self.assertEqual(self.call("session")["inbound"],
+                             {"bt": "listening", "bt_utp": "disabled", "ed2k": "disabled"})
+            # 验证实际端口可用，避免仅修改 API 状态而仍占用 UDP。
+            with socket.socket(type=socket.SOCK_DGRAM) as udp:
+                udp.bind(addr)
             if socket.has_ipv6:
-                # IPv4 仍被占用，只有 IPv6 可以恢复通告端口。
-                self.call("online", {"online": True})
-                self.assertEqual(self.call("session")["inbound"]["bt_utp"], "listening")
-                self.call("online", {"online": False})
+                with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as udp6:
+                    udp6.bind(("::1", addr[1]))
+
+        check_tcp_only()
+        self.call("online", {"online": False})
         self.call("online", {"online": True})
-        self.assertEqual(self.call("session")["inbound"]["bt_utp"], "listening")
+        check_tcp_only()
         self.command({"Pause": {"Protocol": "Bt"}})
-        self.assertEqual(self.call("session")["inbound"]["bt_utp"], "waiting")
         self.command({"Resume": {"Protocol": "Bt"}})
-        self.assertEqual(self.call("session")["inbound"]["bt_utp"], "listening")
-        self.stop()
-        with socket.socket(type=socket.SOCK_DGRAM) as released:
-            released.bind(addr)
+        check_tcp_only()
 
     def test_origin_and_hot_restart(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)

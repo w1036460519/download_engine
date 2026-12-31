@@ -48,51 +48,6 @@ impl Drop for Discovery {
     }
 }
 
-// 请求一旦结束或被取消，立即恢复同任务的正常发现能力。网络切换后老请求
-// 不得影响新网络的调度。其他任务和协议始终可以使用这些空闲名额。
-pub(crate) struct Introduction {
-    net: Network,
-    key: (TaskId, u64),
-}
-
-impl Drop for Introduction {
-    fn drop(&mut self) {
-        let mut state = self.net.inner.lock().unwrap();
-        if let Some(count) = state.introductions.get_mut(&self.key) {
-            *count -= 1;
-            if *count == 0 {
-                state.introductions.remove(&self.key);
-            }
-        }
-    }
-}
-
-impl Network {
-    pub(crate) fn awaiting_connect(&self, task: TaskId, epoch: u64) -> Introduction {
-        let key = (task, epoch);
-        *self
-            .inner
-            .lock()
-            .unwrap()
-            .introductions
-            .entry(key)
-            .or_default() += 1;
-        Introduction {
-            net: self.clone(),
-            key,
-        }
-    }
-    pub(crate) fn pending_introductions(&self, task: TaskId, epoch: u64) -> usize {
-        self.inner
-            .lock()
-            .unwrap()
-            .introductions
-            .get(&(task, epoch))
-            .copied()
-            .unwrap_or(0)
-    }
-}
-
 impl State {
     // 只调整新拨号顺序。真实占用仍以网络层的在途拨号为准，不重复计费。
     fn bt_turn(&mut self, task: TaskId, room: usize, now: Instant) -> usize {
@@ -134,11 +89,6 @@ impl State {
     }
 
     fn debit_discovery(&mut self, task: TaskId, address: SocketAddr) -> Result<()> {
-        if let Some(&waiting) = self.introductions.get(&(task, self.epoch))
-            && self.dialing().saturating_add(waiting) >= self.limits()?.dialing
-        {
-            return Err(NetworkError::Capacity);
-        }
         self.debit_task(task, address, None)
     }
 }
@@ -395,9 +345,6 @@ impl State {
         self.bt_waiting.clear();
         self.bt_grants.cancel();
         self.bt_grants = CancellationToken::new();
-        for token in self.utp.iter().flatten() {
-            token.cancel();
-        }
         if let Some(token) = &self.dht {
             token.cancel();
         }

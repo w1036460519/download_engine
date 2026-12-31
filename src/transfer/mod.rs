@@ -112,6 +112,11 @@ pub struct RequestLease {
 }
 
 impl RequestLease {
+    /// 所有者确认本次传输取得进展后，可以延长后续读写时限。取消信号仍然优先。
+    pub(crate) fn extend_until(&mut self, deadline: Instant) {
+        self.deadline = self.deadline.max(deadline);
+    }
+
     pub(crate) fn owner(&self) -> &Lease {
         &self.lease
     }

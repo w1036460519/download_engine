@@ -192,7 +192,7 @@ def run(args):
         for index in range(1, args.rounds + 1):
             if index > 1:
                 api.call("online", {"online": True, "network_disabled": False})
-            api.assertEqual(set(api.call("session")["inbound"].values()), {"listening"})
+            api.assertEqual(api.call("session")["inbound"], {"bt": "listening", "bt_utp": "disabled", "ed2k": "listening"})
             with tempfile.TemporaryDirectory(dir=root) as tmp_round:
                 folder = Path(tmp_round)
                 batch(api, folder, args.tasks, url, sample)

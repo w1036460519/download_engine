@@ -4,7 +4,7 @@ mod peers;
 mod ports;
 #[cfg(test)]
 mod tests;
-pub use ports::{BtDht, BtUtp};
+pub use ports::BtDht;
 
 use super::Runtime;
 use super::jobs;
@@ -47,8 +47,6 @@ pub struct BtConfig {
     pub tracker: Option<tracker::Client>,
     pub dht: Option<Arc<BtDht>>,
     pub pex: Option<pex::Settings>,
-    /// 未配置时使用 TCP。BtUtp::new 仅用 µTP，BtUtp::after_tcp 在 TCP 建连失败时启用 µTP。
-    pub utp: Option<Arc<BtUtp>>,
     /// 元数据交换与初始拨号期限。托管的数据连接握手后按请求及空闲时间管理。
     pub session_timeout: Duration,
 }

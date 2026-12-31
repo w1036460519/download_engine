@@ -36,9 +36,10 @@ enum Stage {
 }
 
 struct Work {
-    part: Arc<Part>,      // 异步写盘和校验期间，其他 Peer 不能领取同一片
+    part: Arc<Part>,      // 只独占已领取的 Block，最后一块负责整片校验
     lease: Option<Lease>, // 一片共用本轮下载名额和写句柄，排队时不占用
     inherited: Vec<Range<u64>>,
+    planned: Option<Range<u64>>,
     pending: Vec<Pending>, // 当前连接独有，断线直接释放窗口和解码缓存
 }
 
@@ -63,7 +64,7 @@ struct Session<'a> {
     cursor: usize,
     changes: watch::Receiver<()>,
     availability: watch::Receiver<()>,
-    deadline: Instant,
+    budget: super::timing::Budget<'a>,
     phase_end: Instant,
     reask: Option<Instant>, // 只由实际发出的排队请求推进，对端排名更新不续期
 }
@@ -75,8 +76,9 @@ pub(super) async fn run(
     caps: Capabilities,
     link: Link,
     peer: Peer,
-    deadline: Instant,
+    budget: super::timing::Budget<'_>,
 ) -> Result<()> {
+    let upload_end = budget.session.is_none().then_some(budget.deadline);
     let (mut input, writer) = socket.into_split(task.h.bandwidth(), config.idle_timeout);
     let (uploads, rx) = upload::Queue::new();
     let (busy, uploading) = watch::channel(false);
@@ -96,13 +98,13 @@ pub(super) async fn run(
         cursor: 0,
         changes: task.changes(),
         availability: task.h.bandwidth().availability(),
-        deadline,
+        budget,
         phase_end: Instant::now() + config.idle_timeout,
         reask: None,
     };
     let result = tokio::select! {
         result = session.drive(&mut input, first) => result,
-        result = upload::serve(task, config, writer, rx, busy, deadline) => result,
+        result = upload::serve(task, config, writer, rx, busy, upload_end) => result,
     };
     if let Err(reason) = result
         && reason != Cancelled
@@ -140,56 +142,70 @@ impl Session<'_> {
     }
 
     fn plan(&mut self) -> Result<Option<Range<u64>>> {
-        if self.stage != Stage::Active || self.work.as_ref().is_some_and(|w| w.pending.len() >= 3) {
+        // App 调度每个 Peer 串行领取，底层显式会话仍支持三条乱序响应。
+        let scheduled = self.budget.timing.is_some();
+        let depth = if scheduled { 1 } else { 3 };
+        if self.stage != Stage::Active
+            || self.work.as_ref().is_some_and(|w| w.pending.len() >= depth)
+        {
             return Ok(None);
         }
         if self.blocked(Download) {
-            if let Some(work) = self.work.as_mut()
-                && work.pending.is_empty()
-            {
-                work.lease = None;
+            if self.work.as_ref().is_some_and(|w| w.pending.is_empty()) {
+                self.work = None;
             }
             return Ok(None);
         }
-        if self.work.is_none() {
-            let Some(part) = self.task.claim(&self.remote, &mut self.cursor) else {
-                if self.task.needed(&self.remote) {
-                    return Ok(None);
-                }
-                return Err(Ed2kError::Unavailable);
-            };
-            self.peer.set(PeerState::Transferring(part.index as u16));
-            let span = self.task.file.span(part.index);
-            let inherited = part.inherited(span);
-            if !inherited.is_empty() {
-                let bytes: u64 = inherited.iter().map(|r| r.end - r.start).sum();
-                crate::ed2k::diagnostics::record(
-                    Some(self.task.id()),
-                    "resume",
-                    false,
-                    format_args!(
-                        "source={} piece={} inherited_bytes={bytes}",
-                        self.peer.source.serial(),
-                        part.index
-                    ),
-                );
+        let limit =
+            self.task
+                .h
+                .max_request_bytes()
+                .min(if scheduled { 64 * 1024 } else { BLOCK_SIZE }) as u64;
+        if let Some(work) = self.work.as_mut() {
+            if work.planned.is_none() {
+                work.planned = work
+                    .part
+                    .reserve(limit, self.task.file.span(work.part.index).end)?;
             }
-            self.work = Some(Work {
-                inherited,
-                pending: Vec::new(),
-                part: Arc::new(part),
-                lease: None,
-            });
+            if work.planned.is_some() || !work.pending.is_empty() {
+                return Ok(work.planned.clone());
+            }
+            self.work = None;
         }
-        let work = self.work.as_ref().ok_or(Wire)?;
-        // 请求按偏移递增，响应可以乱序。只从最后一条在途请求之后找空缺。
-        let after = work.pending.last().map_or(0, |p| p.window.interval().end);
-        let block = BLOCK_SIZE.min(self.task.h.max_request_bytes()) as u64;
-        if work.part.full() {
-            let end = self.task.file.span(work.part.index).end;
-            return Ok(Some(end..end));
+        let Some((part, block)) =
+            self.task
+                .claim(&self.remote, &mut self.cursor, self.peer.source, limit)
+        else {
+            return if self.task.needed(&self.remote) {
+                Ok(None)
+            } else {
+                Err(Ed2kError::Unavailable)
+            };
+        };
+        self.peer.set(PeerState::Transferring(part.index as u16));
+        let span = self.task.file.span(part.index);
+        let inherited = part.inherited(span)?;
+        if !inherited.is_empty() {
+            let bytes: u64 = inherited.iter().map(|r| r.end - r.start).sum();
+            crate::ed2k::diagnostics::record(
+                Some(self.task.id()),
+                "resume",
+                false,
+                format_args!(
+                    "source={} piece={} inherited_bytes={bytes}",
+                    self.peer.source.serial(),
+                    part.index
+                ),
+            );
         }
-        Ok(work.part.next(after, block))
+        self.work = Some(Work {
+            inherited,
+            planned: Some(block.clone()),
+            pending: Vec::new(),
+            part: Arc::new(part),
+            lease: None,
+        });
+        Ok(Some(block))
     }
 
     async fn issue(&mut self, prepared: Prepared) -> Result<bool> {
@@ -209,9 +225,11 @@ impl Session<'_> {
             }
         }
         let work = self.work.as_mut().ok_or(Wire)?;
+        work.planned = None;
         work.lease = Some(window.owner().clone());
         work.pending.push(Pending::new(window));
-        self.phase_end = Instant::now() + self.config.idle_timeout;
+        self.budget.renew();
+        self.phase_end = Instant::now() + self.budget.idle(self.config.idle_timeout);
         Ok(false)
     }
 
@@ -232,18 +250,25 @@ impl Session<'_> {
             self.task.file,
             self.caps.compression,
             self.caps.large,
-            self.config.idle_timeout,
+            self.budget.idle(self.config.idle_timeout),
         );
         let done = tokio::select! {
             biased;
             _ = self.link.main.cancelled() => return Err(Cancelled),
             res = read => res?,
         };
-        self.phase_end = Instant::now() + self.config.idle_timeout;
+        self.budget.renew();
+        self.phase_end = Instant::now() + self.budget.idle(self.config.idle_timeout);
         if !done {
+            pending.window.extend_until(self.budget.deadline);
             return Ok(false);
         }
-        let Pending { window, data, .. } = work.pending.remove(index);
+        let Pending {
+            window, data, sent, ..
+        } = work.pending.remove(index);
+        if let Some(timing) = self.budget.timing.as_mut() {
+            timing.received(sent.elapsed());
+        }
         let lease = window.owner().clone();
         let bytes = data.len();
         // 同一 Block 可能被拆成多个帧，压缩块还要等 zlib 校验结束。写入成功才允许下一个 Peer 继承。
@@ -252,11 +277,9 @@ impl Session<'_> {
             .h
             .write_chunk(window, data, bytes, work.part.clone())
             .await?;
-        Arc::get_mut(&mut work.part)
-            .ok_or(Wire)?
-            .written(window.interval())?;
+        let last = work.part.written(window.interval())?;
         drop(window);
-        if !work.part.full() {
+        if !last {
             return Ok(false);
         }
         self.commit(lease).await
@@ -290,12 +313,18 @@ impl Session<'_> {
                     ),
                 );
                 let span = self.task.file.span(work.part.index);
-                if !Arc::get_mut(&mut work.part)
-                    .ok_or(Wire)?
-                    .retry(std::mem::take(&mut work.inherited), span)
-                {
+                if let Some(disk) = &lease.run.managed {
+                    let invalid = if work.inherited.is_empty() {
+                        std::slice::from_ref(&span)
+                    } else {
+                        &work.inherited
+                    };
+                    disk.invalidate_written(invalid)?;
+                }
+                if !work.part.retry(std::mem::take(&mut work.inherited), span)? {
                     return Err(Ed2kError::Integrity(work.part.index as u16));
                 }
+                work.planned = None;
                 work.lease = Some(lease);
                 self.work = Some(work);
                 return Ok(false);
@@ -328,7 +357,7 @@ impl Session<'_> {
             let active = self.work.as_ref().and_then(|work| work.lease.clone());
             let channel = self.link.main.clone();
             let disk = self.config.disk;
-            let deadline = self.deadline;
+            let deadline = self.budget.deadline;
             let prepare = async {
                 let Some(span) = plan else {
                     return std::future::pending().await;
@@ -368,7 +397,7 @@ impl Session<'_> {
             tokio::select! {
                 biased;
                 _ = channel.cancelled() => return Err(Cancelled),
-                // 本机排队和发送受会话总时限约束，完成之后重新计对端空闲时间。
+                // 本机等候窗口不计入对端请求空闲时间。
                 _ = self.uploading.changed() => {
                     if self.stage == Stage::Serving {
                         self.phase_end = Instant::now() + self.config.idle_timeout;

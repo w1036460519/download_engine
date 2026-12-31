@@ -1,9 +1,5 @@
 //! 只经应用入口添加任务。在独立回环端检查实际通告、握手和正文。
 use super::*;
-#[path = "runtime/holepunch.rs"]
-mod holepunch;
-#[path = "runtime/holepunch_relay.rs"]
-mod holepunch_relay;
 #[path = "runtime/peer_lifecycle.rs"]
 mod peer_lifecycle;
 #[path = "runtime/pex_priority.rs"]
@@ -68,7 +64,6 @@ pub(crate) fn settings() -> BtConfig {
         tracker: Some(Client::new(tracker::settings()).unwrap()),
         dht: None,
         pex: None,
-        utp: None,
         session_timeout: TIME,
     }
 }
@@ -213,18 +208,14 @@ pub(crate) async fn stopped(site: &TcpListener) {
 }
 
 #[tokio::test]
-async fn tcp_download_does_not_require_a_free_udp_port() {
-    let occupied = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+async fn tcp_download_leaves_peer_udp_socket_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let app = open(&dir).await;
     let (site, remote) = (server().await, server().await);
-    let cfg = BtConfig {
-        utp: Some(Arc::new(download_kernel::runtime::BtUtp::after_tcp(
-            occupied.local_addr().unwrap(),
-            Arc::new(|a| a.ip().is_loopback()),
-        ))),
-        ..settings()
-    };
+    let udp = tokio::net::UdpSocket::bind(remote.local_addr().unwrap())
+        .await
+        .unwrap();
+    let cfg = settings();
     let mut task = app
         .add_bt(source(&dir, &site, true), Arc::new(cfg), false)
         .await
@@ -237,6 +228,10 @@ async fn tcp_download_does_not_require_a_free_udp_port() {
     wait(&mut task, BtState::Seeding).await;
     let (result, ()) = tokio::join!(app.shutdown(), stopped(&site));
     result.unwrap();
+    assert_eq!(
+        udp.try_recv(&mut [0; 1]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test]

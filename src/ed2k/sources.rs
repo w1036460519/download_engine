@@ -111,6 +111,9 @@ impl Candidate {
     /// 消费候选，显式拨号并驱动至 deadline。授权失效返回 Policy，未到重询时间返回 RetryAt。
     /// 完成或撤销 future 后释放连接。此调用不会自动转拨其他地址。
     pub async fn connect(self, deadline: Instant) -> Result<()> {
+        self.scheduled(deadline.into()).await
+    }
+    pub(crate) async fn scheduled(self, budget: super::timing::Budget<'_>) -> Result<()> {
         let addr = self.address.into();
         // 选定之后，用户、选项、有效期和地址策略始终归属同一条来源。撤销则终止这次连接。
         let mut config = self.config;
@@ -130,7 +133,7 @@ impl Candidate {
             config.expected_user = Some(user);
         }
         self.task
-            .drive(addr, None, config, deadline, Some(route))
+            .drive(addr, None, config, budget, Some(route))
             .await
     }
 }

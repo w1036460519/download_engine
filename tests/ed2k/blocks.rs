@@ -352,3 +352,20 @@ async fn out_of_order_middle_block_survives_disconnect() {
     assert_eq!(f.bytes(), bytes);
     f.close().await;
 }
+
+#[tokio::test]
+async fn integrity_failure_rolls_back_progress_and_never_publishes_invalid_data() {
+    let f = Fixture::new().await;
+    let t = f.small(b"real").await;
+    let hash = digest(b"real");
+    let (mut a, j) = start(&t, hash).await;
+    assert_eq!(read(&mut a).await.1, 0x47);
+    a.write_all(&response(hash, 0, b"fake")).await.unwrap();
+    assert_eq!(j.await.unwrap(), Err(Ed2kError::Integrity(0)));
+    let s = f.h.snapshot(t.id()).await.unwrap().task;
+    assert_eq!(
+        (s.written, s.verified, s.recoverable, s.shareable),
+        (0, 0, 0, 0)
+    );
+    f.close().await;
+}

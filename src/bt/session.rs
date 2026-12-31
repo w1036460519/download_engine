@@ -114,18 +114,12 @@ pub(super) async fn run(
     clock: Clock,
     from_pex: bool,
 ) -> Result<()> {
-    let utp = socket.utp();
-    if matches!(clock, Clock::Managed(_))
-        && let Some(stream) = &utp
-    {
-        stream.retain_bt();
-    }
     let status = match &clock {
         Clock::Managed(Some(activity)) => activity.state.clone(),
         _ => Arc::default(),
     };
 
-    let conn = super::diagnostics::connected(task.id, &negotiated, utp.is_some(), false);
+    let conn = super::diagnostics::connected(task.id, &negotiated, false);
     if matches!(clock, Clock::Managed(_)) {
         link.main
             .register_bt(config.peer_id, negotiated.peer_id, conn, status.clone())?;
@@ -177,10 +171,7 @@ pub(super) async fn run(
         choked: true,
         peer_interested: false,
     };
-    drive_established(
-        task, config, link, clock, peer_id, status, wire, pex, utp, false,
-    )
-    .await
+    drive_established(task, config, link, clock, peer_id, status, wire, pex, false).await
 }
 
 pub(crate) struct Established {
@@ -206,7 +197,6 @@ pub(super) async fn drive_established(
     status: Arc<crate::network::PeerStatus>,
     wire: Established,
     pex: Option<pex::Channel>,
-    utp: Option<crate::network::utp::Stream>,
     resumed: bool,
 ) -> Result<()> {
     let Established {
@@ -235,10 +225,6 @@ pub(super) async fn drive_established(
     if resumed && let (Some(channel), Some(ext)) = (&pex, &extensions) {
         channel.negotiate(ext);
     }
-    let punches = pex
-        .as_ref()
-        .filter(|_| extensions.is_some())
-        .and_then(|channel| channel.inbox(gate.clone()));
     let (uploads, rx) = upload::Queue::new();
     let (proofs, proof_rx) = mpsc::channel(64);
     let source = link.source;
@@ -283,9 +269,8 @@ pub(super) async fn drive_established(
         crate::diagnostics::bt(task.id, "peer_reused", false, format_args!("conn={conn}"));
     }
     super::bt_log!(
-        "peer.connected task={} utp={} mse={}",
+        "peer.connected task={} mse={}",
         task.id.1,
-        utp.is_some(),
         mode != Mode::Plain
     );
     let scoped = task.h.network().task_scoped();
@@ -302,7 +287,6 @@ pub(super) async fn drive_established(
             res
         },
         res = pex::serve(sender,writer.clone(),gate.clone())=>res,
-        res = pex::serve_punches(punches,writer.clone())=>res,
         res = upload::serve(task, config, rx, writer.clone(), &clock,&progress, negotiated_fast) => res,
         res = proof_upload::serve(task, source, config, proof_rx, writer, &clock), if tree => res,
     };
@@ -312,7 +296,7 @@ pub(super) async fn drive_established(
         session.interested,
         session.choked,
     );
-    // 先释放窗口与选片权，避免等待快照或 µTP 收尾时继续占用正文资源。
+    // 先释放窗口与选片权，避免等待快照时继续占用正文资源。
     let reason = match &result {
         _ if idle_exit => "Idle",
         Ok(()) => "Normal",
@@ -357,13 +341,6 @@ pub(super) async fn drive_established(
             .is_ok_and(|v| v.task.share == Share::TargetReached)
     {
         result?;
-    }
-    if let Some(stream) = utp {
-        tokio::select! {
-            biased;
-            res=task.revoked()=>return res,
-            res=tokio::time::timeout(config.idle_timeout.min(Duration::from_secs(5)),stream.close())=>res.map_err(|_|BtError::Timeout)??,
-        }
     }
     Ok(())
 }
@@ -714,9 +691,6 @@ impl Session<'_> {
     /// 暂停保留位图和已协商的身份。快速暂停再恢复也要先释放旧租约。
     async fn gate_changed(&mut self, paused: bool) -> Result<()> {
         self.progress.choke(false);
-        if let Some(channel) = &self.pex {
-            channel.reset_punches(self.gate.clone());
-        }
         super::bt_log!("peer.pause task={} paused={paused}", self.task.id.1);
         if !self.parked {
             self.parked = true;
@@ -1171,10 +1145,9 @@ impl Session<'_> {
             self.publish(true).await?;
         }
         if self.extensions.is_some() {
-            self.control(extension::hello_with_holepunch(
+            self.control(extension::hello(
                 Some(self.task.torrent().info.len()),
                 self.pex.as_ref().and_then(pex::Channel::settings),
-                self.pex.as_ref().is_some_and(pex::Channel::can_punch),
             ))
             .await?;
         }
@@ -1213,8 +1186,7 @@ impl Session<'_> {
                 Event::KeepAlive => {}
                 Event::Extended(id, body) => match self.extended(id, &body).await {
                     Err(BtError::Wire)
-                        if self.extensions.is_some()
-                            && matches!(id, extension::LOCAL | extension::HOLEPUNCH) =>
+                        if self.extensions.is_some() && matches!(id, extension::LOCAL) =>
                     {
                         reader.skip_invalid()?;
                         self.trace.mark(

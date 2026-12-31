@@ -137,13 +137,12 @@ impl Session {
 
     /// 已绑定的公开任务可以开启 PEX。只对后续建立且标识相符的连接生效。
     pub async fn enable_pex(&mut self, settings: pex::Settings) -> Result<()> {
-        self.enable_peer_exchange(settings, None, false).await
+        self.enable_peer_exchange(settings, false).await
     }
 
     pub(crate) async fn enable_peer_exchange(
         &mut self,
         settings: pex::Settings,
-        punches: Option<bool>,
         shared: bool,
     ) -> Result<()> {
         let Owner::Task(task) = &self.owner else {
@@ -158,7 +157,7 @@ impl Session {
         if self.channels.contains_key(&Source::Pex) {
             return Err(Error::Conflict.into());
         }
-        let driver = pex::Session::configured(task.clone(), settings, punches, shared).await?;
+        let driver = pex::Session::configured(task.clone(), settings, shared).await?;
         self.channels.insert(Source::Pex, Driver::Pex(driver));
         Ok(())
     }

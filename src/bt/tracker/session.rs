@@ -638,7 +638,6 @@ impl Session {
                             self.epoch,
                             settings.peer_id,
                             Grant {
-                                invitation: None,
                                 source: Source::Tracker,
                                 referral: None,
                                 remote,

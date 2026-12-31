@@ -4,7 +4,7 @@ use super::{Config, Ed2kError, Hash, Result};
 use crate::{
     Bandwidth, Direction,
     network::direct::{
-        Encoder, ReadHalf, WriteHalf, Writer,
+        Encoder, Writer,
         cipher::{Decoder, Input, Output},
     },
 };
@@ -119,8 +119,8 @@ impl Socket {
             .tx
             .map(|state| Box::new(Output::new(state)) as Box<dyn Encoder>);
         (
-            Input::new(ReadHalf::Tcp(input), self.rx),
-            Writer::with_encoder(WriteHalf::Tcp(output), budget, idle, encoder),
+            Input::new(input, self.rx),
+            Writer::with_encoder(output, budget, idle, encoder),
         )
     }
 

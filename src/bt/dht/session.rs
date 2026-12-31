@@ -206,7 +206,6 @@ impl Session {
                     round.epoch,
                     core.settings.peer_id,
                     Grant {
-                        invitation: None,
                         source: Source::Dht,
                         referral: None,
                         remote: None,

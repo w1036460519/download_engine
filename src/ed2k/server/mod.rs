@@ -185,8 +185,29 @@ impl Client {
     /// 每次拨号都复核常规地址和实际目标。不会采用 Server 下发的新端口。
     pub async fn start_with_policy(
         handle: &EngineHandle,
+        settings: Settings,
+        policy: Policy,
+    ) -> Result<Self> {
+        Self::start_inner(handle, settings, policy, None).await
+    }
+
+    pub(crate) async fn start_managed(
+        handle: &EngineHandle,
         mut settings: Settings,
         policy: Policy,
+    ) -> Result<Self> {
+        let mut updates = handle.ed_servers.subscribe();
+        if let Some(servers) = updates.borrow_and_update().as_ref() {
+            settings.servers.clone_from(servers);
+        }
+        Self::start_inner(handle, settings, policy, Some(updates)).await
+    }
+
+    async fn start_inner(
+        handle: &EngineHandle,
+        mut settings: Settings,
+        policy: Policy,
+        updates: Option<driver::Updates>,
     ) -> Result<Self> {
         let targets = settings.targets(&policy)?;
         let catalog = Arc::new(Catalog::new(
@@ -202,7 +223,13 @@ impl Client {
         let active = catalog.clone();
         tokio::spawn(async move {
             driver::run(
-                &lease, &settings, targets, &bandwidth, &tx, &active, &workers,
+                &lease,
+                &settings,
+                (targets, policy, updates),
+                &bandwidth,
+                &tx,
+                &active,
+                &workers,
             )
             .await;
             drop(lease);

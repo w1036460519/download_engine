@@ -1,4 +1,4 @@
-//! 已授权的 TCP 与 µTP 监听器。接受连接后先获得共享网络许可，查询驱动时只借用匹配配置的任务。
+//! 已授权的 TCP 监听器。接受连接后先获得共享网络许可，查询驱动时只借用匹配配置的任务。
 use super::{BtConfig, Ed2kConfig, Request, Runtime, edonkey};
 use crate::{
     EngineHandle, Error, Protocol, bt, ed2k,
@@ -11,7 +11,6 @@ use tokio::{
     task::JoinSet,
     time::{Instant, sleep, timeout_at},
 };
-use tokio_util::sync::CancellationToken;
 
 /// 每个入站端口独立确认关闭，重新上线只尝试原地址。
 pub(super) struct TcpControl {
@@ -71,32 +70,6 @@ impl Runtime {
         validate_timeout(config.session_timeout, config.connection.idle_timeout)?;
         self.listen(addr, None, Port::Bt(config, allow));
         Ok(())
-    }
-
-    /// 从配置的共享 UDP 端口接收公开任务。只有显式注册后才消费入站 SYN。
-    pub async fn listen_bt_utp(&mut self, config: Arc<BtConfig>) -> Result<(), Error> {
-        if self.utp_listener.is_some() {
-            return Err(Error::Conflict);
-        }
-        validate_timeout(config.session_timeout, config.connection.idle_timeout)?;
-        let port = config.utp.clone().ok_or(Error::InvalidInput)?;
-        port.bind_listeners(&self.handle).await;
-        for v6 in port.families() {
-            self.listeners.spawn(serve_utp(
-                self.handle.clone(),
-                self.requests.downgrade(),
-                self.stop_listeners.clone(),
-                config.clone(),
-                v6,
-            ));
-        }
-        self.utp_listener = Some(port);
-        Ok(())
-    }
-
-    /// 当前接受入站 µTP 的地址。离线、绑定失败、仅出站及未注册时均为空。
-    pub async fn bt_utp_addr(&self) -> Option<SocketAddr> {
-        self.utp_listener.as_ref()?.bound().await
     }
 
     /// 添加 ED2K 任务之前登记。低 ID 与 Kad 的回调和普通上传复用通告的 TCP 端口。
@@ -202,8 +175,7 @@ impl Runtime {
                             &requests,
                             &mut peers,
                             config,
-                            Stream::Tcp(stream),
-                            None,
+stream,
                         );
                     }
                     Port::Ed2k(config, inbox) => {
@@ -254,22 +226,18 @@ impl Runtime {
     }
 }
 
-// 只有获取了同一引擎的入站名额，才可以应答 µTP SYN 或读取 BT 握手。
+// 只有获取了同一引擎的入站名额，才可以读取 BT 握手。
 fn dispatch_bt(
     h: &EngineHandle,
     requests: &mpsc::Sender<Request>,
     peers: &mut JoinSet<()>,
     config: &Arc<BtConfig>,
     stream: Stream,
-    endpoint: Option<&bt::UtpEndpoint>,
 ) {
     let net = h.network();
     let Ok((epoch, _)) = net.peer_candidates(Protocol::Bt) else {
         return;
     };
-    if endpoint.is_some_and(|ep| ep.check(&net).is_err()) {
-        return;
-    }
     let Ok(address) = stream.peer_addr() else {
         return;
     };
@@ -303,58 +271,4 @@ fn dispatch_bt(
             let _ = bt::accept_shared(&handle, tasks, connection, stream, admission).await;
         }
     });
-}
-
-async fn serve_utp(
-    h: EngineHandle,
-    requests: mpsc::WeakSender<Request>,
-    stop: CancellationToken,
-    config: Arc<BtConfig>,
-    v6: bool,
-) {
-    let Some(port) = &config.utp else {
-        return;
-    };
-    let net = h.network();
-    let mut changes = super::jobs::Changes::new(&h);
-    let mut peers = JoinSet::new();
-    let listen = async {
-        loop {
-            if net.peer_candidates(Protocol::Bt).is_err() {
-                if changes.changed().await.is_err() {
-                    break;
-                }
-                continue;
-            }
-            let Ok(ep) = port.endpoint_for(&h, v6).await else {
-                sleep(Duration::from_secs(2)).await;
-                continue;
-            };
-            // 临时出站端口不得接收入站任务。网络换代后重试原通告端口。
-            if !port.accepts(&ep) {
-                ep.cancelled().await;
-                continue;
-            }
-            loop {
-                tokio::select! {
-                    biased;
-                    _=ep.cancelled()=>break,
-                    Some(_)=peers.join_next()=>continue,
-                    result=ep.accept()=>{
-                        let Ok(stream) = result else { break; };
-                        let Some(requests) = requests.upgrade() else { return; };
-                        dispatch_bt(&h, &requests, &mut peers, &config, Stream::Utp(stream), Some(&ep));
-                    }
-                }
-            }
-            // 旧网络尚在等待任务列表或带宽的会话也须释放对路由器的引用。
-            peers.shutdown().await;
-        }
-    };
-    tokio::select! {
-        biased;
-        _=stop.cancelled()=>{},
-        _=listen=>{},
-    }
-    peers.shutdown().await;
 }

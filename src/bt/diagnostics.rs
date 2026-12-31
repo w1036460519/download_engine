@@ -30,7 +30,6 @@ pub(crate) use bt_log;
 pub(super) fn connected(
     task: crate::TaskId,
     negotiated: &super::mse::Negotiated,
-    utp: bool,
     metadata: bool,
 ) -> u32 {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -41,7 +40,7 @@ pub(super) fn connected(
         "peer_connected",
         false,
         format_args!(
-            "incoming={} mode={:?} utp={utp} metadata={metadata} conn={conn} fast={}",
+            "incoming={} mode={:?} metadata={metadata} conn={conn} fast={}",
             negotiated.incoming, negotiated.mode, negotiated.fast
         ),
     );

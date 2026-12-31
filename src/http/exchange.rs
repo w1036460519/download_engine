@@ -30,10 +30,14 @@ impl Transfer<'_> {
     ) -> Result<RequestLease> {
         loop {
             let result = match owner {
-                Some(lease) => lease.reserve(self.disk, span.clone(), self.deadline).await,
+                Some(lease) => {
+                    lease
+                        .reserve(self.disk, span.clone(), self.attempt.deadline)
+                        .await
+                }
                 None => {
                     self.probe
-                        .reserve(self.disk, span.clone(), self.deadline)
+                        .reserve(self.disk, span.clone(), self.attempt.deadline)
                         .await
                 }
             };

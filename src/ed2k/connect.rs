@@ -66,11 +66,12 @@ struct Connector {
     budget: Bandwidth,
     features: hello::Features,
     approval: Authorization,
+    attempt: Option<std::time::Duration>,
 }
 impl Protocol for Connector {
     type Socket = Socket;
-    fn path(&self) -> crate::network::Path {
-        crate::network::Path::Tcp
+    fn attempt_budget(&self) -> Option<std::time::Duration> {
+        self.attempt
     }
     async fn dial(&self, address: SocketAddr) -> Result<Socket> {
         if !self.approval.valid(address) {
@@ -167,14 +168,21 @@ impl Task {
         config: Config,
         deadline: Instant,
     ) -> Result<()> {
-        self.drive(address, None, config, deadline, None).await
+        self.drive(address, None, config, deadline.into(), None)
+            .await
     }
 
     /// 接管已筛选的 TCP 入站连接，只服务当前任务已验证且获准的片。
     /// 返回或丢弃 future 时释放连接。未获授权的任务在握手前拒绝。
     pub async fn accept(&self, stream: TcpStream, config: Config, deadline: Instant) -> Result<()> {
-        self.drive(stream.peer_addr()?, Some(stream), config, deadline, None)
-            .await
+        self.drive(
+            stream.peer_addr()?,
+            Some(stream),
+            config,
+            deadline.into(),
+            None,
+        )
+        .await
     }
 
     pub(super) async fn drive(
@@ -182,9 +190,10 @@ impl Task {
         address: SocketAddr,
         stream: Option<TcpStream>,
         config: Config,
-        deadline: Instant,
+        budget: super::timing::Budget<'_>,
         approval: Option<Route>,
     ) -> Result<()> {
+        let deadline = budget.deadline;
         if config.user_hash == [0; 16]
             || config.idle_timeout.is_zero()
             || Instant::now().checked_add(config.idle_timeout).is_none()
@@ -233,6 +242,7 @@ impl Task {
                 budget: self.h.bandwidth(),
                 approval,
                 target_user: key,
+                attempt: budget.timing.as_ref().map(|t| t.connect_budget()),
             };
             let (link, stream, caps) = target
                 .open(
@@ -253,12 +263,12 @@ impl Task {
                     config.user_hash,
                 );
             }
-            self.run_peer(config, deadline, (link, stream, caps), epoch, sx)
-                .await
+            Ok::<_, Ed2kError>(((link, stream, caps), epoch, sx))
         };
-        timeout_at(deadline, transfer)
+        let (connection, epoch, sx) = timeout_at(deadline, transfer)
             .await
-            .map_err(|_| Ed2kError::Timeout)?
+            .map_err(|_| Ed2kError::Timeout)??;
+        self.run_peer(config, budget, connection, epoch, sx).await
     }
 
     pub(super) async fn open_reply(
@@ -295,6 +305,7 @@ impl Task {
         let approval = Authorization::Callback(reply);
         let connector = Connector {
             target_user: approval.handshake(config)?,
+            attempt: None,
             config,
             features: hello::Features::files(self, config, false),
             budget: self.h.bandwidth(),
@@ -313,7 +324,7 @@ impl Task {
     pub(super) async fn run_peer(
         &self,
         config: Config,
-        deadline: Instant,
+        mut budget: super::timing::Budget<'_>,
         (link, stream, caps): (Link, Socket, Capabilities),
         epoch: u64,
         mut sx: Option<super::sx::Session>,
@@ -335,7 +346,19 @@ impl Task {
             epoch,
             sx,
         )?;
-        let result = session::run(self, config, (stream, None), caps, link, peer, deadline).await;
+        if let Some(t) = budget.timing.as_mut() {
+            t.connected();
+        }
+        let fixed = budget.session.is_none();
+        let deadline = budget.deadline;
+        let run = session::run(self, config, (stream, None), caps, link, peer, budget);
+        let result = if fixed {
+            timeout_at(deadline, run)
+                .await
+                .map_err(|_| Ed2kError::Timeout)?
+        } else {
+            run.await
+        };
         if result == Err(Ed2kError::Cancelled)
             && self
                 .h

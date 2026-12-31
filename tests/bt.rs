@@ -37,8 +37,6 @@ mod pex;
 mod runtime;
 #[path = "bt/tracker.rs"]
 mod tracker;
-#[path = "bt/utp.rs"]
-mod utp;
 #[path = "bt/v2.rs"]
 mod v2;
 use common::TIME;

@@ -321,8 +321,11 @@ impl CallbackOffer<'_> {
             _=stop.cancelled()=>return Err(Ed2kError::Cancelled),
             r=timeout_at(until,open)=>r.map_err(|_|Ed2kError::Timeout)??,
         };
-        timeout_at(deadline, task.run_peer(config, deadline, conn, epoch, None))
-            .await
-            .map_err(|_| Ed2kError::Timeout)?
+        timeout_at(
+            deadline,
+            task.run_peer(config, deadline.into(), conn, epoch, None),
+        )
+        .await
+        .map_err(|_| Ed2kError::Timeout)?
     }
 }

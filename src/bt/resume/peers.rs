@@ -29,7 +29,7 @@ impl PeerRuntime {
         })
     }
     pub fn next(&self) -> Option<Instant> {
-        self.timing.lock().unwrap().next(false)
+        self.timing.lock().unwrap().next()
     }
 }
 
@@ -68,7 +68,7 @@ impl PeerPool {
                     }
                     let t = *p.timing.lock().unwrap();
                     let count = t.counts()[0];
-                    (count > 5).then_some((i, (count, t.next(false))))
+                    (count > 5).then_some((i, (count, t.next())))
                 })
                 .max_by_key(|x| x.1)?;
             let old = self.peers.swap_remove(i).id;
@@ -178,10 +178,7 @@ mod tests {
         assert_eq!(t.counts()[0], 6);
         assert_eq!(t.budget(Operation::Connect).as_secs(), 12);
         assert_eq!(t.budget(Operation::Handshake).as_secs(), 20);
-        assert_eq!(
-            t.next(false),
-            Some(now + std::time::Duration::from_secs(70))
-        );
+        assert_eq!(t.next(), Some(now + std::time::Duration::from_secs(70)));
         pool.get(id).unwrap().timing.lock().unwrap().connected();
         assert!(pool.admit(b, 1, |_| false).is_none());
         for _ in 0..6 {

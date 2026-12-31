@@ -2,7 +2,7 @@
 
 本文按轻取 Rust 内核支持的范围说明 Tracker 通告和 Peer 通信。消息编号按网络报文取值，Rust 类型用于对照源码。标为“本实现”的限制仅适用于当前内核。
 
-[通信时序](#flow) · [Tracker 通告](#tracker) · [Peer 握手与正文](#peer-wire) · [扩展消息与打洞](#extensions)
+[通信时序](#flow) · [Tracker 通告](#tracker) · [Peer 握手与正文](#peer-wire) · [扩展消息](#extensions)
 
 多字节整数均采用大端字节序。`u8`、`u16`、`u32`、`u64` 分别占 1、2、4、8 字节。`[N]` 表示固定 N 字节。bencode 的整数用 `i数字e` 表示，字节串用十进制字节长度、冒号和内容表示，字典用 `d...e` 包裹。
 
@@ -30,7 +30,7 @@ sequenceDiagram
         K->>T: Regular（本站到期）
         T-->>K: 新候选
     and 正文传输
-        K->>P: TCP 或 µTP 建连、BT 握手
+        K->>P: TCP 建连、BT 握手
         P-->>K: 扩展能力、Bitfield 或 Have
         K->>P: Interested
         P-->>K: Unchoke 或指定分片的 Allowed Fast
@@ -346,7 +346,7 @@ struct Query {
 
 <a id="extensions"></a>
 
-## 4. 扩展消息与打洞
+## 4. 扩展消息
 
 [扩展握手](../src/bt/extension.rs) 使用消息 ID 20、扩展 ID 0。字典 `m` 把扩展名映射到接收方指定的 ID。下表是本机公布的编号，发送时使用对端公布的编号。比如对端将 `ut_metadata` 映射到 7，发给它的请求就用 7。
 
@@ -354,7 +354,6 @@ struct Query {
 | --- | --- | --- |
 | 1 | `ut_metadata` | `msg_type` 为 0 请求、1 数据、2 拒绝。`piece` 为元数据块序号。数据消息另带 `total_size` 元数据总字节数，字典后紧跟原始块 |
 | 2 | [ut_pex](../src/bt/pex/wire.rs) | `added`、`dropped` 是新增和撤销的 IPv4 端点，`added6`、`dropped6` 为 IPv6。`added.f`、`added6.f` 为每个新增端点对应的标志字节 |
-| 3 | [ut_holepunch](../src/bt/pex/punch/wire.rs) | `kind: u8` 消息类型、`family: u8` 地址族（0 为 IPv4、1 为 IPv6）、4 或 16 字节 IP、`port: u16` 端口，末尾为 `code: u32` |
 
 ### 4.1 元数据交换（BEP 9）
 
@@ -371,17 +370,3 @@ struct Query {
 ### 4.2 对端交换（BEP 11）
 
 `ut_pex` 用 bencode 字典发送地址变化。IPv4 端点由 4 字节 IP 和 2 字节端口组成，IPv6 端点由 16 字节 IP 和 2 字节端口组成。标志串与新增端点按位置一一对应，例如 `added.f[0]` 描述 `added` 的第一个端点。撤销引荐只代表发送方不再推荐该端点，其他来源仍可能提供相同地址。
-
-### 4.3 A 通过 B 联系 C（BEP 55）
-
-| kind | Rust 结构 | 消息中的地址 | 末尾 code |
-| --- | --- | --- | --- |
-| 0 | `Rendezvous(SocketAddr)` | A 希望连接的 C | 0 |
-| 1 | `Connect(SocketAddr)` | 接收方要连接的另一端 | 0 |
-| 2 | `Error(SocketAddr, u32)` | 原请求中的目标端点 | 非零错误码 |
-
-本实现发送时始终写入 4 字节 `code`，接收时也接受前两种消息省略零码。
-
-1. A 已连接 B，B 也已连接 C。A 向 B 发送 `Rendezvous(C)`，请求 B 协调。
-2. B 向 A 发送 `Connect(C)`，向 C 发送 `Connect(A)`。若无法协调，可向 A 回复 `Error(C, code)`，其中错误码非零。
-3. A 和 C 分别向对方尝试 µTP 建连，然后进行 BT 握手。B 不转发正文，也无法仅凭两次通知写出确认双方成功。

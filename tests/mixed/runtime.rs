@@ -71,7 +71,6 @@ fn bt_config() -> rt::BtConfig {
         tracker: Some(Tracker::new(tracker::settings()).unwrap()),
         dht: None,
         pex: None,
-        utp: None,
         session_timeout: TIME,
     }
 }

@@ -41,7 +41,7 @@ impl Server {
             *live = None;
         }
         if live.is_none() {
-            let client = server::Client::start_with_policy(
+            let client = server::Client::start_managed(
                 h,
                 self.config.settings.clone(),
                 self.config.policy.clone(),
@@ -181,12 +181,16 @@ impl Services {
         let Some(server) = &self.server else {
             return Ok(None);
         };
-        server
-            .upgrade()
-            .ok_or(Error::Closed)?
-            .discover(h, task, cfg.allow.clone())
-            .await
-            .map(Some)
+        let server = server.upgrade().ok_or(Error::Closed)?;
+        if h.ed_servers
+            .borrow()
+            .as_ref()
+            .unwrap_or(&server.config.settings.servers)
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        server.discover(h, task, cfg.allow.clone()).await.map(Some)
     }
     async fn kad(
         &self,

@@ -6,8 +6,8 @@ async fn authorized_assistance_after_all_native_routes_and_revoke_only_the_assis
     let id = task(&h, Bt, "bt").await;
     let mut invited = invited(1);
     invited.routes.push(Route {
-        path: Path::Utp,
-        address: addr(1),
+        path: Path::Tcp,
+        address: addr(3),
     });
     let src = source(&h, id, invited).await;
     let direct = channel(&h, source(&h, id, spec(Bt, 2)).await).await;
@@ -22,13 +22,13 @@ async fn authorized_assistance_after_all_native_routes_and_revoke_only_the_assis
         .await
         .unwrap();
     assert_eq!(driver.call(0).route.path, Path::Tcp);
-    assert_eq!(driver.call(1).route.path, Path::Utp);
+    assert_eq!(driver.call(1).route.address, addr(3));
     assert_eq!(driver.call(2).route.address, addr(201));
     assert_eq!(h.network().path(cid), Some(Path::Assisted));
     assert_eq!(service.calls(), 1);
     assert_eq!(
         h.network().stats(src).unwrap().last_failure,
-        Some((Path::Utp, Failure::Timeout))
+        Some((Path::Tcp, Failure::Timeout))
     );
     drop(service);
     let other = direct.connect(driver.clone(), None).await.unwrap();
@@ -106,30 +106,18 @@ async fn private_missing_expired_disabled_proxy_and_http_skip_service() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn strict_proxy_never_dials_udp_or_accepts_direct_inbound() {
+async fn strict_proxy_never_accepts_direct_inbound() {
     let mut p = policy();
     p.proxy = Some(Proxy {
         address: addr(2),
         profile: 1,
     });
     let (h, w) = start(limits(), p);
-    let id = task(&h, Bt, "proxy").await;
-    let mut sp = invited(1);
-    sp.routes[0].path = Path::Utp;
-    let c = channel(&h, source(&h, id, sp).await).await;
-    let d = Driver::script([]);
-    assert_eq!(
-        c.connect(d.clone(), Some(Arc::new(Service::default())))
-            .await,
-        Err(NetworkError::Policy)
-    );
     assert_eq!(
         h.network().inbound(addr(1), None).err(),
         Some(NetworkError::Policy)
     );
-    assert_eq!(d.count(), 0);
     assert_eq!(h.network().usage().recent_dials, 0);
-    drop(c);
     close(h, w).await;
 }
 

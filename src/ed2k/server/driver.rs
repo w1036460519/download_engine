@@ -7,7 +7,6 @@ use super::{
 };
 use crate::{
     Bandwidth, Direction, Error,
-    backoff::ED2K_SERVER,
     ed2k::{Ed2kError, Result},
     network::{NetworkError, ServerAttempt, ServerLease, direct::CryptoWorkers},
 };
@@ -33,7 +32,8 @@ impl Candidate {
         if stable {
             self.failures = 0;
         }
-        let delay = ED2K_SERVER.failed(&mut self.failures);
+        self.failures = self.failures.saturating_add(1);
+        let delay = Duration::from_secs((15 * u64::from(self.failures)).min(300));
         self.backoff = Some((Instant::now() + delay, reason));
     }
 }
@@ -80,10 +80,26 @@ fn plan<'a>(
     Ok(Plan::Wait(at, server, reason))
 }
 
+pub(super) type Updates = watch::Receiver<Option<Vec<SocketAddrV4>>>;
+
+// 在下一次选址时合并，保留同一目标的退避。已登录会话不因配置变化中断。
+fn reconcile(candidates: &mut Vec<Candidate>, targets: Vec<Target>) {
+    candidates.retain(|c| targets.iter().any(|t| t.server == c.target.server));
+    for target in targets {
+        if !candidates.iter().any(|c| c.target.server == target.server) {
+            candidates.push(Candidate {
+                target,
+                failures: 0,
+                backoff: None,
+            });
+        }
+    }
+}
+
 pub(super) async fn run(
     lease: &ServerLease,
     settings: &Settings,
-    targets: Vec<Target>,
+    (targets, policy, mut updates): (Vec<Target>, super::Policy, Option<Updates>),
     bw: &Bandwidth,
     state: &watch::Sender<State>,
     catalog: &Catalog,
@@ -92,14 +108,8 @@ pub(super) async fn run(
     let mut budgets = HashMap::new();
     let login = wire::login(settings, catalog.peer_crypt);
     let mut changes = lease.changes();
-    let mut candidates: Vec<_> = targets
-        .into_iter()
-        .map(|target| Candidate {
-            target,
-            failures: 0,
-            backoff: None,
-        })
-        .collect();
+    let mut candidates = Vec::new();
+    reconcile(&mut candidates, targets);
     let mut waiting = None;
     while !lease.cancel.is_cancelled() {
         changes.borrow_and_update();
@@ -109,6 +119,19 @@ pub(super) async fn run(
                 _ = lease.cancel.cancelled() => break,
                 _ = changes.changed() => continue,
             }
+        }
+        if let Some(rx) = updates.as_mut()
+            && rx.has_changed().unwrap_or(false)
+        {
+            let Some(servers) = rx.borrow_and_update().clone() else {
+                break;
+            };
+            let mut new_settings = settings.clone();
+            new_settings.servers = servers;
+            let Ok(next) = new_settings.targets(&policy) else {
+                break;
+            };
+            reconcile(&mut candidates, next);
         }
         // 最短的 ID 回复为 6 字节帧头加 4 字节 ID，预算无法容纳时不发起空拨号。
         let fits = bw.fits_control(Direction::Upload, login.len())
@@ -139,6 +162,12 @@ pub(super) async fn run(
                 tokio::select! {
                     _ = lease.cancel.cancelled() => break,
                     _ = changes.changed() => continue,
+                    _ = async {
+                        if let Some(rx) = &mut updates {
+                            if rx.changed().await.is_ok() { rx.mark_changed(); }
+                            else { updates = None; }
+                        }
+                    }, if updates.is_some() => continue,
                     _ = sleep_until(retry_at) => continue,
                 }
             }
@@ -231,6 +260,32 @@ async fn sign_in(
 mod tests {
     use super::*;
 
+    #[test]
+    fn changing_candidates_preserves_backoff_and_adds_due_addresses_once() {
+        let target = |port| {
+            let server = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+            Target {
+                server,
+                remote: server,
+                obfuscated: false,
+            }
+        };
+        let mut candidates = Vec::new();
+        reconcile(&mut candidates, vec![target(4661), target(4662)]);
+        candidates[1].failed(Ed2kError::Timeout, false);
+        let deadline = candidates[1].backoff;
+        reconcile(
+            &mut candidates,
+            vec![target(4662), target(4663), target(4663)],
+        );
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].target.server.port(), 4662);
+        assert_eq!(candidates[0].backoff, deadline);
+        assert_eq!(candidates[0].failures, 1);
+        assert_eq!(candidates[1].backoff, None);
+        assert_eq!(candidates[1].failures, 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn stable_session_restarts_only_its_own_server_delay() {
         let candidate = |port| {
@@ -266,6 +321,13 @@ mod tests {
         assert_eq!(
             b.backoff.unwrap().0,
             Instant::now() + Duration::from_secs(30)
+        );
+        for _ in 0..300 {
+            b.failed(Ed2kError::Timeout, false);
+        }
+        assert_eq!(
+            b.backoff.unwrap().0,
+            Instant::now() + Duration::from_secs(300)
         );
     }
 }

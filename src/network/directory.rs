@@ -15,15 +15,14 @@ pub struct SourceStats {
     pub elapsed: Duration,                     // 最近一次尝试耗时
 }
 
-/// 只有内建 BT 出站驱动可以按候选合并计费。公开登记的 scope 不能冒充驱动授权。
+/// 内建 BT 出站使用与调度器匹配的冷却时间。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Registration {
     Standard,
     Bt,
 }
 
-/// 凭证按路径分开保存，名额在候选最后一条路径释放时归还。
-/// 经验证的跨任务身份、HTTP、入站等普通来源仍按原来的独立登记计费。
+/// 每条独立登记占用一个来源名额。
 #[derive(Default)]
 pub(super) struct Directory {
     bindings: HashMap<Source, Binding>,
@@ -32,39 +31,15 @@ pub(super) struct Directory {
 
 #[derive(Default)]
 struct Quota {
-    total: usize,
     tasks: HashMap<TaskId, usize>,
-    // 仅用于内建 BT 出站。候选编号不跨实例、寻址版本或地址复用。
-    paths: HashMap<PeerRef, usize>,
 }
 
 impl Quota {
-    fn add(&mut self, source: Source, kind: Registration) {
-        if kind != Registration::Standard
-            && let Some(peer) = source.peer
-        {
-            let paths = self.paths.entry(peer).or_default();
-            *paths += 1;
-            if *paths > 1 {
-                return;
-            }
-        }
-        self.total += 1;
+    fn add(&mut self, source: Source) {
         *self.tasks.entry(source.task).or_default() += 1;
     }
 
-    fn release(&mut self, source: Source, kind: Registration) {
-        if kind != Registration::Standard
-            && let Some(peer) = source.peer
-            && let Some(paths) = self.paths.get_mut(&peer)
-        {
-            *paths -= 1;
-            if *paths != 0 {
-                return;
-            }
-            self.paths.remove(&peer);
-        }
-        self.total -= 1;
+    fn release(&mut self, source: Source) {
         if let Some(count) = self.tasks.get_mut(&source.task) {
             *count -= 1;
             if *count == 0 {
@@ -76,7 +51,7 @@ impl Quota {
 
 impl Directory {
     pub fn occupied(&self) -> usize {
-        self.quota.total
+        self.bindings.len()
     }
 
     pub fn get(&self, key: &Source) -> Option<&Binding> {
@@ -88,14 +63,14 @@ impl Directory {
     }
 
     fn insert(&mut self, source: Source, binding: Binding) {
-        self.quota.add(source, binding.kind);
+        self.quota.add(source);
         let old = self.bindings.insert(source, binding);
         debug_assert!(old.is_none());
     }
 
     pub fn remove(&mut self, source: &Source) {
-        if let Some(b) = self.bindings.remove(source) {
-            self.quota.release(*source, b.kind);
+        if self.bindings.remove(source).is_some() {
+            self.quota.release(*source);
         }
     }
 
@@ -103,7 +78,7 @@ impl Directory {
         self.bindings.retain(|source, b| {
             let retain = keep(source, b);
             if !retain {
-                self.quota.release(*source, b.kind);
+                self.quota.release(*source);
             }
             retain
         });
@@ -216,7 +191,6 @@ impl Network {
                 !address_ok(r.address)
                     || match r.path {
                         Path::Tcp => false,
-                        Path::Utp => protocol != Protocol::Bt,
                         Path::ServerCallback => !matches!(
                             spec.endpoint,
                             Endpoint::Ed2k {
@@ -255,15 +229,21 @@ impl Network {
         }
         spec.routes.sort_by_key(|r| (r.path, r.address));
         spec.routes.dedup();
-        // 只有内建的、单地址的独占拨号可按候选计费。协调路径仍有自己的临时授权。
-        let target = if kind != Registration::Standard {
-            match (&spec.endpoint, spec.routes.as_slice(), &spec.invitation) {
-                (Endpoint::Bt { verified: None, .. }, [route], None) => Some(route.address),
-                _ => return Err(Error::InvalidInput.into()),
-            }
-        } else {
-            None
-        };
+        if kind == Registration::Bt
+            && !matches!(
+                (&spec.endpoint, spec.routes.as_slice(), &spec.invitation),
+                (
+                    Endpoint::Bt { verified: None, .. },
+                    [Route {
+                        path: Path::Tcp,
+                        ..
+                    }],
+                    None
+                )
+            )
+        {
+            return Err(Error::InvalidInput.into());
+        }
         let mut peer = None;
         let mut blocked = None;
         let mut existing = None;
@@ -275,15 +255,6 @@ impl Network {
             }
             if src.task != task || kind != b.kind || b.spec.endpoint != spec.endpoint {
                 continue;
-            }
-            if let Some(address) = target
-                && b.spec
-                    .routes
-                    .first()
-                    .is_some_and(|route| route.address == address)
-            {
-                peer = src.peer;
-                blocked = blocked.max(b.blocked);
             }
             if spec.scope == b.spec.scope
                 && (protocol == Protocol::Http || verified || b.spec.routes == spec.routes)
@@ -315,13 +286,7 @@ impl Network {
             return Ok(src);
         }
         let quota = &s.sources.quota;
-        if let (Some(_), Some(candidate)) = (target, peer) {
-            // 一种寻址版本至多登记 TCP、普通 µTP 和协调 µTP 各一条。
-            let paths = quota.paths.get(&candidate).ok_or(NetworkError::Stale)?;
-            if limits.sources == 0 || *paths >= limits.routes.min(3) {
-                return Err(NetworkError::Capacity);
-            }
-        } else if quota.tasks.get(&task).copied().unwrap_or_default() >= limits.sources {
+        if quota.tasks.get(&task).copied().unwrap_or_default() >= limits.sources {
             return Err(NetworkError::Capacity);
         }
         let serial = next_id()?;

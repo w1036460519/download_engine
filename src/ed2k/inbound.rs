@@ -251,7 +251,7 @@ pub(crate) async fn accept_shared(
         caps,
         link,
         peer,
-        deadline,
+        deadline.into(),
     )
     .await
 }

@@ -7,11 +7,11 @@ pub use edonkey::{
     Ed2kCallback, Ed2kConfig, Ed2kIncoming, Ed2kKad, Ed2kServer, Ed2kState, Ed2kTask,
 };
 mod bittorrent;
-pub use bittorrent::{BtConfig, BtDht, BtSource, BtState, BtTask, BtUtp, TrackerInput};
+pub use bittorrent::{BtConfig, BtDht, BtSource, BtState, BtTask, TrackerInput};
 mod dispatch;
-mod retry;
+mod http;
 
-pub use retry::RetryPolicy;
+pub use crate::http::RetryPolicy;
 
 use crate::{
     ControlBudget, EngineHandle, Error, Management, TaskId, controller,
@@ -144,11 +144,41 @@ pub struct Runtime {
     listeners: tokio::task::JoinSet<()>,
     tcp: Vec<inbound::TcpControl>,
     network_change: tokio::sync::Mutex<()>,
-    utp_listener: Option<Arc<BtUtp>>,
     stop_listeners: tokio_util::sync::CancellationToken,
 }
 
 impl Runtime {
+    /// watch 保存最新快照。没有活动任务时也保留，暂停和排队期间无需遍历任务。
+    pub fn configure_discovery(
+        &self,
+        trackers: Vec<String>,
+        servers: Vec<std::net::SocketAddrV4>,
+    ) -> Result<(), Error> {
+        if trackers.len() > 4096
+            || servers.len() > 64
+            || servers
+                .iter()
+                .any(|a| !crate::network::address_ok((*a).into()))
+        {
+            return Err(Error::InvalidInput);
+        }
+        self.handle.default_trackers.send_if_modified(|old| {
+            if *old == trackers {
+                return false;
+            }
+            *old = trackers;
+            true
+        });
+        self.handle.ed_servers.send_if_modified(|old| {
+            if old.as_ref() == Some(&servers) {
+                return false;
+            }
+            *old = Some(servers);
+            true
+        });
+        Ok(())
+    }
+
     pub async fn open_trial(config: Config, app_data: impl Into<PathBuf>) -> Result<Self, Error> {
         Self::open(config, app_data, false).await
     }
@@ -193,7 +223,6 @@ impl Runtime {
             stop_listeners: Default::default(),
             tcp: Vec::new(),
             network_change: Default::default(),
-            utp_listener: None,
         })
     }
 
@@ -248,10 +277,6 @@ impl Runtime {
             })
             .await
             .map_err(|_| Error::Draining)?;
-        }
-        if online && let Some(port) = &self.utp_listener {
-            // 重新上线应先完成本地绑定尝试。单个 UDP 端口失败不影响其他传输。
-            port.bind_listeners(&self.handle).await;
         }
         Ok(())
     }

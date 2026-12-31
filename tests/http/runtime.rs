@@ -848,3 +848,42 @@ async fn server_wait_above_budget_stays_failed_and_shutdown_releases_running_pro
     assert_eq!(app.management().list().await.unwrap().len(), 2);
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn task_scoped_pause_drains_a_partial_http_window_before_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Runtime::open_task_scoped(settings(), dir.path())
+        .await
+        .unwrap();
+    let (listener, addr) = listen().await;
+    let file = dir.path().join("out");
+    let mut task = app
+        .add_http(&format!("http://{addr}/file"), file.clone(), DISK, false)
+        .await
+        .unwrap();
+    let id = task.id();
+    let mut s = next(&listener).await;
+    exchange(
+        &mut s,
+        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"v1\"\r\n\r\nabcdef",
+    )
+    .await;
+    assert_eq!(wait_written(&app, id, 6).await.recoverable, 0);
+    apply(&app, Command::Pause(Target::Task(id))).await;
+    wait(&mut task, HttpState::Paused).await;
+    assert_eq!(
+        app.management()
+            .snapshot(id)
+            .await
+            .unwrap()
+            .task
+            .recoverable,
+        6
+    );
+    apply(&app, Command::Resume(Target::Task(id))).await;
+    let head=exchange(next(&listener).await,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-7/8\r\nContent-Length: 2\r\nETag: \"v1\"\r\n\r\ngh").await;
+    assert!(head.contains("\r\nRange: bytes=6-\r\nIf-Range: \"v1\"\r\n"));
+    wait(&mut task, HttpState::Completed).await;
+    assert_eq!(fs::read(&file).unwrap(), b"abcdefgh");
+    app.shutdown().await.unwrap();
+}

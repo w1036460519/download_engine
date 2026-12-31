@@ -1,8 +1,5 @@
 //! 一个实例只有一个调度循环。暂停保留通告时钟，换网重建授权，元数据绑定保留原会话。
-use super::{
-    Approval, Attachment, Bound, BtConfig, BtState, Status,
-    peers::{Peers, Transport},
-};
+use super::{Approval, Attachment, Bound, BtConfig, BtState, Status, peers::Peers};
 use crate::{
     Download, EngineHandle, Error, TaskId,
     bt::{
@@ -192,18 +189,8 @@ impl Context {
             && let Some(pex) = &self.config.pex
             && !enabled.contains(&Source::Pex)
         {
-            let mut pex = pex.clone();
-            // App 共用任务通告，不随 µTP 自动开放打洞。
-            let punches = if self.h.network().task_scoped() {
-                None
-            } else if let Some(utp) = &self.config.utp {
-                pex.port = utp.exchange_port(pex.port).await;
-                Some(utp.allow_invites)
-            } else {
-                None
-            };
             session
-                .enable_peer_exchange(pex, punches, self.h.network().task_scoped())
+                .enable_peer_exchange(pex.clone(), self.h.network().task_scoped())
                 .await
                 .map_err(Peer)?;
         }
@@ -551,19 +538,18 @@ impl Driver {
             None
         };
         let hints = restored.as_ref().or(ctx.explicit.as_ref());
+        let mut defaults = ctx.h.default_trackers.subscribe();
+        if slot.is_some() {
+            let urls = defaults.borrow_and_update().clone();
+            plan.apply_defaults(&ctx.h, ctx.id, urls)
+                .await
+                .map_err(|e| Peer(e.into()))?;
+        }
         ctx.activate(bound, session, hints).await?;
-        let transport = match &ctx.config.utp {
-            Some(port) if port.tcp_first => {
-                Transport::TcpFirst(port.clone(), Arc::new(ctx.h.clone()))
-            }
-            Some(port) => Transport::Utp(port.endpoint(&ctx.h).await.map_err(Peer)?),
-            None => Transport::Tcp,
-        };
         let mut peers = Peers::new(
             ctx.id,
             &ctx.limits,
             epoch,
-            transport,
             matches!(bound, Bound::Pending(_)),
             plan,
             &ctx.peer_slots,
@@ -592,6 +578,10 @@ impl Driver {
                 } else if slot.is_none() {
                     return Ok(None);
                 }
+            }
+            if matches!(state, BtState::Resolving | BtState::Downloading) && defaults.has_changed().unwrap_or(false) {
+                let urls = defaults.borrow_and_update().clone();
+                plan.apply_defaults(&ctx.h, ctx.id, urls).await.map_err(|e| Peer(e.into()))?;
             }
             // 丢弃发现等待会取消在途通告和查询，但保留站点时钟及候选授权。
             // Peer future 必须继续被轮询，才能释放窗口、读取 EOF 和响应强制关闭。
@@ -672,6 +662,10 @@ impl Driver {
             tokio::select! {
                 r = changed.changed() => r.map_err(|e| Peer(e.into()))?,
                 _ = async {if let Some(rx)=&mut pieces {let _=rx.changed().await;}}, if pieces.is_some() => peers.activate(),
+                _ = defaults.changed(), if matches!(state, BtState::Resolving | BtState::Downloading) => {
+                    // 重新检查下载权限后再消费最新快照。
+                    defaults.mark_changed();
+                }
                 event = live.changed() => {
                     peers.refresh(&mut live, bound, ctx.h.network().task_scoped());
                     match event {

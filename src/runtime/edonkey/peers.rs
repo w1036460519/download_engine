@@ -1,10 +1,8 @@
 //! 断线后的排位不占连接。每轮仅调度当前仍获授权的候选，独立记录各条回调路径的退避。
-use super::{Ed2kCallback, Ed2kConfig, Ed2kError, Result, Task, server, services::Files};
+use super::{Ed2kCallback, Ed2kConfig, Result, Task, server, services::Files};
 use crate::ed2k::inbound::{Expected, Inbox, Pending};
-use crate::{
-    Error,
-    network::{AttemptId, Limits, NetworkError, Path},
-};
+use crate::ed2k::timing::Timing;
+use crate::network::{AttemptId, Limits, Path};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::{
     collections::{HashMap, HashSet},
@@ -46,12 +44,12 @@ enum Key {
     Server(server::Endpoint),
     Kad([u8; 16], Path, SocketAddrV4),
 }
-type Attempt = BoxFuture<'static, (Key, Result<()>)>;
+type Attempt = BoxFuture<'static, (Key, Timing, Result<()>)>;
 
 #[derive(Default)]
 pub(super) struct Peers {
     busy: HashSet<Key>,
-    retry: HashMap<Key, Instant>,
+    retry: HashMap<Key, Timing>,
     pending: FuturesUnordered<Attempt>,
 }
 
@@ -77,7 +75,7 @@ impl Round<'_> {
             .peers
             .retry
             .get(&key)
-            .copied()
+            .and_then(|t| t.next)
             .unwrap_or(self.now)
             .max(due);
         if at > self.now {
@@ -88,17 +86,18 @@ impl Round<'_> {
         self.peers.busy.insert(key);
         true
     }
-    fn push(&self, key: Key, work: impl Future<Output = Result<()>> + Send + 'static) {
-        self.peers
-            .pending
-            .push(Box::pin(async move { (key, work.await) }));
+    fn push(&self, key: Key, work: impl Future<Output = (Timing, Result<()>)> + Send + 'static) {
+        self.peers.pending.push(Box::pin(async move {
+            let (timing, result) = work.await;
+            (key, timing, result)
+        }));
     }
 
     fn callbacks(
         &mut self,
         files: &Files,
         cfg: &Ed2kConfig,
-        deadline: Instant,
+        ttl: Duration,
         incoming: Option<&Delivery>,
     ) -> Result<()> {
         let Some(incoming) = incoming else {
@@ -123,12 +122,14 @@ impl Round<'_> {
                 }
                 let tracking = s.tracking.clone();
                 let deliver = incoming.clone();
+                let mut timing = self.peers.retry.remove(&key).unwrap_or_default();
                 self.push(key, async move {
-                    tracking
-                        .callback_via(&peer, c, deadline, |id| {
+                    let result = tracking
+                        .callback_via(&peer, c, timing.begin(ttl), |id| {
                             deliver.receive(id, Ed2kCallback::Server(peer.clone()))
                         })
-                        .await
+                        .await;
+                    (timing, result)
                 });
             }
         }
@@ -147,12 +148,14 @@ impl Round<'_> {
                 let tracking = k.tracking.clone();
                 let peer = peer.clone();
                 let deliver = incoming.clone();
+                let mut timing = self.peers.retry.remove(&key).unwrap_or_default();
                 self.push(key, async move {
-                    tracking
-                        .callback_via(&peer, c, deadline, |id| {
+                    let result = tracking
+                        .callback_via(&peer, c, timing.begin(ttl), |id| {
                             deliver.receive(id, Ed2kCallback::Kad(peer.clone()))
                         })
-                        .await
+                        .await;
+                    (timing, result)
                 });
             }
         }
@@ -197,7 +200,13 @@ impl Peers {
             .map(|p| (p.address, p))
             .collect();
         let now = Instant::now();
-        let deadline = now + cfg.session_timeout;
+        let ttl = cfg.session_timeout;
+        // 优先未尝试的直连来源，随后按独立的退避截止时间排序。
+        candidates.sort_by_key(|peer| {
+            self.retry
+                .get(&Key::Direct(peer.address()))
+                .and_then(|t| t.next)
+        });
         let mut round = Round {
             known,
             limit: limits.per_task.min(limits.connections).min(limits.sources),
@@ -213,6 +222,7 @@ impl Peers {
             if !round.ready(key, position.map_or(now, |p| p.retry_at)) {
                 continue;
             }
+            let mut timing = round.peers.retry.remove(&key).unwrap_or_default();
             if cfg.udp_reask
                 && let Some(p) = position
                 && let Some(udp) = p.udp
@@ -222,46 +232,34 @@ impl Peers {
                 let task = task.clone();
                 let allow = cfg.allow.clone();
                 round.push(key, async move {
-                    task.reask_udp(p, allow, deadline).await.map(|_| ())
+                    let result = task.reask_udp(p, allow, now + ttl).await.map(|_| ());
+                    (timing, result)
                 });
             } else {
-                round.push(key, peer.connect(deadline));
+                round.push(key, async move {
+                    let result = peer.scheduled(timing.begin(ttl)).await;
+                    (timing, result)
+                });
             }
         }
-        round.callbacks(files, cfg, deadline, delivery)?;
+        round.callbacks(files, cfg, ttl, delivery)?;
         // 只记住当前快照仍有的端点。轮换大量地址不会累积历史重试条目。
-        round
-            .peers
-            .retry
-            .retain(|key, until| *until > now && round.known.contains(key));
+        round.peers.retry.retain(|key, _| round.known.contains(key));
         Ok(round.next)
     }
 
     pub async fn finished(&mut self, limits: Limits) -> Result<()> {
-        let Some((key, result)) = self.pending.next().await else {
+        let Some((key, mut timing, result)) = self.pending.next().await else {
             return std::future::pending().await;
         };
         self.busy.remove(&key);
-        let now = Instant::now();
-        let until = match result {
-            Err(Ed2kError::Network(NetworkError::RetryAt(at))) => {
-                at.max(now + Duration::from_millis(200))
-            }
-            Err(
-                Ed2kError::Network(NetworkError::Capacity)
-                | Ed2kError::Kernel(Error::Busy | Error::Draining),
-            ) => now + Duration::from_millis(500),
-            Err(
-                Ed2kError::Handshake
-                | Ed2kError::Wire
-                | Ed2kError::Integrity(_)
-                | Ed2kError::HashSet
-                | Ed2kError::Compression,
-            ) => now + Duration::from_secs(300),
-            _ if !matches!(key, Key::Direct(_)) => now + Duration::from_secs(60),
-            _ => now + limits.retry.max(Duration::from_secs(1)),
+        let minimum = if matches!(key, Key::Direct(_)) {
+            limits.retry.max(Duration::from_secs(1))
+        } else {
+            Duration::from_secs(60)
         };
-        self.retry.insert(key, until);
+        timing.finish(result, Instant::now(), minimum);
+        self.retry.insert(key, timing);
         result
     }
 }

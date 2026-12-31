@@ -117,7 +117,7 @@ async fn route_types_and_expiration_are_checked_before_consuming_a_source_slot()
         (Bt, Path::ServerCallback),
         (Bt, Path::Buddy),
         (Http, Path::UdpCallback),
-        (Ed2k, Path::Utp),
+        (Bt, Path::UdpCallback),
     ] {
         let id = task(&h, p, &format!("{path:?}")).await;
         let mut proposed = spec(p, 1);

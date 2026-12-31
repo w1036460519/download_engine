@@ -66,7 +66,6 @@ fn config(allowed: Arc<AtomicBool>) -> BtConfig {
             peer: Arc::new(|a| a.port() != 4),
             forward: Arc::new(|_, _| false),
         }),
-        utp: None,
         session_timeout: Duration::from_secs(30),
     }
 }

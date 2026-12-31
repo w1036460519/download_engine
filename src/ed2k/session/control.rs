@@ -164,6 +164,7 @@ impl Session<'_> {
                         self.caps.callback
                     ),
                 );
+                self.budget.renew();
                 self.stage = Stage::Active
             }
             OUT if self.stage == Stage::Active && frame.data.is_empty() => {

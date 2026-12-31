@@ -158,7 +158,7 @@ struct Service<'a> {
     writer: &'a Writer,
     channel: &'a ChannelLease,
     compress: bool,
-    deadline: Instant,
+    deadline: Option<Instant>,
     busy: &'a watch::Sender<bool>,
 }
 
@@ -169,7 +169,9 @@ impl Service<'_> {
             .channel
             .bind(h.upload_ready(self.task.id, range.clone()).await?)?;
         let mut start = range.start;
-        let until = self.deadline;
+        let until = self
+            .deadline
+            .unwrap_or_else(|| Instant::now() + self.config.idle_timeout);
         while start < range.end {
             let end = range
                 .end
@@ -282,7 +284,7 @@ pub(super) async fn serve(
     writer: Writer,
     mut rx: mpsc::Receiver<Job>,
     busy: watch::Sender<bool>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     while let Some(job) = rx.recv().await {
         busy.send_replace(true);

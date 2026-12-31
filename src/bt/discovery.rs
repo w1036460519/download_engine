@@ -1,6 +1,6 @@
 //! 磁链显式地址、Tracker、DHT 和 PEX 共用候选的实例、网络版本、有效期和撤销检查。
 mod session;
-use super::{BtError, Config, MagnetTask, Metadata, Task, UtpEndpoint, connect::Route};
+use super::{BtError, Config, MagnetTask, Metadata, Task, connect::Route};
 use crate::{EngineHandle, TaskId, controller::SourcePhase};
 use futures_util::future::join_all;
 pub(crate) use session::{ExplicitPeers, Live};
@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// 发现的对端进入候选集和建立实际连接前都要检查的地址策略。
-pub type PeerPolicy = crate::network::utp::AddressPolicy;
+pub type PeerPolicy = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
 
 /// 来源的独立开关。所有来源共用任务选定的身份。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -28,20 +28,17 @@ pub enum Source {
 
 #[derive(Clone)]
 pub(super) struct Grant {
-    pub invitation: Option<Arc<super::pex::Invitation>>, // BEP 55 一次性连接通知，不能作为普通直连授权
-    pub source: Source,                                  // 单个会话的授权，不在不同任务之间合并
-    pub remote: Option<[u8; 20]>,                        // Tracker 普通列表中的预期握手标识
-    pub until: Option<Instant>,                          // 只限制新拨号，显式地址随会话撤销
-    pub session: CancellationToken,                      // 关闭发现会话同时撤销关联连接
+    pub source: Source,                      // 单个会话的授权，不在不同任务之间合并
+    pub remote: Option<[u8; 20]>,            // Tracker 普通列表中的预期握手标识
+    pub until: Option<Instant>,              // 只限制新拨号，显式地址随会话撤销
+    pub session: CancellationToken,          // 关闭发现会话同时撤销关联连接
     pub referral: Option<CancellationToken>, // PEX 最后一个引荐方离开时撤销尚未完成的握手
     pub allow: PeerPolicy,                   // 实际拨号前复查对应来源的地址策略
 }
 
 impl Grant {
     fn available(&self, now: Instant) -> bool {
-        self.until.is_none_or(|deadline| deadline > now)
-            && self.live()
-            && self.invitation.as_ref().is_none_or(|t| t.available(now))
+        self.until.is_none_or(|deadline| deadline > now) && self.live()
     }
 
     fn live(&self) -> bool {
@@ -88,9 +85,6 @@ pub struct Peer {
 pub(crate) struct Activity {
     pub peer: Arc<super::resume::PeerRuntime>,
     pub metadata: Option<Arc<super::MetadataPool>>,
-    /// 同一轮只允许尝试一次协调连接。失败后仍要遵守普通直连的退避。
-    pub coordinated: std::sync::atomic::AtomicBool,
-    pub(super) introduction: std::sync::Mutex<Option<crate::network::Introduction>>,
     pub state: Arc<crate::network::PeerStatus>,
     /// 唯一消费者为此地址的会话。只合并重新评估的机会，不承载消息和块数据。
     pub wakeup: tokio::sync::Notify,
@@ -105,23 +99,10 @@ impl Activity {
         Self {
             peer,
             metadata,
-            coordinated: Default::default(),
-            introduction: Default::default(),
             state: Default::default(),
             wakeup: Default::default(),
             verified: Default::default(),
         }
-    }
-    /// 从 B 的发送队列一直保留到网络层实际发放拨号许可。未能开始时随尝试释放。
-    pub(super) fn expect_dial(&self, task: &Task, epoch: u64) {
-        self.introduction
-            .lock()
-            .unwrap()
-            .get_or_insert_with(|| task.h.network().awaiting_connect(task.id(), epoch));
-    }
-
-    pub(super) fn dialing(&self) {
-        self.introduction.lock().unwrap().take();
     }
 }
 
@@ -233,9 +214,9 @@ impl Owner {
 }
 
 impl Peer {
-    pub(crate) fn piece_delay(&self, invited: bool) -> Option<Instant> {
+    pub(crate) fn piece_delay(&self) -> Option<Instant> {
         match &self.owner {
-            Owner::Task(t) => t.delayed_address(self.address, invited),
+            Owner::Task(t) => t.delayed_address(self.address),
             Owner::Magnet(_) => None,
         }
     }
@@ -261,13 +242,6 @@ impl Peer {
         self.grants
             .iter()
             .any(|g| matches!(g.source, Source::Explicit) && g.available(Instant::now()))
-    }
-
-    pub(crate) fn invited(&self) -> bool {
-        let now = Instant::now();
-        self.grants
-            .iter()
-            .any(|g| g.invitation.is_some() && g.available(now))
     }
 
     /// 仅用于显示及地址筛选，私有对端的授权随此对象携带。
@@ -323,21 +297,13 @@ impl Peer {
     }
 
     fn authorize(&self, config: Config) -> super::Result<(Config, Origin<'_>)> {
-        self.authorize_route(config, false)
-    }
-
-    fn authorize_route(
-        &self,
-        config: Config,
-        invited: bool,
-    ) -> super::Result<(Config, Origin<'_>)> {
         if self.epoch != self.owner.handle().network().epoch() {
             return Err(BtError::Cancelled);
         }
         let mut grants = Vec::new();
         let mut denied = false;
         for g in &self.grants {
-            if g.invitation.is_some() != invited || !g.available(Instant::now()) {
+            if !g.available(Instant::now()) {
                 continue;
             }
             if !(g.allow)(self.address) {
@@ -387,19 +353,6 @@ impl Peer {
     }
 
     /// 对已绑定的文件任务启动一条受控 TCP 会话。必须使用通告时的本机标识。
-    pub async fn connect(&self, config: Config, deadline: Instant) -> super::Result<()> {
-        self.connect_with(None, config, deadline).await
-    }
-
-    /// 从指定 µTP 端口连接此候选。沿用原发现会话的地址授权、版本和撤销条件。
-    pub async fn connect_utp(
-        &self,
-        endpoint: &UtpEndpoint,
-        config: Config,
-        deadline: Instant,
-    ) -> super::Result<()> {
-        self.connect_with(Some(endpoint), config, deadline).await
-    }
 
     pub(crate) async fn resume_tcp(
         &self,
@@ -417,120 +370,17 @@ impl Peer {
         handoff.resume(task, config, origin, deadline).await
     }
 
-    async fn connect_with(
-        &self,
-        utp: Option<&UtpEndpoint>,
-        config: Config,
-        deadline: Instant,
-    ) -> super::Result<()> {
+    pub async fn connect(&self, config: Config, deadline: Instant) -> super::Result<()> {
         let Owner::Task(task) = &self.owner else {
             return Err(BtError::Unsupported);
         };
         let (config, origin) = self.authorize(config)?;
-        task.drive(
-            Route::Dial(self.address, utp),
-            config,
-            deadline,
-            Some(origin),
-        )
-        .await
-    }
-
-    /// 直连已经失败才调用。来源快照可能早于 PEX 到达，因此按当前在线的引荐方复核。
-    pub(crate) async fn rendezvous(&self, deadline: Instant) -> Option<super::pex::Invitation> {
-        let Owner::Task(task) = &self.owner else {
-            return None;
-        };
-        if !self.current()
-            || self.epoch != task.h.network().epoch()
-            || self.activity.as_ref().is_some_and(|a| a.state.connected())
-        {
-            return None;
-        }
-        super::pex::request(task, self.address, deadline, self.activity.as_deref()).await
-    }
-
-    /// 打洞只允许一次握手。收到 CONNECT 的 C 使用一次性邀请，A 使用原候选和 B 的答复。
-    pub(crate) async fn punch(
-        &self,
-        endpoint: &UtpEndpoint,
-        config: Config,
-        deadline: Instant,
-        reply: Option<&super::pex::Invitation>,
-    ) -> super::Result<()> {
-        let Owner::Task(task) = &self.owner else {
-            return Err(BtError::Unsupported);
-        };
-        if let Some(activity) = &self.activity
-            && activity
-                .coordinated
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(BtError::Cancelled);
-        }
-        let (config, origin) = self.authorize_route(config, reply.is_none())?;
-        let ticket = reply
-            .or_else(|| origin.grants.iter().find_map(|g| g.invitation.as_deref()))
-            .ok_or(BtError::Cancelled)?;
-        if !ticket.claim() {
-            return Err(BtError::Cancelled);
-        }
-        if reply.is_none()
-            && let Some(activity) = &self.activity
-        {
-            // 被邀请端 C 不经过发起端的等待队列。
-            activity.expect_dial(task, self.epoch);
-        }
-        let round = ticket.round;
-        let result = task
-            .drive(
-                Route::Punch(self.address, endpoint, ticket),
-                config,
-                deadline,
-                Some(origin),
-            )
-            .await;
-        if !self.activity.as_ref().is_some_and(|a| a.state.connected()) {
-            if matches!(
-                result,
-                Err(BtError::Network(crate::network::NetworkError::Capacity))
-            ) {
-                // 这是失败后的瞬时占用。不能据此把资源不足推断为对方 NAT 失败。
-                super::bt_log!(
-                    "punch.capacity task={} round={round} usage={:?}",
-                    task.id().1,
-                    task.h.network().usage()
-                );
-            }
-            super::bt_log!(
-                "punch.failed task={} round={round} result={result:?}",
-                task.id().1
-            );
-        }
-        result
+        task.drive(Route::Dial(self.address), config, deadline, Some(origin))
+            .await
     }
 
     /// 为已明确允许公开发现的磁力任务取回元数据。解析出私有标志会拒绝继续。
     pub async fn fetch(&self, config: Config, deadline: Instant) -> super::Result<Metadata> {
-        self.fetch_with(None, config, deadline).await
-    }
-
-    /// 使用 µTP 获取候选元数据，沿用同一发现会话的授权。
-    pub async fn fetch_utp(
-        &self,
-        endpoint: &UtpEndpoint,
-        config: Config,
-        deadline: Instant,
-    ) -> super::Result<Metadata> {
-        self.fetch_with(Some(endpoint), config, deadline).await
-    }
-
-    async fn fetch_with(
-        &self,
-        utp: Option<&UtpEndpoint>,
-        config: Config,
-        deadline: Instant,
-    ) -> super::Result<Metadata> {
         let Owner::Magnet(task) = &self.owner else {
             return Err(BtError::Unsupported);
         };
@@ -538,7 +388,7 @@ impl Peer {
         let result = tokio::select! {
             biased;
             _=origin.closed()=>Err(BtError::Cancelled),
-            result=task.fetch_at(self.address,config,deadline,self.epoch,utp,self.activity.as_ref())=>result,
+            result=task.fetch_at(self.address,config,deadline,self.epoch,self.activity.as_ref())=>result,
         };
         if result.is_ok() {
             super::bt_log!(

@@ -2,12 +2,6 @@
 use super::*;
 use crate::transfer::WindowConfig;
 
-impl ConnectionId {
-    pub(crate) fn for_test() -> Self {
-        Self(next_id().unwrap())
-    }
-}
-
 pub(super) fn isolated(sources: usize, routes: usize, deadline: Duration) -> Network {
     let pool = Pool::new(
         WindowConfig {

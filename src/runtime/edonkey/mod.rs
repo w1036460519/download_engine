@@ -62,7 +62,9 @@ impl Ed2kConfig {
             return Err(Error::InvalidInput.into());
         }
         if let Some(s) = &self.server {
-            s.settings.validate(&s.policy)?;
+            if !s.settings.servers.is_empty() {
+                s.settings.validate(&s.policy)?;
+            }
             if (s.settings.user_hash, s.settings.port, s.policy.peer_crypt)
                 != (c.user_hash, c.port, c.crypt)
             {

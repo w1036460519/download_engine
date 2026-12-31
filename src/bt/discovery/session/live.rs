@@ -153,7 +153,6 @@ impl Session {
                     *epoch,
                     self.local,
                     Grant {
-                        invitation: None,
                         source,
                         remote: None,
                         until: None,

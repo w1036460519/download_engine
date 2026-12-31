@@ -110,6 +110,16 @@ impl Managed {
         }
     }
 
+    // 协议指定哪些区间必须重下。物理覆盖不变，未校验字节仍不可分享。
+    pub(crate) fn invalidate_written(&self, ranges: &[Range<u64>]) -> Result<(), Error> {
+        let mut state = self.ledger.lock().map_err(|_| Error::Storage)?;
+        for r in ranges {
+            state.selected.remove(r.clone());
+        }
+        self.written.store(state.selected.bytes, Ordering::Release);
+        Ok(())
+    }
+
     fn record_write(&self, state: &mut Ledger, range: Range<u64>) {
         for (part, span) in self.manifest.slices(range.clone()) {
             if part.selected {

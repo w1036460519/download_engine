@@ -2,6 +2,7 @@
 use super::WriteHalf;
 use crate::{Bandwidth, Direction::Upload, Error, transfer::RequestLease};
 use std::{io, sync::Arc, time::Duration};
+use tokio::io::AsyncWriteExt;
 use tokio::{
     sync::{Mutex, MutexGuard},
     time::timeout,
@@ -38,7 +39,9 @@ impl Output {
     fn try_write(&mut self, header: &[u8], data: &[u8]) -> io::Result<usize> {
         match self.encoder.as_mut() {
             Some(encoder) => encoder.try_write(&self.socket, header, data),
-            None => self.socket.pair(header, data),
+            None => self
+                .socket
+                .try_write_vectored(&[io::IoSlice::new(header), io::IoSlice::new(data)]),
         }
     }
 }

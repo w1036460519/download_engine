@@ -5,8 +5,11 @@ mod exchange;
 mod mux;
 mod piece;
 mod ranges;
+mod schedule;
 pub(crate) use piece::HttpLayout;
 pub use piece::HttpPiece;
+pub(crate) use schedule::Attempt;
+pub use schedule::RetryPolicy;
 mod wire;
 pub(crate) use wire::control_get;
 
@@ -178,7 +181,7 @@ struct Transfer<'a> {
     probe: &'a Probe,
     id: TaskId,
     disk: DiskId,
-    deadline: Instant,
+    attempt: &'a Attempt,
     // 网络 future 退出时仍保留下载名额，收尾完毕后才能启动下一轮。
     download: tokio::sync::OnceCell<Lease>,
 }
@@ -324,8 +327,15 @@ impl Client {
         disk: DiskId,
         deadline: Instant,
     ) -> Result<()> {
-        self.run_until(h, id, url, disk, deadline, &Default::default())
-            .await
+        self.run_until(
+            h,
+            id,
+            url,
+            disk,
+            &Attempt::new(deadline, None, 0),
+            std::future::pending(),
+        )
+        .await
     }
 
     pub(crate) async fn run_until(
@@ -334,10 +344,11 @@ impl Client {
         id: TaskId,
         raw: &str,
         disk: DiskId,
-        deadline: Instant,
-        stop: &tokio_util::sync::CancellationToken,
+        attempt: &Attempt,
+        stop: impl Future<Output = ()>,
     ) -> Result<()> {
         self.validate_window(h)?;
+        let deadline = attempt.deadline;
         let (url, fingerprint) = request_source(raw)?;
         if Instant::now() >= deadline {
             return Err(HttpError::Timeout);
@@ -348,7 +359,7 @@ impl Client {
             probe: &probe,
             id,
             disk,
-            deadline,
+            attempt,
             download: tokio::sync::OnceCell::new(),
         };
         // 持久化失败时，控制器先回复错误再撤销网络。同一轮就绪时保留原始错误。
@@ -356,7 +367,7 @@ impl Client {
             biased;
             res=timeout_at(deadline,self.receive(&job,url))=>res.unwrap_or(Err(HttpError::Timeout)),
             _=probe.run().cancelled()=>Err(HttpError::Cancelled),
-            _=stop.cancelled()=>Err(HttpError::Cancelled),
+            _=stop=>Err(HttpError::Cancelled),
         };
         // 暂停时写盘可能比取消信号先返回。只有本轮传输凭证失效才按取消处理。
         let result = match received {
@@ -406,7 +417,7 @@ impl Client {
             }
             let previous = resume.as_ref().filter(|layout|
                 !fresh && matches!(&layout.evidence, Evidence::Http{representation: r, ..} if *r == representation));
-            let (channel, mut wire) = self.open(job, &url, epoch).await?;
+            let (channel, mut wire) = self.open(job, &url, epoch, job.attempt.spent()).await?;
             let block = self.config.block_size.get() as u64;
             // 探测范围不能跨过第一片的边界。
             let probe_end = block.min(piece::MIN_PIECE_SIZE);

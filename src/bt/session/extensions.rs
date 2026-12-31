@@ -10,27 +10,20 @@ impl Session<'_> {
         let ext = self.extensions.as_mut().ok_or(BtError::Wire)?;
         match id {
             // BEP 10 以增量更新同一张编号表，不能漏掉暂停期间的停用或改号。
-            // 发送端和会合队列仍受当前连接的暂停信号约束。
+            // 发送端仍受当前连接的暂停信号约束。
             0 => {
-                ext.update_with_holepunch(
+                ext.update(
                     body,
                     self.pex.as_ref().and_then(pex::Channel::settings).is_some(),
-                    self.pex.as_ref().is_some_and(pex::Channel::can_punch),
                 )?;
                 crate::bt::bt_log!(
-                    "peer.extensions task={} conn={:?} pex={} holepunch={}",
+                    "peer.extensions task={} conn={:?} pex={}",
                     self.task.id.1,
                     self.link.main.connection(),
                     ext.pex.is_some(),
-                    ext.holepunch.is_some()
                 );
                 if let Some(channel) = &self.pex {
                     channel.negotiate(ext);
-                }
-            }
-            extension::HOLEPUNCH => {
-                if let Some(channel) = &self.pex {
-                    channel.holepunch(body)?;
                 }
             }
             extension::PEX => {

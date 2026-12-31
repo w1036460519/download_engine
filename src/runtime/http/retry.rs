@@ -2,25 +2,14 @@
 use super::HttpState;
 use crate::{
     Error,
-    http::{HttpError, retryable_status},
-    network::{Failure, NetworkError},
+    http::{HttpError, RetryPolicy, retryable_status},
+    network::NetworkError,
 };
 use std::{io::ErrorKind, time::Duration};
 use tokio::time::Instant;
 
-#[derive(Clone, Copy, Debug)]
-pub struct RetryPolicy {
-    /// 首次请求以外允许的自动重试数。零表示首次传输失败后不重试。
-    pub max_retries: u8,
-    pub initial_delay: Duration,
-    /// 本地退避上限。服务器指定更长等待时，停止自动重试并保留错误。
-    pub max_delay: Duration,
-    /// 每轮驱动独立的总时限。协议的空闲超时另行生效。
-    pub attempt_timeout: Duration,
-}
-
 impl RetryPolicy {
-    pub(super) fn validate(self) -> Result<(), Error> {
+    pub(in crate::runtime) fn validate(self) -> Result<(), Error> {
         let now = Instant::now();
         if self.initial_delay.is_zero()
             || self.initial_delay > self.max_delay
@@ -61,35 +50,16 @@ impl RetryPolicy {
                 delay
             }
             HttpError::Status(status) if retryable_status(status) => Duration::ZERO,
-            HttpError::Timeout
-            | HttpError::Incomplete
-            | HttpError::Kernel(Error::TimedOut)
-            | HttpError::Network(
-                NetworkError::Stale
-                | NetworkError::Failed(Failure::Timeout | Failure::Unreachable | Failure::Refused),
-            )
-            | HttpError::Io(
-                ErrorKind::ConnectionReset
-                | ErrorKind::ConnectionAborted
-                | ErrorKind::BrokenPipe
-                | ErrorKind::ConnectionRefused
-                | ErrorKind::NotConnected
-                | ErrorKind::UnexpectedEof
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::HostUnreachable,
-            ) => Duration::ZERO,
+            HttpError::Kernel(Error::TimedOut) | HttpError::Network(NetworkError::Stale) => {
+                Duration::ZERO
+            }
+            error if error.transport_interrupted() => Duration::ZERO,
             _ => return failed,
         };
         if *retries >= self.max_retries {
             return failed;
         }
-        let mut delay = self.initial_delay;
-        for _ in 0..*retries {
-            delay = delay.saturating_mul(2).min(self.max_delay);
-            if delay == self.max_delay {
-                break;
-            }
-        }
+        let delay = self.delay(*retries);
         *retries += 1;
         now.checked_add(delay.max(server)).map_or(failed, wait)
     }
@@ -98,6 +68,7 @@ impl RetryPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::Failure;
 
     fn policy() -> RetryPolicy {
         RetryPolicy {

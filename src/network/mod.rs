@@ -13,7 +13,7 @@ mod expiry;
 mod fixture;
 pub(crate) use expiry::Expiry;
 mod kad;
-pub(crate) use discovery::{DhtLease, Discovery, DiscoveryKind, Introduction};
+pub(crate) use discovery::{DhtLease, Discovery, DiscoveryKind};
 pub(crate) use kad::{KadLease, KadRound};
 mod planner;
 pub(crate) use planner::CallbackAttempt;
@@ -22,7 +22,6 @@ mod server;
 pub(crate) use server::{ServerAttempt, ServerLease};
 mod types;
 pub(crate) mod udp;
-pub(crate) mod utp;
 
 use crate::{Direction, Error, Protocol, TaskId, controller::Target, transfer::Pool};
 pub(crate) use directory::Registration;
@@ -112,7 +111,6 @@ pub struct Usage {
     pub dht_bound: bool,     // 共享的 DHT 套接字只占一个物理连接名额
     pub kad_bound: bool,     // 共享的 Kad2 端口独立占一个物理名额
     pub kad_queries: usize,  // 在途 UDP 查询，与其他协议共同受拨号和单 IP 上限约束
-    pub utp_bound: bool,     // µTP 端口复用，连接额度按独立会话占用
     pub ed2k_server: bool,   // Server 占用一个名额，已计入 dialing 或 connected
     pub discoveries: usize,  // 正在解析、拨号或接收响应的来源发现请求
     pub probes: usize,       // 正在验证协助路径，包含在拨号计数内
@@ -143,7 +141,6 @@ struct State {
     bt_grants: CancellationToken, // 单独关闭 P2P 时撤销 BT 发现授权，保留 HTTP 网络版本
     dht: Option<CancellationToken>, // 由监听任务退出时释放
     kad: Option<kad::Port>,       // ED2K 协议暂停时保留端口并撤销本轮查询
-    utp: [Option<CancellationToken>; 2], // 切换网络后撤销端口及全部会话
     bt_paused: bool,              // 全局或 BT 暂停期间禁止服务和查询
     bt_generation: u64,           // 丢弃暂停前已排队的响应
     ed2k_paused: bool,            // 全局或 ED2K 暂停期间关闭 Server 并禁止重拨
@@ -152,8 +149,6 @@ struct State {
     discoveries: HashMap<(TaskId, u8), discovery::Request>,
     // 每个受阻的 BT 任务只有一个短期请求，Tracker 和 Peer 共用。
     bt_waiting: VecDeque<(TaskId, Instant)>,
-    // 同一任务等待共同邻居应答的数量。只影响该任务的新发现请求，不占物理拨号名额。
-    introductions: HashMap<(TaskId, u64), usize>,
     disabled: HashSet<TaskId>,
     privacy: HashMap<TaskId, bool>,
     private_torrents: HashSet<TaskId>, // 由已验证的元数据锁定，通用来源登记不能自行声明授权
@@ -208,7 +203,6 @@ impl Network {
                 bt_grants: CancellationToken::new(),
                 dht: None,
                 kad: None,
-                utp: [None, None],
                 bt_paused: false,
                 bt_generation: 0,
                 ed2k_paused: false,
@@ -216,7 +210,6 @@ impl Network {
                 server_link: None,
                 discoveries: HashMap::new(),
                 bt_waiting: VecDeque::new(),
-                introductions: HashMap::new(),
                 disabled: HashSet::new(),
                 privacy: HashMap::new(),
                 private_torrents: HashSet::new(),
@@ -371,7 +364,6 @@ impl Network {
             dht_bound: s.dht.is_some(),
             kad_bound: s.kad.is_some(),
             kad_queries: s.kad_queries(),
-            utp_bound: s.utp.iter().any(Option::is_some),
             ed2k_server: s.server_link.is_some(),
             discoveries: s.discoveries.len(),
             probes: s.probes(),
@@ -616,11 +608,7 @@ impl Network {
             {
                 let s = self.inner.lock().unwrap();
                 debug_assert!(s.closed);
-                if s.dht.is_none()
-                    && s.utp.iter().all(Option::is_none)
-                    && s.kad.is_none()
-                    && s.server_owner.is_none()
-                {
+                if s.dht.is_none() && s.kad.is_none() && s.server_owner.is_none() {
                     return;
                 }
             }
