@@ -716,6 +716,7 @@ version = "0.1.2"
 dependencies = [
  "axum",
  "download-kernel",
+ "download-libtorrent-sys",
  "download-protocol",
  "futures-util",
  "getrandom 0.4.4",
@@ -727,6 +728,13 @@ dependencies = [
  "tokio-util",
  "tower-http",
  "tracing",
+]
+
+[[package]]
+name = "download-libtorrent-sys"
+version = "0.1.2"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

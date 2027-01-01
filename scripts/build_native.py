@@ -105,6 +105,8 @@ def build(platform, target, output):
     args = ["cargo", "zigbuild" if linux else "rustc", "--release", "--locked",
             "-p", "download-kernel-native", "--target", f"{target}.{GLIBC}" if linux else target,
             "--lib", "--message-format=json-render-diagnostics"]
+    if env.get("LIBTORRENT_CHECK") == "true":
+        args.extend(["--features", "libtorrent-check"])
     if not linux:
         args.extend(["--crate-type", "staticlib" if platform.extension == "a" else "cdylib"])
     if target.endswith("-linux-android"):
@@ -133,7 +135,7 @@ def check_ios_link(library, targets):
             "-Wl,-dead_strip", "-Wl,-u,_engine_start", "-Wl,-u,_engine_get_port", "-Wl,-u,_engine_stop",
             "-Xlinker", "-force_load", "-Xlinker", library,
             "-framework", "Security", "-framework", "CoreFoundation",
-            "-framework", "SystemConfiguration", "-framework", "Network", "-lresolv", "-o", OUT / f"link-{target}",
+            "-framework", "SystemConfiguration", "-framework", "Network", "-lresolv", "-lc++", "-o", OUT / f"link-{target}",
         ], check=True)
 
 

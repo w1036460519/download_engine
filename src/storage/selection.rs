@@ -54,7 +54,9 @@ impl Database {
             }
             state.completed = done == plan.selected;
             if state.completed {
-                state.completed_at_ms.get_or_insert_with(crate::task::now_ms);
+                state
+                    .completed_at_ms
+                    .get_or_insert_with(crate::task::now_ms);
             } else {
                 state.completed_at_ms = None;
             }

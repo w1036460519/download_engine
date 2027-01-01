@@ -57,6 +57,13 @@ fn start() -> Result<i32, i32> {
     if let Some(e) = guard.as_mut() {
         return e.port().map(|_| 0);
     }
+    #[cfg(feature = "libtorrent-check")]
+    {
+        static CHECKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !CHECKED.get_or_init(download_libtorrent_sys::session_check) {
+            return Err(-1);
+        }
+    }
     let host = Arc::new(Host::default());
     let runtime = Builder::new_multi_thread()
         .worker_threads(3)

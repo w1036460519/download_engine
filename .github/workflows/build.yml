@@ -10,6 +10,10 @@ on:
         type: choice
         options: [all, macos, ios, android, linux, windows]
         default: all
+      libtorrent:
+        description: 链接已发布的 libtorrent 依赖并执行 Session 自检
+        type: boolean
+        default: false
       publish:
         description: 发布正式版本（仅限 all）
         type: boolean
@@ -27,6 +31,7 @@ jobs:
     uses: ./.github/workflows/test.yml
     with:
       target: ${{ inputs.target }}
+      libtorrent: ${{ inputs.libtorrent }}
       publish: ${{ inputs.publish }}
 
   release:

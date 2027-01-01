@@ -1,6 +1,6 @@
 # 轻取自研 Rust 内核 · 需求与验收
 
-HTTP(S)、BitTorrent 和 ED2K 共用任务调度、连接管理、动态限速和持久化。仓库根目录是唯一的 [Cargo 工作区](Cargo.toml)。正式库独立实现三种协议，libtorrent 仅供可选的互通测试使用。
+HTTP(S)、BitTorrent 和 ED2K 共用任务调度、连接管理、动态限速和持久化。仓库根目录是唯一的 [Cargo 工作区](Cargo.toml)。默认构建使用原有的三种协议驱动。除互通测试外，可通过[独立构建流程](docs/libtorrent.md)验证 libtorrent 静态链接和 Session 生命周期。
 
 协议资料见 [BitTorrent 通信协议与事件字典](docs/bt-protocol.md)。日志规划见 [Tracker 收发报文日志设计（草案）](docs/bt-tracker-logs.md)。
 

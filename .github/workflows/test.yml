@@ -2,10 +2,19 @@ name: Test Download Kernel
 
 on:
   workflow_dispatch:
+    inputs:
+      libtorrent:
+        description: 链接已发布的 libtorrent 依赖并执行 Session 自检
+        type: boolean
+        default: false
 
   # 手动运行时只做测试。build.yml 传入目标平台时只编译并上传产物。
   workflow_call:
     inputs:
+      libtorrent:
+        description: 链接已发布的 libtorrent 依赖并执行 Session 自检
+        type: boolean
+        default: false
       target:
         required: true
         type: string
@@ -53,6 +62,7 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     env:
+      LIBTORRENT_CHECK: ${{ inputs.libtorrent }}
       BUILD_ARGS: ${{ !inputs.target && '--smoke-only' || '' }}
     timeout-minutes: 60
     steps:
@@ -60,6 +70,11 @@ jobs:
       - *python
       - if: ${{ !inputs.target }}
         run: python3 -m pip install -r scripts/requirements-smoke.txt
+      - name: Fetch pinned libtorrent SDK
+        if: inputs.libtorrent
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/fetch_libtorrent.py --platform ${{ matrix.name }}
       - &cargo-cache
         uses: actions/cache@v6
         with:
@@ -79,7 +94,11 @@ jobs:
           cargo -V
       - if: startsWith(matrix.name, 'linux-')
         run: |
-          python3 -m pip install --upgrade cargo-zigbuild
+          if [[ "$LIBTORRENT_CHECK" == true ]]; then
+            python3 -m pip install cargo-zigbuild ziglang==0.14.1
+          else
+            python3 -m pip install --upgrade cargo-zigbuild
+          fi
           python3 -m pip show cargo-zigbuild
           python3 -m ziglang version
       - if: runner.os != 'Windows'

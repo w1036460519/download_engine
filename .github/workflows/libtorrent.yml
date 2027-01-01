@@ -1,0 +1,115 @@
+name: Build libtorrent
+run-name: libtorrent ${{ inputs.publish && 'release' || 'check' }} / ${{ inputs.target }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 依赖构建平台
+        type: choice
+        options: [all, macos, ios, android, linux, windows]
+        default: all
+      publish:
+        description: 发布独立的 libtorrent 依赖版本（仅限 all）
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tag: ${{ steps.plan.outputs.sdk_tag }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - &python
+        if: runner.environment != 'self-hosted'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+      - id: plan
+        env:
+          BUILD_PLATFORM: ${{ inputs.target }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          python -B scripts/platforms.py
+          echo "sdk_tag=libtorrent-v$(cat .libtorrent-version)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    name: libtorrent / ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      ARCHIVE: ${{ needs.prepare.outputs.tag }}-${{ matrix.name }}.tar.gz
+    steps:
+      - *checkout
+      - *python
+      - uses: actions/cache@v6
+        with:
+          path: target/libtorrent-src
+          key: libtorrent-src-${{ runner.os }}-${{ hashFiles('scripts/build_libtorrent.py', '.libtorrent-version') }}
+      - if: runner.os != 'Windows'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lt-tools"
+          source "$RUNNER_TEMP/lt-tools/bin/activate"
+          python3 -m pip install cmake==3.31.6 ninja==1.11.1.4
+          if [[ "${{ matrix.name }}" == linux-* ]]; then
+            python3 -m pip install ziglang==0.14.1
+          fi
+          python3 -B scripts/build_libtorrent.py ${{ matrix.name }}
+      - name: Build with Visual Studio
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          pushd "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer" || exit /b 1
+          set "VCVARS="
+          for /f "delims=" %%I in ('vswhere.exe -latest -products * -find VC\Auxiliary\Build\vcvarsall.bat') do set "VCVARS=%%I"
+          popd
+          if not defined VCVARS exit /b 1
+          call "%VCVARS%" ${{ matrix.msvc }} || exit /b 1
+          cmake --version && ninja --version && perl --version || exit /b 1
+          python -B scripts/build_libtorrent.py ${{ matrix.name }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: target/libtorrent-dist/${{ env.ARCHIVE }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  release:
+    needs: [prepare, build]
+    if: inputs.publish && inputs.target == 'all'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ needs.prepare.outputs.tag }}
+      queue: max
+    permissions:
+      contents: write
+    steps:
+      - *checkout
+      - *python
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: 'libtorrent-v*.tar.gz'
+          merge-multiple: true
+          skip-decompress: true
+          path: artifacts
+      - name: Verify and publish SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B scripts/publish_libtorrent.py

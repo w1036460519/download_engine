@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.20)
+project(kernel_libtorrent LANGUAGES C CXX)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "")
+set(webtorrent OFF CACHE BOOL "")
+set(i2p OFF CACHE BOOL "")
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_STANDARD 17)
+set(Boost_NO_BOOST_CMAKE ON)
+set(Boost_NO_SYSTEM_PATHS ON)
+set(OPENSSL_USE_STATIC_LIBS TRUE)
+find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
+add_subdirectory("${LT_SOURCE}" upstream)
+# The bridge must use exactly the same public ABI macros as this build.
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/defines.txt"
+  CONTENT "$<JOIN:$<TARGET_PROPERTY:torrent-rasterbar,INTERFACE_COMPILE_DEFINITIONS>,\n>\n")

@@ -8,6 +8,7 @@ publish.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
+download-libtorrent-sys = { path = "../libtorrent-sys", features = ["link"], optional = true }
 download-protocol = { path = "../protocol" }
 axum = { version = "0.8", features = ["ws"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
@@ -27,6 +28,7 @@ tempfile = "3"
 
 
 [features]
+libtorrent-check = ["dep:download-libtorrent-sys"]
 default = ["peers"]
 server = ["dep:tower-http", "tokio/signal"]
 peers = ["dep:iroh"]

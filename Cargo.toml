@@ -45,7 +45,7 @@ download-windows-sparse = { path = "windows-sparse" }
 tokio = { version = "1", features = ["test-util", "io-util", "rt-multi-thread"] }
 
 [workspace]
-members = ["protocol", "loopback", "native", "windows-sparse"]
+members = ["protocol", "loopback", "native", "windows-sparse", "libtorrent-sys"]
 default-members = [".", "protocol", "loopback", "native"]
 resolver = "3"
 
